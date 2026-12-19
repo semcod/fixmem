@@ -104,21 +104,33 @@ def cmd_cache_match(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_project_root(root: Path) -> bool:
+    cache = root / ".cache"
+    return cache.is_file() or cache.is_symlink()
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
-    payload = storage.scan_project(Path(args.path))
+    root = Path(args.path).resolve()
+    if _is_project_root(root) or not root.is_dir():
+        payload = storage.scan_project(root)
+    else:
+        payload = storage.scan_workspace(root, max_depth=args.depth)
     _emit(payload, as_json=args.json)
     return 0 if payload.get("passed") else 1
 
 
 def cmd_clean(args: argparse.Namespace) -> int:
     root = Path(args.path).resolve()
+    workspace = root.is_dir() and not _is_project_root(root)
     if args.apply:
         if not args.yes:
             print("refusing --apply without --yes")
             return 2
-        payload = storage.apply_cleanup(root, confirmed=True)
+        payload = (storage.apply_workspace_cleanup(root, confirmed=True, max_depth=args.depth)
+                   if workspace else storage.apply_cleanup(root, confirmed=True))
     else:
-        payload = storage.cleanup_plan(root)
+        payload = (storage.cleanup_workspace_plan(root, max_depth=args.depth)
+                   if workspace else storage.cleanup_plan(root))
     _emit(payload, as_json=args.json)
     return 0 if payload.get("passed", True) else 1
 
@@ -140,11 +152,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     scan = sub.add_parser("scan", help="Scan .cache matches and sizes")
     scan.add_argument("path", nargs="?", default=".")
+    scan.add_argument("--depth", type=int, default=4, help="Maximum descendant depth for workspace discovery")
     scan.add_argument("--json", action="store_true")
     scan.set_defaults(func=cmd_scan)
 
     clean = sub.add_parser("clean", help="Plan or apply cleanup of .cache matches")
     clean.add_argument("path", nargs="?", default=".")
+    clean.add_argument("--depth", type=int, default=4, help="Maximum descendant depth for workspace discovery")
     clean.add_argument("--dry-run", action="store_true", default=True)
     clean.add_argument("--apply", action="store_true")
     clean.add_argument("--yes", action="store_true")

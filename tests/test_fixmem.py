@@ -86,6 +86,71 @@ class FixmemTests(unittest.TestCase):
             )
             self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
 
+    def test_workspace_discovery_and_cleanup_across_projects(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            for name in ("org/one", "org/two", "other/three"):
+                project = workspace / name
+                project.mkdir(parents=True)
+                cachefile.write_cache(project, cachefile.default_entries("generic"))
+                (project / "work" / "job-1").mkdir(parents=True)
+                (project / "work" / "job-1" / "big.qcow2").write_bytes(b"x" * 2048)
+                (project / "__pycache__").mkdir()
+                (project / "__pycache__" / "mod.pyc").write_bytes(b"pyc")
+                (project / ".pytest_cache").mkdir()
+                (project / ".pytest_cache" / "state").write_text("cache")
+                (project / "keep.txt").write_text("keep")
+            (workspace / ".cache").mkdir()
+            (workspace / "org" / "no-cache-project").mkdir()
+            (workspace / "org" / "no-cache-project" / "work").mkdir()
+            (workspace / "org" / "no-cache-project" / "work" / "do-not-touch").write_text("safe")
+            projects = storage.discover_projects(workspace)
+            self.assertEqual(len(projects), 3)
+            scan = storage.scan_workspace(workspace)
+            self.assertTrue(scan["passed"])
+            self.assertEqual(scan["projectCount"], 3)
+            self.assertGreater(scan["totals"]["matches"], 0)
+            plan = storage.cleanup_workspace_plan(workspace)
+            self.assertTrue(plan["dry_run"])
+            self.assertEqual(len(plan["projects"]), 3)
+            self.assertTrue((workspace / "org" / "one" / "work" / "job-1").exists())
+            with self.assertRaises(ValueError):
+                storage.apply_workspace_cleanup(workspace, confirmed=False)
+            receipt = storage.apply_workspace_cleanup(workspace, confirmed=True)
+            self.assertEqual(receipt["projectCount"], 3)
+            self.assertGreater(receipt["removed"], 0)
+            for name in ("org/one", "org/two", "other/three"):
+                project = workspace / name
+                self.assertFalse((project / "work" / "job-1").exists())
+                self.assertFalse((project / "__pycache__").exists())
+                self.assertFalse((project / ".pytest_cache").exists())
+                self.assertTrue((project / "keep.txt").exists())
+            self.assertTrue((workspace / "org" / "no-cache-project" / "work" / "do-not-touch").exists())
+
+    def test_cli_workspace_clean_dry_run_and_apply(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            project = workspace / "org" / "demo"
+            project.mkdir(parents=True)
+            cachefile.write_cache(project, cachefile.default_entries("generic"))
+            (project / "work" / "job").mkdir(parents=True)
+            (project / "work" / "job" / "blob").write_text("x")
+            env = {"PYTHONPATH": str(ROOT / "src")}
+            dry = subprocess.run(
+                [sys.executable, "-m", "fixmem", "clean", str(workspace), "--json"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            self.assertTrue(json.loads(dry.stdout)["dry_run"])
+            self.assertTrue((project / "work" / "job").exists())
+            applied = subprocess.run(
+                [sys.executable, "-m", "fixmem", "clean", str(workspace), "--apply", "--yes", "--json"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            self.assertFalse((project / "work" / "job").exists())
+            self.assertTrue(json.loads(applied.stdout)["projects"][0]["removed"])
+
 
 if __name__ == "__main__":
     unittest.main()

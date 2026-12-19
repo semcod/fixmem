@@ -70,6 +70,132 @@ def storage_status(root: Path) -> dict[str, Any]:
     }
 
 
+DISCOVERY_SKIP = {
+    ".git", ".hg", ".svn", ".venv", "venv", "node_modules", ".tox", ".nox",
+    "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "work", "runs",
+    "build", "dist", ".worktrees", ".subactor",
+}
+
+
+def discover_projects(root: Path, *, max_depth: int = 4) -> list[Path]:
+    """Find descendant project roots with a regular .cache declaration."""
+    root = Path(root).resolve()
+    if not root.is_dir():
+        raise ValueError(f"not a directory: {root}")
+    root_cache = root / ".cache"
+    if root_cache.is_file() or root_cache.is_symlink():
+        return [root]
+    found: list[Path] = []
+
+    def walk(current: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = sorted(current.iterdir(), key=lambda item: item.name)
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name.startswith(".") or entry.name in DISCOVERY_SKIP:
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+            except OSError:
+                continue
+            cache = entry / ".cache"
+            try:
+                is_project = cache.is_file() or cache.is_symlink()
+            except OSError:
+                is_project = False
+            if is_project:
+                found.append(entry.resolve())
+                continue
+            try:
+                if (entry / ".git").exists():
+                    continue
+            except OSError:
+                continue
+            walk(entry, depth + 1)
+
+    walk(root, 0)
+    return found
+
+
+def scan_workspace(root: Path, *, max_depth: int = 4) -> dict[str, Any]:
+    root = Path(root).resolve()
+    projects = discover_projects(root, max_depth=max_depth)
+    results = []
+    for project in projects:
+        result = scan_project(project)
+        result["projectRoot"] = str(project)
+        results.append(result)
+    return {
+        "schema": "fixmem.workspace-scan/v1",
+        "root": str(root),
+        "passed": all(item.get("passed") for item in results) if results else True,
+        "projects": results,
+        "projectCount": len(results),
+        "totals": {
+            "matches": sum(item.get("totals", {}).get("matches", 0) for item in results),
+            "logical_bytes": sum(item.get("totals", {}).get("logical_bytes", 0) for item in results),
+            "allocated_bytes": sum(item.get("totals", {}).get("allocated_bytes", 0) for item in results),
+            "owned_allocated_bytes": sum(item.get("totals", {}).get("owned_allocated_bytes", 0) for item in results),
+        },
+        "read_only": True,
+    }
+
+
+def cleanup_workspace_plan(root: Path, *, max_depth: int = 4) -> dict[str, Any]:
+    root = Path(root).resolve()
+    projects = discover_projects(root, max_depth=max_depth)
+    results = []
+    for project in projects:
+        plan = cleanup_plan(project)
+        plan["projectRoot"] = str(project)
+        results.append(plan)
+    return {
+        "schema": "fixmem.workspace-cleanup-plan/v1",
+        "root": str(root),
+        "passed": all(item.get("passed", False) for item in results) if results else True,
+        "projects": results,
+        "projectCount": len(results),
+        "potential_owned_allocated_bytes": sum(
+            item.get("potential_owned_allocated_bytes", 0) for item in results
+        ),
+        "dry_run": True,
+    }
+
+
+def apply_workspace_cleanup(root: Path, *, confirmed: bool = False, max_depth: int = 4) -> dict[str, Any]:
+    root = Path(root).resolve()
+    if not confirmed:
+        raise ValueError("apply requires explicit confirmation (--yes)")
+    projects = discover_projects(root, max_depth=max_depth)
+    receipts = []
+    for project in projects:
+        try:
+            receipts.append(apply_cleanup(project, confirmed=True))
+        except (OSError, ValueError) as error:
+            receipts.append({
+                "schema": "fixmem.cleanup-receipt/v1", "root": str(project),
+                "dry_run": False, "removed": [], "failed": [{"error": str(error)}],
+                "freed_owned_allocated_bytes": 0,
+            })
+    return {
+        "schema": "fixmem.workspace-cleanup-receipt/v1",
+        "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "root": str(root),
+        "dry_run": False,
+        "projects": receipts,
+        "projectCount": len(receipts),
+        "removed": sum(len(item.get("removed", [])) for item in receipts),
+        "failed": sum(len(item.get("failed", [])) for item in receipts),
+        "freed_owned_allocated_bytes": sum(
+            item.get("freed_owned_allocated_bytes", 0) for item in receipts
+        ),
+    }
+
+
 def scan_project(root: Path) -> dict[str, Any]:
     root = Path(root).resolve()
     try:

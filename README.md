@@ -3,7 +3,7 @@
 
 ## AI Cost Tracking
 
-![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.1.2-blue) ![Python](https://img.shields.io/badge/python-3.9+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
+![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.1.3-blue) ![Python](https://img.shields.io/badge/python-3.9+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
 ![AI Cost](https://img.shields.io/badge/AI%20Cost-$0.06-orange) ![Human Time](https://img.shields.io/badge/Human%20Time-1.0h-blue) ![Model](https://img.shields.io/badge/Model-openrouter%2Fqwen%2Fqwen3--coder--next-lightgrey)
 
 - 🤖 **LLM usage:** $0.0637 (1 commits)
@@ -33,9 +33,14 @@ fixmem cache validate [PATH]
 fixmem cache match [PATH] --json
 fixmem clean [PATH] --dry-run
 fixmem clean [PATH] --apply --yes
+fixmem clean ~/github --dry-run              # discover all projects with .cache
+fixmem clean ~/github --apply --yes          # clean all matched temporary/generated paths
+fixmem scan ~/github --json                  # workspace scan
 ```
 
 `.cache` profiles include renewable caches (`__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.code2llm_cache`, `build`, `dist`, `*.egg-info`) and for artifacts the reproducible `cache/libguestfs` and `code2llm_output`.
+
+When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projects with a regular `.cache` (up to `--depth`, default 4) and process all of them together. Each project writes its own receipt under `.fixmem/receipts/`; matched directories are removed recursively with their contents, while symlinks, durable/protected/evidence entries and non-matching files are never touched.
 
 `fixmem clean` is a dry-run by default. `--apply` requires `--yes`, resolves only
 paths matched by `.cache` entries with `temporary` or `generated` disposition,
