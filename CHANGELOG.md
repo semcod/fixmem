@@ -7,15 +7,23 @@
 - Tests run on pull requests and pushes to main
 
 ### Fixed
-- Cleanup fails closed when the initial receipt cannot be written; `--allow-unreceipted` is an explicit emergency mode and `FIXMEM_EMERGENCY_DIR` provides a fallback journal
-- Concurrent cleanup applies are blocked by a lock on the project folder, which a full disk or a killed run cannot leave behind
+- The cleanup lock is held on the project folder: the 0.2.4 lock file could not be written on a full disk and then blocked every later run
 - Tool caches no longer trigger the disk image scan and its warnings
+
+## [0.2.4] - 2026-12-19
+
+### Fixed
+- Cleanup fails closed when the initial receipt cannot be written; `--allow-unreceipted` is an explicit emergency mode and `FIXMEM_EMERGENCY_DIR` provides a fallback journal
+- Concurrent cleanup applies are blocked by `.fixmem/cleanup.lock`
 - Cleanup fails closed when open files of other users' processes cannot be verified; `--allow-unverified-open-files` is an explicit acknowledgment
 - Cleanup revalidates path type, content and run result immediately before removal
 - Partial removal failures are reported with `status: completed-with-errors` and a non-zero exit code
 
 ### Changed
 - Cleanup plans include a deterministic `planId`; `--expect-plan PLAN_ID` rejects a changed plan before removal
+
+### Docs
+- Update README.md
 
 ## [0.2.3] - 2026-12-19
 
