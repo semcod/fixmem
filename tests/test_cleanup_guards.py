@@ -160,13 +160,64 @@ class CleanupGuardTests(unittest.TestCase):
         self.assertEqual(json.loads(receipt.read_text())["planned"], ["out"])
         self.assertEqual((self.root / ".fixmem/.gitignore").read_text(), "*\n")
 
-    def test_full_disk_does_not_prevent_cleanup(self):
+    def test_receipt_failure_blocks_cleanup_by_default(self):
         (self.root / "out").mkdir()
         self.declare(rule("out"))
         with mock.patch.object(storage, "_write_receipt", side_effect=OSError(28, "No space left")):
             receipt = storage.apply_cleanup(self.root, confirmed=True)
+        self.assertFalse(receipt["passed"])
+        self.assertEqual(receipt["status"], "receipt-failed")
+        self.assertTrue((self.root / "out").exists())
+        self.assertFalse((self.root / ".fixmem/cleanup.lock").exists())
+
+    def test_receipt_failure_can_be_explicitly_acknowledged(self):
+        (self.root / "out").mkdir()
+        self.declare(rule("out"))
+        with mock.patch.object(storage, "_write_receipt", side_effect=OSError(28, "No space left")):
+            receipt = storage.apply_cleanup(self.root, confirmed=True, allow_unreceipted=True)
+        self.assertTrue(receipt["passed"])
+        self.assertEqual(receipt["status"], "finished-unreceipted")
+        self.assertFalse(receipt["receiptWritten"])
         self.assertFalse((self.root / "out").exists())
-        self.assertIn("receipt", " ".join(receipt["warnings"]))
+        self.assertIn("receipt not written", " ".join(receipt["warnings"]))
+
+    def test_receipt_falls_back_to_emergency_directory(self):
+        (self.root / "out").mkdir()
+        self.declare(rule("out"))
+        emergency = self.root / "emergency-receipts"
+        real_write = storage._write_receipt
+
+        def write(path, receipt):
+            if path.parent.parent.name == ".fixmem":
+                raise OSError(28, "No space left")
+            real_write(path, receipt)
+
+        with mock.patch.dict(os.environ, {"FIXMEM_EMERGENCY_DIR": str(emergency)}), \
+                mock.patch.object(storage, "_write_receipt", side_effect=write):
+            receipt = storage.apply_cleanup(self.root, confirmed=True)
+        self.assertTrue(receipt["passed"])
+        self.assertTrue(receipt["receiptWritten"])
+        self.assertEqual(receipt["status"], "finished")
+        self.assertTrue((emergency).is_dir())
+        self.assertTrue(Path(receipt["receipt"]).is_file())
+        self.assertFalse((self.root / "out").exists())
+
+    def test_cleanup_lock_blocks_concurrent_apply(self):
+        (self.root / "out").mkdir()
+        self.declare(rule("out"))
+        lock = self.root / ".fixmem" / "cleanup.lock"
+        lock.parent.mkdir(parents=True)
+        lock.write_text('{"pid": 1}')
+        blocked = storage.apply_cleanup(self.root, confirmed=True)
+        self.assertEqual(blocked["status"], "locked")
+        self.assertFalse(blocked["passed"])
+        self.assertTrue((self.root / "out").exists())
+        self.assertTrue(lock.exists())
+        lock.unlink()
+        applied = storage.apply_cleanup(self.root, confirmed=True)
+        self.assertTrue(applied["passed"])
+        self.assertFalse((self.root / "out").exists())
+        self.assertFalse(lock.exists())
 
     def test_unreadable_processes_and_folders_are_reported(self):
         (self.root / "out").mkdir()

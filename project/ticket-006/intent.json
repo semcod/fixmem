@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-006",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Fail-closed receipt handling, emergency journal fallback and per-project cleanup lock",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

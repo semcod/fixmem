@@ -266,11 +266,13 @@ def cmd_clean(args: argparse.Namespace) -> int:
         payload = (storage.apply_workspace_cleanup(root, confirmed=True, max_depth=args.depth,
                                                    include_manual=args.include_manual,
                                                    expected_plan_id=args.expect_plan,
-                                                   allow_hidden_processes=args.allow_hidden_processes)
+                                                   allow_hidden_processes=args.allow_hidden_processes,
+                                                   allow_unreceipted=args.allow_unreceipted)
                    if workspace else storage.apply_cleanup(root, confirmed=True,
                                                            include_manual=args.include_manual,
                                                            expected_plan_id=args.expect_plan,
-                                                           allow_hidden_processes=args.allow_hidden_processes))
+                                                           allow_hidden_processes=args.allow_hidden_processes,
+                                                           allow_unreceipted=args.allow_unreceipted))
     else:
         payload = (storage.cleanup_workspace_plan(root, max_depth=args.depth, include_manual=args.include_manual,
                                                    allow_hidden_processes=args.allow_hidden_processes)
@@ -342,6 +344,8 @@ def build_parser() -> argparse.ArgumentParser:
     clean.add_argument("--allow-unverified-open-files", dest="allow_hidden_processes",
                        action="store_true",
                        help="Acknowledge that open files of other users cannot be verified")
+    clean.add_argument("--allow-unreceipted", action="store_true",
+                       help="Emergency mode: continue when no receipt can be persisted")
     clean.add_argument("--json", action="store_true")
     clean.set_defaults(func=cmd_clean)
 
