@@ -2,12 +2,24 @@
 
 ## [Unreleased]
 
+### Added
+- `clean --image-root PATH` also looks for disk images outside the project
+- Tests run on pull requests and pushes to main
+
 ### Fixed
 - Cleanup fails closed when the initial receipt cannot be written; `--allow-unreceipted` is an explicit emergency mode and `FIXMEM_EMERGENCY_DIR` provides a fallback journal
-- Concurrent cleanup applies are blocked by `.fixmem/cleanup.lock`
+- Concurrent cleanup applies are blocked by a lock on the project folder, which a full disk or a killed run cannot leave behind
+- Tool caches no longer trigger the disk image scan and its warnings
 - Cleanup fails closed when open files of other users' processes cannot be verified; `--allow-unverified-open-files` is an explicit acknowledgment
 - Cleanup revalidates path type, content and run result immediately before removal
 - Partial removal failures are reported with `status: completed-with-errors` and a non-zero exit code
+
+### Changed
+- Cleanup plans include a deterministic `planId`; `--expect-plan PLAN_ID` rejects a changed plan before removal
+
+## [0.2.3] - 2026-12-19
+
+### Fixed
 - `clean` keeps qcow2 bases used by other images, folders holding databases, and runs that failed or have no recorded result
 - `clean` no longer follows a symlink and removes its target
 - Git protection uses the repository enclosing each path
@@ -16,9 +28,6 @@
 
 ### Changed
 - `clean --apply` skips `cleanup: manual` entries unless `--include-manual` is given
-- Cleanup plans include a deterministic `planId`; `--expect-plan PLAN_ID` rejects a changed plan before removal
-
-## [0.2.3] - 2026-12-19
 
 ### Docs
 - Update README.md

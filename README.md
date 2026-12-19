@@ -1,4 +1,4 @@
-# fixmem 0.1.5
+# fixmem
 
 
 ## AI Cost Tracking
@@ -34,6 +34,7 @@ fixmem clean [PATH] --apply --yes
 fixmem clean [PATH] --apply --yes --include-manual  # also remove reviewed cleanup=manual entries
 fixmem clean [PATH] --apply --yes --expect-plan PLAN_ID  # require reviewed dry-run plan
 fixmem clean [PATH] --apply --yes --allow-unreceipted    # explicit emergency mode when no receipt can be written
+fixmem clean [PATH] --dry-run --image-root ~/vms     # also look there for disk images that use a base from PATH
 fixmem clean ~/github --dry-run              # discover all projects with .cache
 fixmem clean ~/github --apply --yes          # clean all matched temporary/generated paths
 fixmem scan ~/github --json                  # workspace scan
@@ -68,11 +69,11 @@ When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projec
 
 Each cleanup plan includes a deterministic `planId`. Pass it to `--apply --expect-plan PLAN_ID` to prove that the operator reviewed exactly the current plan; a changed plan is rejected before any removal. Content and observation checks run again immediately before each removal.
 
-Limits: overlays outside the project and formats other than qcow2 are not followed, and files opened by other users' processes are visible only to root. The plan lists such gaps it detects under `warnings`; if they affect open-file visibility, cleanup stays blocked unless `--allow-unverified-open-files` is given.
+Limits: overlays outside the project are found only below folders given with `--image-root`, formats other than qcow2 are not followed, and files opened by other users' processes are visible only to root. The plan lists such gaps it detects under `warnings`; if they affect open-file visibility, cleanup stays blocked unless `--allow-unverified-open-files` is given.
 
 The receipt under `.fixmem/receipts/` is written before the first removal and completed at the end, so an interrupted run leaves the list of planned paths. If the receipt cannot be persisted, cleanup fails closed with `status: receipt-failed` unless the operator explicitly passes `--allow-unreceipted`; an optional `FIXMEM_EMERGENCY_DIR` provides a fallback journal on another filesystem. A receipt reports `status` (`finished`, `finished-unreceipted`, `completed-with-errors`, `interrupted`, `receipt-failed`, `receipt-update-failed`, `plan-mismatch`, `locked`) and `passed`; cleanup exits non-zero when any removal fails or a plan does not match.
 
-An exclusive per-project lock at `.fixmem/cleanup.lock` prevents concurrent `fixmem clean --apply` runs. A stale lock must be inspected and removed manually; fixmem never steals it automatically.
+An exclusive lock on the project folder (`flock`) prevents concurrent `fixmem clean --apply` runs. It needs no disk space and ends with the process, so a full disk or a killed run never leaves the project locked.
 
 ## Ownership boundaries
 

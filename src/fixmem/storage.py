@@ -8,6 +8,7 @@ import os
 import shutil
 import stat
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -185,12 +186,13 @@ def _plan_hash(value: Any) -> str:
 
 
 def cleanup_workspace_plan(root: Path, *, max_depth: int = 4, include_manual: bool = False,
-                           allow_hidden_processes: bool = False) -> dict[str, Any]:
+                           allow_hidden_processes: bool = False,
+                           image_roots: Sequence[Path] = ()) -> dict[str, Any]:
     root = Path(root).resolve()
     projects = discover_projects(root, max_depth=max_depth)
     results = []
     for project in projects:
-        plan = cleanup_plan(project, include_manual=include_manual,
+        plan = cleanup_plan(project, include_manual=include_manual, image_roots=image_roots,
                             allow_hidden_processes=allow_hidden_processes)
         plan["projectRoot"] = str(project)
         results.append(plan)
@@ -216,11 +218,13 @@ def apply_workspace_cleanup(root: Path, *, confirmed: bool = False, max_depth: i
                             include_manual: bool = False,
                             expected_plan_id: str | None = None,
                             allow_hidden_processes: bool = False,
-                            allow_unreceipted: bool = False) -> dict[str, Any]:
+                            allow_unreceipted: bool = False,
+                            image_roots: Sequence[Path] = ()) -> dict[str, Any]:
     root = Path(root).resolve()
     if not confirmed:
         raise ValueError("apply requires explicit confirmation (--yes)")
     plan = cleanup_workspace_plan(root, max_depth=max_depth, include_manual=include_manual,
+                                  image_roots=image_roots,
                                   allow_hidden_processes=allow_hidden_processes)
     recorded_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     if expected_plan_id is not None and plan.get("planId") != expected_plan_id:
@@ -245,7 +249,7 @@ def apply_workspace_cleanup(root: Path, *, confirmed: bool = False, max_depth: i
         project = Path(project_plan["root"])
         try:
             receipts.append(apply_cleanup(
-                project, confirmed=True, include_manual=include_manual,
+                project, confirmed=True, include_manual=include_manual, image_roots=image_roots,
                 expected_plan_id=project_plan.get("planId"),
                 allow_hidden_processes=allow_hidden_processes,
                 allow_unreceipted=allow_unreceipted,
@@ -348,8 +352,13 @@ def _strictest(entries: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def cleanup_plan(root: Path, *, include_manual: bool = False,
-                 allow_hidden_processes: bool = False) -> dict[str, Any]:
+                 allow_hidden_processes: bool = False,
+                 image_roots: Sequence[Path] = ()) -> dict[str, Any]:
     root = Path(root).resolve()
+    extra = [Path(item).resolve() for item in image_roots]
+    for item in extra:
+        if not item.is_dir():
+            raise ValueError(f"image root is not a directory: {item}")
     try:
         document = cachefile.load_cache(root)
     except (OSError, ValueError) as error:
@@ -386,8 +395,8 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
             skipped.append({"path": relative, "reason": "symlink"})
             continue
         reason = safety.check_candidate(path, relative, entry, git=git, opened=ordered)
-        if reason is None:
-            images = images or safety.DiskImages(root)
+        if reason is None and not safety.is_tool_cache(path, entry["disposition"]):
+            images = images or safety.DiskImages(root, *extra)
             reason = images.problem(path)
         if reason:
             skipped.append({"path": relative, "reason": reason})
@@ -451,36 +460,35 @@ def _write_receipt(path: Path, receipt: dict[str, Any]) -> None:
 
 
 class _CleanupLock:
-    """Exclusive per-project lock; never silently steals another run's lock."""
+    """Exclusive per-project lock on the project folder itself.
+
+    It needs no disk space and the kernel releases it when the process ends,
+    so neither a full disk nor a killed run leaves the project locked.
+    """
 
     def __init__(self, root: Path) -> None:
-        self.path = root / ".fixmem" / "cleanup.lock"
-        self.held = False
+        self.root = root
+        self._handle: int | None = None
 
     def acquire(self) -> str | None:
+        import fcntl  # not available on Windows, where the rest of the package still works
+
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            handle = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            return "cleanup-lock-held"
+            handle = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError as error:
             return f"cleanup-lock-error: {error}"
         try:
-            os.write(handle, json.dumps({
-                "pid": os.getpid(), "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            }).encode("utf-8"))
-        finally:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
             os.close(handle)
-        self.held = True
+            return "cleanup-lock-held" if isinstance(error, BlockingIOError) else f"cleanup-lock-error: {error}"
+        self._handle = handle
         return None
 
     def release(self) -> None:
-        if self.held:
-            try:
-                self.path.unlink()
-            except OSError:
-                pass
-            self.held = False
+        if self._handle is not None:
+            os.close(self._handle)
+            self._handle = None
 
 
 def _remove(root: Path, item: dict[str, Any]) -> str | None:
@@ -498,7 +506,7 @@ def _remove(root: Path, item: dict[str, Any]) -> str | None:
             return "symlink"
         if not stat.S_ISDIR(current.st_mode) and not stat.S_ISREG(current.st_mode):
             return "special-file"
-        tool_cache = item["disposition"] == "generated" and path.name in safety.TOOL_CACHE_NAMES
+        tool_cache = safety.is_tool_cache(path, item["disposition"])
         problem = safety.content_problem(path, allow_databases=tool_cache)
         if problem:
             return problem
@@ -518,7 +526,8 @@ def _remove(root: Path, item: dict[str, Any]) -> str | None:
 def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool = False,
                   expected_plan_id: str | None = None,
                   allow_hidden_processes: bool = False,
-                  allow_unreceipted: bool = False) -> dict[str, Any]:
+                  allow_unreceipted: bool = False,
+                  image_roots: Sequence[Path] = ()) -> dict[str, Any]:
     root = Path(root).resolve()
     if not confirmed:
         raise ValueError("apply requires explicit confirmation (--yes)")
@@ -537,7 +546,7 @@ def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool =
             "freed_owned_allocated_bytes": 0,
         }
     try:
-        plan = cleanup_plan(root, include_manual=include_manual,
+        plan = cleanup_plan(root, include_manual=include_manual, image_roots=image_roots,
                             allow_hidden_processes=allow_hidden_processes)
         if not plan.get("passed"):
             return plan

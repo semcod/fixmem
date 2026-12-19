@@ -259,25 +259,23 @@ def cmd_scan(args: argparse.Namespace) -> int:
 def cmd_clean(args: argparse.Namespace) -> int:
     root = Path(args.path).resolve()
     workspace = root.is_dir() and not _is_project_root(root)
+    options: dict[str, Any] = {
+        "include_manual": args.include_manual,
+        "image_roots": args.image_root,
+        "allow_hidden_processes": args.allow_hidden_processes,
+    }
+    if workspace:
+        options["max_depth"] = args.depth
     if args.apply:
         if not args.yes:
             print("refusing --apply without --yes")
             return 2
-        payload = (storage.apply_workspace_cleanup(root, confirmed=True, max_depth=args.depth,
-                                                   include_manual=args.include_manual,
-                                                   expected_plan_id=args.expect_plan,
-                                                   allow_hidden_processes=args.allow_hidden_processes,
-                                                   allow_unreceipted=args.allow_unreceipted)
-                   if workspace else storage.apply_cleanup(root, confirmed=True,
-                                                           include_manual=args.include_manual,
-                                                           expected_plan_id=args.expect_plan,
-                                                           allow_hidden_processes=args.allow_hidden_processes,
-                                                           allow_unreceipted=args.allow_unreceipted))
+        apply = storage.apply_workspace_cleanup if workspace else storage.apply_cleanup
+        payload = apply(root, confirmed=True, expected_plan_id=args.expect_plan,
+                        allow_unreceipted=args.allow_unreceipted, **options)
     else:
-        payload = (storage.cleanup_workspace_plan(root, max_depth=args.depth, include_manual=args.include_manual,
-                                                   allow_hidden_processes=args.allow_hidden_processes)
-                   if workspace else storage.cleanup_plan(root, include_manual=args.include_manual,
-                                                          allow_hidden_processes=args.allow_hidden_processes))
+        plan = storage.cleanup_workspace_plan if workspace else storage.cleanup_plan
+        payload = plan(root, **options)
     _emit(payload, as_json=args.json)
     return 0 if payload.get("passed", True) else 1
 
@@ -346,6 +344,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Acknowledge that open files of other users cannot be verified")
     clean.add_argument("--allow-unreceipted", action="store_true",
                        help="Emergency mode: continue when no receipt can be persisted")
+    clean.add_argument("--image-root", action="append", type=Path, default=[], metavar="PATH",
+                       help="Also look here for disk images that use a base from the project; repeatable")
     clean.add_argument("--json", action="store_true")
     clean.set_defaults(func=cmd_clean)
 

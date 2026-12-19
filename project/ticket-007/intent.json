@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-007",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "CI, disk images outside the project, lock that survives a full disk, no image scan for tool caches",
+  "allowedPaths": [
+    ".github/workflows/tests.yml",
+    "src/fixmem/**",
+    "tests/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

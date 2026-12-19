@@ -171,9 +171,9 @@ def _backing_names(stream: Any, header: bytes) -> list[str]:
 
 
 class DiskImages:
-    """Disk images below a project and the base images that they need."""
+    """Disk images below the given folders and the base images that they need."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, *roots: Path) -> None:
         self.unreadable: list[str] = []
         self._images: list[str] = []
         self._links: list[tuple[str, str]] = []
@@ -182,10 +182,11 @@ class DiskImages:
         def failed(error: OSError) -> None:
             self.unreadable.append(str(error.filename))
 
-        for current, dirs, files in os.walk(root, followlinks=False, onerror=failed):
-            dirs[:] = [name for name in dirs if name != ".git"]
-            for name in files:
-                self._read(os.path.join(current, name))
+        for root in roots:
+            for current, dirs, files in os.walk(root, followlinks=False, onerror=failed):
+                dirs[:] = [name for name in dirs if name != ".git"]
+                for name in files:
+                    self._read(os.path.join(current, name))
         self._images.sort()
 
     def _read(self, path: str) -> None:
@@ -260,6 +261,10 @@ def open_paths() -> tuple[set[str], int]:
     return result, hidden
 
 
+def is_tool_cache(path: Path, disposition: str) -> bool:
+    return disposition == "generated" and (path.name in TOOL_CACHE_NAMES or path.suffix == ".pyc")
+
+
 def check_candidate(path: Path, relative: str, entry: dict[str, Any], *, git: GitIndex,
                     opened: list[str]) -> str | None:
     """Return why a path must stay. ``opened`` must be sorted."""
@@ -269,8 +274,7 @@ def check_candidate(path: Path, relative: str, entry: dict[str, Any], *, git: Gi
         return "git-tracked"
     if _covered(str(path), opened):
         return "open-by-process"
-    tool_cache = entry["disposition"] == "generated" and path.name in TOOL_CACHE_NAMES
-    reason = content_problem(path, allow_databases=tool_cache)
+    reason = content_problem(path, allow_databases=is_tool_cache(path, entry["disposition"]))
     if reason is None and entry["disposition"] == "temporary" and entry["cleanup"] == "after-success":
         reason = run_result(path)
     return reason
