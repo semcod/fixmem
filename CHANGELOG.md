@@ -5,10 +5,14 @@
 ### Added
 - `clean --image-root PATH` also looks for disk images outside the project
 - Tests run on pull requests and pushes to main
+- `CACHEDIR.TAG` cache declarations are discovered, classified and require review before `.cache` writes
+- `discover --include-nested` and `audit --include-nested` support monorepo/nested project discovery
+- CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
 - The cleanup lock is held on the project folder: the 0.2.4 lock file could not be written on a full disk and then blocked every later run
 - Tool caches no longer trigger the disk image scan and its warnings
+- Commands treat a folder that has a manifest but only groups repositories as a workspace
 
 ## [0.2.4] - 2026-12-19
 

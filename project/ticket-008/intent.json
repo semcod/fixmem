@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-008",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "CACHEDIR.TAG discovery, nested/monorepo discovery and CLI project-root markers",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

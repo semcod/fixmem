@@ -88,13 +88,7 @@ PROJECT_MARKERS = (
 )
 
 
-def _is_project_directory(path: Path) -> bool:
-    cache = path / ".cache"
-    try:
-        if cache.is_file() or cache.is_symlink():
-            return True
-    except OSError:
-        pass
+def has_project_marker(path: Path) -> bool:
     for marker in PROJECT_MARKERS:
         try:
             if (path / marker).exists() or (path / marker).is_symlink():
@@ -102,6 +96,16 @@ def _is_project_directory(path: Path) -> bool:
         except OSError:
             continue
     return False
+
+
+def _is_project_directory(path: Path) -> bool:
+    cache = path / ".cache"
+    try:
+        if cache.is_file() or cache.is_symlink():
+            return True
+    except OSError:
+        pass
+    return has_project_marker(path)
 
 
 def _has(path: Path, name: str) -> bool:
@@ -116,25 +120,39 @@ def _has_cache(path: Path) -> bool:
     return cache.is_file() or cache.is_symlink()
 
 
-def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = True) -> list[Path]:
+def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = True,
+                      include_nested: bool = False) -> list[Path]:
     """Find project roots.
 
     With ``require_cache=True`` only directories with a regular .cache are
     returned.  With ``require_cache=False`` Git repositories and projects with
     common manifests are included even when they have no .cache yet.  A folder
     with a manifest that only groups such projects is not a project itself.
+    ``include_nested`` also returns projects inside a project or repository
+    (monorepos) instead of stopping at the outer root.
     """
     root = Path(root).resolve()
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
 
     def walk(current: Path, depth: int) -> list[Path]:
-        if _has_cache(current):
-            return [current]
-        if _has(current, ".git") and (depth or not require_cache):
-            return [] if require_cache else [current]
         found: list[Path] = []
-        if depth <= max_depth:
+        has_cache = _has_cache(current)
+        is_git = _has(current, ".git")
+        if has_cache:
+            found.append(current)
+            if not include_nested:
+                return found
+        elif is_git and depth and require_cache:
+            return []
+        elif is_git and (depth or not require_cache):
+            if not require_cache:
+                found.append(current)
+                if not include_nested:
+                    return found
+            elif not include_nested:
+                return []
+        if depth < max_depth:
             try:
                 entries = sorted(current.iterdir(), key=lambda item: item.name)
             except OSError:
@@ -148,13 +166,14 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
                 except OSError:
                     continue
                 found += walk(entry, depth + 1)
-        if not require_cache and _is_project_directory(current) and not any(
-                _has(item, ".git") or _has_cache(item) for item in found):
-            return [current]
+        if not require_cache and not has_cache and not is_git and _is_project_directory(current):
+            if include_nested:
+                found.insert(0, current)
+            elif not any(_has(item, ".git") or _has_cache(item) for item in found):
+                return [current]
         return found
 
     return walk(root, 0)
-
 
 def scan_workspace(root: Path, *, max_depth: int = 4) -> dict[str, Any]:
     root = Path(root).resolve()

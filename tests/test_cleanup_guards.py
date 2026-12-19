@@ -13,7 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from fixmem import safety, storage
+from fixmem import cli, safety, storage
 
 
 def rule(pattern, disposition="generated", cleanup="after-success", kind="directory"):
@@ -144,6 +144,14 @@ class CleanupGuardTests(unittest.TestCase):
                     item.name for item in self.root.parent.iterdir() if item != self.root}):
                 found = storage.discover_projects(start, require_cache=False)
             self.assertEqual([item.name for item in found], ["one", "plain", "two"])
+
+    def test_commands_treat_a_container_as_a_workspace(self):
+        (self.root / "Makefile").write_text("")
+        for name in ("one", "two"):
+            self.git(self.root / name)
+            (self.root / name / "__pycache__").mkdir()
+        self.assertFalse(cli._is_project_root(self.root))
+        self.assertTrue(cli._is_project_root(self.root / "one"))
 
     def test_receipt_exists_before_the_first_removal(self):
         (self.root / "out").mkdir()
