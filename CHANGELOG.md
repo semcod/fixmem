@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-19
+
+### Docs
+- Update README.md
+
+### Test
+- Update tests/test_fixmem.py
+
 ## [0.1.4] - 2026-12-19
 
 ### Docs

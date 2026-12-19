@@ -32,6 +32,7 @@ from .memory import (  # noqa: E402
     memory_status,
     scan_process_memory,
 )
+from .audit import audit_project, audit_workspace, discover_cache_candidates, write_cache_suggestions  # noqa: E402
 from .storage import (  # noqa: E402
     apply_cleanup,
     cleanup_plan,
@@ -59,4 +60,8 @@ __all__ = [
     "measure_path",
     "scan_project",
     "storage_status",
+    "audit_project",
+    "audit_workspace",
+    "discover_cache_candidates",
+    "write_cache_suggestions",
 ]

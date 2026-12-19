@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import __version__, cachefile, memory, storage
+from . import __version__, audit, cachefile, memory, storage
 
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
@@ -42,6 +42,24 @@ def cmd_storage(args: argparse.Namespace) -> int:
     payload = storage.storage_status(args.path)
     _emit(payload, as_json=args.json)
     return 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    root = Path(args.path).resolve()
+    if _is_project_root(root):
+        report = audit.audit_project(root)
+    else:
+        report = audit.audit_workspace(root, max_depth=args.depth)
+        if report.get("schema") == "fixmem.workspace-cache-audit/v1" and report.get("projectCount", 0) == 0:
+            report = audit.audit_project(root)
+    if args.write:
+        if report.get("schema") == "fixmem.workspace-cache-audit/v1":
+            written = [audit.write_cache_suggestions(Path(item["root"])) for item in report.get("projects", [])]
+        else:
+            written = [audit.write_cache_suggestions(root, project=args.project)]
+        report = {"audit": report, "written": written, "read_only": False}
+    _emit(report, as_json=args.json)
+    return 0 if (report.get("audit", report)).get("passed", True) else 1
 
 
 def cmd_cache_init(args: argparse.Namespace) -> int:
@@ -155,6 +173,14 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--depth", type=int, default=4, help="Maximum descendant depth for workspace discovery")
     scan.add_argument("--json", action="store_true")
     scan.set_defaults(func=cmd_scan)
+
+    audit_cmd = sub.add_parser("audit", help="Find cache candidates not declared in .cache")
+    audit_cmd.add_argument("path", nargs="?", default=".")
+    audit_cmd.add_argument("--depth", type=int, default=4)
+    audit_cmd.add_argument("--write", action="store_true", help="Merge discovered entries into .cache")
+    audit_cmd.add_argument("--project")
+    audit_cmd.add_argument("--json", action="store_true")
+    audit_cmd.set_defaults(func=cmd_audit)
 
     clean = sub.add_parser("clean", help="Plan or apply cleanup of .cache matches")
     clean.add_argument("path", nargs="?", default=".")

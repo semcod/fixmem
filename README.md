@@ -3,10 +3,10 @@
 
 ## AI Cost Tracking
 
-![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.1.4-blue) ![Python](https://img.shields.io/badge/python-3.9+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
+![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.1.5-blue) ![Python](https://img.shields.io/badge/python-3.9+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
 ![AI Cost](https://img.shields.io/badge/AI%20Cost-$0.07-orange) ![Human Time](https://img.shields.io/badge/Human%20Time-1.0h-blue) ![Model](https://img.shields.io/badge/Model-openrouter%2Fqwen%2Fqwen3--coder--next-lightgrey)
 
-- 🤖 **LLM usage:** $0.0713 (3 commits)
+- 🤖 **LLM usage:** $0.0722 (4 commits)
 - 👤 **Human dev:** ~$100 (1.0h @ $100/h, 30min dedup)
 
 Generated on 2026-12-19 using [openrouter/qwen/qwen3-coder-next](https://openrouter.ai/qwen/qwen3-coder-next)
@@ -34,9 +34,13 @@ fixmem clean [PATH] --apply --yes
 fixmem clean ~/github --dry-run              # discover all projects with .cache
 fixmem clean ~/github --apply --yes          # clean all matched temporary/generated paths
 fixmem scan ~/github --json                  # workspace scan
+fixmem audit [PATH] --json                   # find undeclared cache/build paths
+fixmem audit [PATH] --write                  # merge discovered entries into .cache
 ```
 
 `.cache` profiles include renewable caches (`__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.code2llm_cache`, `build`, `dist`, `*.egg-info`) and for artifacts the reproducible `cache/libguestfs` and `code2llm_output`.
+
+`fixmem audit` walks a project (or every project with `.cache` under a workspace) and reports known regenerable paths that are missing from `.cache`; `--write` merges safe suggestions into the file.
 
 When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projects with a regular `.cache` (up to `--depth`, default 4) and process all of them together. Each project writes its own receipt under `.fixmem/receipts/`; matched directories are removed recursively with their contents, while symlinks, durable/protected/evidence entries and non-matching files are never touched.
 

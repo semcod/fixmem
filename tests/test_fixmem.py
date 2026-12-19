@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from fixmem import cachefile, memory, storage, storage_rules  # noqa: E402
+from fixmem import audit, cachefile, memory, storage, storage_rules  # noqa: E402
 
 
 class FixmemTests(unittest.TestCase):
@@ -155,6 +155,68 @@ class FixmemTests(unittest.TestCase):
             self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
             self.assertFalse((project / "work" / "job").exists())
             self.assertTrue(json.loads(applied.stdout)["projects"][0]["removed"])
+
+    def test_audit_finds_undeclared_cache_and_can_write_cache(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / ".pytest_cache").mkdir()
+            (root / ".pytest_cache" / "state").write_text("x")
+            (root / "__pycache__").mkdir()
+            (root / "__pycache__" / "mod.pyc").write_bytes(b"pyc")
+            (root / "node_modules" / "pkg").mkdir(parents=True)
+            (root / "node_modules" / "pkg" / "index.js").write_text("x")
+            (root / "src").mkdir()
+            (root / "src" / "keep.py").write_text("x")
+            report = audit.audit_project(root)
+            self.assertFalse(report["cacheFile"]["exists"])
+            undeclared = {item["path"] for item in report["undeclared"]}
+            self.assertIn(".pytest_cache", undeclared)
+            self.assertIn("__pycache__", undeclared)
+            self.assertIn("node_modules", undeclared)
+            self.assertNotIn("src", undeclared)
+            written = audit.write_cache_suggestions(root, project="example/project")
+            self.assertGreater(written["added"], 0)
+            self.assertTrue(cachefile.validate_path(root)["passed"])
+            after = audit.audit_project(root)
+            self.assertTrue(after["cacheFile"]["valid"])
+            self.assertEqual(after["summary"]["undeclared"], 0)
+
+    def test_audit_respects_existing_declarations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / ".pytest_cache").mkdir()
+            (root / "__pycache__").mkdir()
+            cachefile.write_cache(root, [{
+                "pattern": "**/__pycache__", "kind": "directory", "disposition": "generated",
+                "cleanup": "after-success", "reason": "bytecode",
+            }])
+            report = audit.audit_project(root)
+            undeclared = {item["path"] for item in report["undeclared"]}
+            self.assertIn(".pytest_cache", undeclared)
+            self.assertNotIn("__pycache__", undeclared)
+
+    def test_cli_audit_works_on_project_without_cache_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / ".pytest_cache").mkdir()
+            (root / "src.egg-info").mkdir()
+            env = {"PYTHONPATH": str(ROOT / "src")}
+            result = subprocess.run(
+                [sys.executable, "-m", "fixmem", "audit", str(root), "--json"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            payload = json.loads(result.stdout)
+            paths = {item["path"] for item in payload["undeclared"]}
+            self.assertIn(".pytest_cache", paths)
+            self.assertIn("src.egg-info", paths)
+            written = subprocess.run(
+                [sys.executable, "-m", "fixmem", "audit", str(root), "--write", "--project", "example/demo", "--json"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(written.returncode, 0, written.stdout + written.stderr)
+            self.assertTrue((root / ".cache").is_file())
+            self.assertTrue(cachefile.validate_path(root)["passed"])
 
 
 if __name__ == "__main__":
