@@ -264,11 +264,18 @@ def cmd_clean(args: argparse.Namespace) -> int:
             print("refusing --apply without --yes")
             return 2
         payload = (storage.apply_workspace_cleanup(root, confirmed=True, max_depth=args.depth,
-                                                   include_manual=args.include_manual)
-                   if workspace else storage.apply_cleanup(root, confirmed=True, include_manual=args.include_manual))
+                                                   include_manual=args.include_manual,
+                                                   expected_plan_id=args.expect_plan,
+                                                   allow_hidden_processes=args.allow_hidden_processes)
+                   if workspace else storage.apply_cleanup(root, confirmed=True,
+                                                           include_manual=args.include_manual,
+                                                           expected_plan_id=args.expect_plan,
+                                                           allow_hidden_processes=args.allow_hidden_processes))
     else:
-        payload = (storage.cleanup_workspace_plan(root, max_depth=args.depth, include_manual=args.include_manual)
-                   if workspace else storage.cleanup_plan(root, include_manual=args.include_manual))
+        payload = (storage.cleanup_workspace_plan(root, max_depth=args.depth, include_manual=args.include_manual,
+                                                   allow_hidden_processes=args.allow_hidden_processes)
+                   if workspace else storage.cleanup_plan(root, include_manual=args.include_manual,
+                                                          allow_hidden_processes=args.allow_hidden_processes))
     _emit(payload, as_json=args.json)
     return 0 if payload.get("passed", True) else 1
 
@@ -330,6 +337,11 @@ def build_parser() -> argparse.ArgumentParser:
     clean.add_argument("--yes", action="store_true")
     clean.add_argument("--include-manual", action="store_true",
                        help="Also select entries declared with cleanup=manual; review the dry run first")
+    clean.add_argument("--expect-plan", metavar="PLAN_ID",
+                       help="Require the current planId to match this dry-run plan before applying")
+    clean.add_argument("--allow-unverified-open-files", dest="allow_hidden_processes",
+                       action="store_true",
+                       help="Acknowledge that open files of other users cannot be verified")
     clean.add_argument("--json", action="store_true")
     clean.set_defaults(func=cmd_clean)
 

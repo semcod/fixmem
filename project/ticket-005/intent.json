@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-005",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Fail-closed process visibility, pre-removal revalidation, plan hash and exit status",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

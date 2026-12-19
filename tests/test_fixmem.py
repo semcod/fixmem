@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -12,6 +13,11 @@ from fixmem import audit, cachefile, memory, safety, storage, storage_rules  # n
 
 
 class FixmemTests(unittest.TestCase):
+    def setUp(self):
+        visible = mock.patch.object(safety, "open_paths", return_value=(set(), 0))
+        visible.start()
+        self.addCleanup(visible.stop)
+
     def test_memory_snapshot_and_policy_without_kernel_writes(self):
         info = Path("/proc/meminfo")
         if not info.is_file():
@@ -155,14 +161,14 @@ class FixmemTests(unittest.TestCase):
             (project / "work" / "job" / "result.json").write_text('{"passed": true}')
             env = {"PYTHONPATH": str(ROOT / "src")}
             dry = subprocess.run(
-                [sys.executable, "-m", "fixmem", "clean", str(workspace), "--json"],
+                [sys.executable, "-m", "fixmem", "clean", str(workspace), "--json", "--allow-unverified-open-files"],
                 capture_output=True, text=True, check=False, env=env,
             )
             self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
             self.assertTrue(json.loads(dry.stdout)["dry_run"])
             self.assertTrue((project / "work" / "job").exists())
             applied = subprocess.run(
-                [sys.executable, "-m", "fixmem", "clean", str(workspace), "--apply", "--yes", "--json"],
+                [sys.executable, "-m", "fixmem", "clean", str(workspace), "--apply", "--yes", "--json", "--allow-unverified-open-files"],
                 capture_output=True, text=True, check=False, env=env,
             )
             self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)

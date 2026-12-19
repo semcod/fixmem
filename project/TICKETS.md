@@ -8,3 +8,4 @@ Ticket storage is local file-based for the initial scaffold.
 | ticket-002 | application | IN_PROGRESS | Audit safety, Git snapshot, --pattern, atomic .cache diff |
 | ticket-003 | application | IN_PROGRESS | Guards for destructive cleanup |
 | ticket-004 | application | IN_PROGRESS | Read-only diagnostics: classify, explain, coverage, verify |
+| ticket-005 | application | IN_PROGRESS | Cleanup plan integrity, fail-closed visibility and pre-removal checks |
