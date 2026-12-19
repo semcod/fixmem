@@ -234,7 +234,8 @@ def cleanup_workspace_plan(root: Path, *, max_depth: int = 4, include_manual: bo
 def apply_workspace_cleanup(root: Path, *, confirmed: bool = False, max_depth: int = 4,
                             include_manual: bool = False,
                             expected_plan_id: str | None = None,
-                            allow_hidden_processes: bool = False) -> dict[str, Any]:
+                            allow_hidden_processes: bool = False,
+                            allow_unreceipted: bool = False) -> dict[str, Any]:
     root = Path(root).resolve()
     if not confirmed:
         raise ValueError("apply requires explicit confirmation (--yes)")
@@ -266,6 +267,7 @@ def apply_workspace_cleanup(root: Path, *, confirmed: bool = False, max_depth: i
                 project, confirmed=True, include_manual=include_manual,
                 expected_plan_id=project_plan.get("planId"),
                 allow_hidden_processes=allow_hidden_processes,
+                allow_unreceipted=allow_unreceipted,
             ))
         except (OSError, ValueError) as error:
             receipts.append({
@@ -458,12 +460,46 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
 
 def _write_receipt(path: Path, receipt: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    ignore = path.parent.parent / ".gitignore"
-    if not ignore.exists():
-        ignore.write_text("*\n", encoding="utf-8")
+    if path.parent.parent.name == ".fixmem":
+        ignore = path.parent.parent / ".gitignore"
+        if not ignore.exists():
+            ignore.write_text("*\n", encoding="utf-8")
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     os.replace(temporary, path)
+
+
+class _CleanupLock:
+    """Exclusive per-project lock; never silently steals another run's lock."""
+
+    def __init__(self, root: Path) -> None:
+        self.path = root / ".fixmem" / "cleanup.lock"
+        self.held = False
+
+    def acquire(self) -> str | None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            handle = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return "cleanup-lock-held"
+        except OSError as error:
+            return f"cleanup-lock-error: {error}"
+        try:
+            os.write(handle, json.dumps({
+                "pid": os.getpid(), "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }).encode("utf-8"))
+        finally:
+            os.close(handle)
+        self.held = True
+        return None
+
+    def release(self) -> None:
+        if self.held:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+            self.held = False
 
 
 def _remove(root: Path, item: dict[str, Any]) -> str | None:
@@ -500,73 +536,117 @@ def _remove(root: Path, item: dict[str, Any]) -> str | None:
 
 def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool = False,
                   expected_plan_id: str | None = None,
-                  allow_hidden_processes: bool = False) -> dict[str, Any]:
+                  allow_hidden_processes: bool = False,
+                  allow_unreceipted: bool = False) -> dict[str, Any]:
     root = Path(root).resolve()
     if not confirmed:
         raise ValueError("apply requires explicit confirmation (--yes)")
-    plan = cleanup_plan(root, include_manual=include_manual,
-                        allow_hidden_processes=allow_hidden_processes)
-    if not plan.get("passed"):
-        return plan
-    now = time.gmtime()
-    recorded_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", now)
-    if expected_plan_id is not None and plan.get("planId") != expected_plan_id:
+    lock = _CleanupLock(root)
+    lock_error = lock.acquire()
+    if lock_error:
         return {
+            "schema": "fixmem.cleanup-receipt/v1",
+            "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "root": str(root),
+            "dry_run": False,
+            "status": "locked",
+            "passed": False,
+            "error": lock_error,
+            "planned": [], "removed": [], "failed": [], "skipped": [], "warnings": [],
+            "freed_owned_allocated_bytes": 0,
+        }
+    try:
+        plan = cleanup_plan(root, include_manual=include_manual,
+                            allow_hidden_processes=allow_hidden_processes)
+        if not plan.get("passed"):
+            return plan
+        now = time.gmtime()
+        recorded_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", now)
+        if expected_plan_id is not None and plan.get("planId") != expected_plan_id:
+            return {
+                "schema": "fixmem.cleanup-receipt/v1",
+                "recordedAt": recorded_at,
+                "root": str(root),
+                "dry_run": False,
+                "status": "plan-mismatch",
+                "passed": False,
+                "error": "cleanup plan changed: expected planId does not match the current plan",
+                "expectedPlanId": expected_plan_id,
+                "actualPlanId": plan.get("planId"),
+                "planned": [],
+                "removed": [],
+                "failed": [],
+                "skipped": plan["skipped"],
+                "warnings": plan["warnings"],
+                "freed_owned_allocated_bytes": 0,
+            }
+        receipt: dict[str, Any] = {
             "schema": "fixmem.cleanup-receipt/v1",
             "recordedAt": recorded_at,
             "root": str(root),
+            "planId": plan.get("planId"),
             "dry_run": False,
-            "status": "plan-mismatch",
+            "status": "started",
             "passed": False,
-            "error": "cleanup plan changed: expected planId does not match the current plan",
-            "expectedPlanId": expected_plan_id,
-            "actualPlanId": plan.get("planId"),
-            "planned": [],
+            "receiptWritten": False,
+            "planned": [item["path"] for item in plan["candidates"]],
             "removed": [],
             "failed": [],
             "skipped": plan["skipped"],
             "warnings": plan["warnings"],
             "freed_owned_allocated_bytes": 0,
         }
-    receipt: dict[str, Any] = {
-        "schema": "fixmem.cleanup-receipt/v1",
-        "recordedAt": recorded_at,
-        "root": str(root),
-        "planId": plan.get("planId"),
-        "dry_run": False,
-        "status": "started",
-        "passed": False,
-        "planned": [item["path"] for item in plan["candidates"]],
-        "removed": [],
-        "failed": [],
-        "skipped": plan["skipped"],
-        "warnings": plan["warnings"],
-        "freed_owned_allocated_bytes": 0,
-    }
-    path = root / ".fixmem" / "receipts" / f"{time.strftime('%Y%m%dT%H%M%SZ', now)}-{os.getpid()}.json"
+        path = root / ".fixmem" / "receipts" / f"{time.strftime('%Y%m%dT%H%M%SZ', now)}-{os.getpid()}.json"
+        candidates = [path]
+        fallback = os.environ.get("FIXMEM_EMERGENCY_DIR")
+        if fallback:
+            candidates.append(Path(fallback).expanduser().resolve() / f"{root.name}-{path.name}")
 
-    def record() -> None:
-        try:
-            _write_receipt(path, receipt)
-            receipt["receipt"] = str(path.relative_to(root))
-        except OSError as error:
-            # A full disk is the main reason to clean, so it must not stop the cleanup.
-            receipt["warnings"].append(f"receipt not written: {error}")
+        def record() -> OSError | None:
+            last_error: OSError | None = None
+            for candidate in candidates:
+                try:
+                    _write_receipt(candidate, receipt)
+                    receipt["receipt"] = str(candidate)
+                    receipt["receiptWritten"] = True
+                    return None
+                except OSError as error:
+                    last_error = error
+            receipt["receiptWritten"] = False
+            receipt["warnings"].append(f"receipt not written: {last_error}")
+            return last_error
 
-    record()
-    try:
-        for item in plan["candidates"]:
-            error = _remove(root, item)
-            if error:
-                receipt["failed"].append({"path": item["path"], "error": error})
-            else:
-                receipt["removed"].append({**item, "removed": True})
-                receipt["freed_owned_allocated_bytes"] += item["owned_allocated_bytes"]
-        receipt["status"] = "completed-with-errors" if receipt["failed"] else "finished"
-        receipt["passed"] = not receipt["failed"]
-    finally:
-        if receipt["status"] not in {"finished", "completed-with-errors"}:
-            receipt["status"] = "interrupted"
+        initial_error = record()
+        if initial_error is not None and not allow_unreceipted:
+            receipt["status"] = "receipt-failed"
             receipt["passed"] = False
-        record()
-    return receipt
+            receipt["failed"].append({"path": str(path), "error": f"receipt not written: {initial_error}"})
+            return receipt
+        try:
+            for item in plan["candidates"]:
+                error = _remove(root, item)
+                if error:
+                    receipt["failed"].append({"path": item["path"], "error": error})
+                else:
+                    receipt["removed"].append({**item, "removed": True})
+                    receipt["freed_owned_allocated_bytes"] += item["owned_allocated_bytes"]
+            receipt["status"] = "completed-with-errors" if receipt["failed"] else "finished"
+            receipt["passed"] = not receipt["failed"]
+        finally:
+            if receipt["status"] not in {"finished", "completed-with-errors"}:
+                receipt["status"] = "interrupted"
+                receipt["passed"] = False
+            update_error = record()
+            if not receipt["receiptWritten"]:
+                if allow_unreceipted and update_error is not None:
+                    if receipt["status"] == "finished":
+                        receipt["status"] = "finished-unreceipted"
+                        receipt["passed"] = True
+                    elif receipt["status"] == "completed-with-errors":
+                        receipt["passed"] = False
+                elif update_error is not None:
+                    receipt["status"] = "receipt-update-failed"
+                    receipt["passed"] = False
+        return receipt
+    finally:
+        lock.release()

@@ -8,6 +8,8 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Cleanup fails closed when the initial receipt cannot be written; `--allow-unreceipted` is an explicit emergency mode and `FIXMEM_EMERGENCY_DIR` provides a fallback journal
+- Concurrent cleanup applies are blocked by `.fixmem/cleanup.lock`
 - Cleanup fails closed when open files of other users' processes cannot be verified; `--allow-unverified-open-files` is an explicit acknowledgment
 - Cleanup revalidates path type, content and run result immediately before removal
 - Partial removal failures are reported with `status: completed-with-errors` and a non-zero exit code
@@ -20,6 +22,11 @@
 ### Changed
 - `clean --apply` skips `cleanup: manual` entries unless `--include-manual` is given
 - Cleanup plans include a deterministic `planId`; `--expect-plan PLAN_ID` rejects a changed plan before removal
+
+## [0.2.4] - 2026-12-19
+
+### Docs
+- Update README.md
 
 ## [0.2.3] - 2026-12-19
 

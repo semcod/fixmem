@@ -3,11 +3,11 @@
 
 ## AI Cost Tracking
 
-![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.2.3-blue) ![Python](https://img.shields.io/badge/python-3.9+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
-![AI Cost](https://img.shields.io/badge/AI%20Cost-$0.14-orange) ![Human Time](https://img.shields.io/badge/Human%20Time-2.3h-blue) ![Model](https://img.shields.io/badge/Model-openrouter%2Fqwen%2Fqwen3--coder--next-lightgrey)
+![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.2.4-blue) ![Python](https://img.shields.io/badge/python-3.9+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
+![AI Cost](https://img.shields.io/badge/AI%20Cost-$0.16-orange) ![Human Time](https://img.shields.io/badge/Human%20Time-2.4h-blue) ![Model](https://img.shields.io/badge/Model-openrouter%2Fqwen%2Fqwen3--coder--next-lightgrey)
 
-- 🤖 **LLM usage:** $0.1397 (13 commits)
-- 👤 **Human dev:** ~$231 (2.3h @ $100/h, 30min dedup)
+- 🤖 **LLM usage:** $0.1601 (16 commits)
+- 👤 **Human dev:** ~$236 (2.4h @ $100/h, 30min dedup)
 
 Generated on 2026-12-19 using [openrouter/qwen/qwen3-coder-next](https://openrouter.ai/qwen/qwen3-coder-next)
 
@@ -33,6 +33,7 @@ fixmem clean [PATH] --dry-run
 fixmem clean [PATH] --apply --yes
 fixmem clean [PATH] --apply --yes --include-manual  # also remove reviewed cleanup=manual entries
 fixmem clean [PATH] --apply --yes --expect-plan PLAN_ID  # require reviewed dry-run plan
+fixmem clean [PATH] --apply --yes --allow-unreceipted    # explicit emergency mode when no receipt can be written
 fixmem clean ~/github --dry-run              # discover all projects with .cache
 fixmem clean ~/github --apply --yes          # clean all matched temporary/generated paths
 fixmem scan ~/github --json                  # workspace scan
@@ -71,7 +72,9 @@ Each cleanup plan includes a deterministic `planId`. Pass it to `--apply --expec
 
 Limits: overlays outside the project and formats other than qcow2 are not followed, and files opened by other users' processes are visible only to root. The plan lists such gaps it detects under `warnings`; if they affect open-file visibility, cleanup stays blocked unless `--allow-unverified-open-files` is given.
 
-The receipt under `.fixmem/receipts/` is written before the first removal and completed at the end, so an interrupted run leaves the list of planned paths. A receipt reports `status` (`finished`, `completed-with-errors`, `interrupted`, `plan-mismatch`) and `passed`; cleanup exits non-zero when any removal fails or a plan does not match.
+The receipt under `.fixmem/receipts/` is written before the first removal and completed at the end, so an interrupted run leaves the list of planned paths. If the receipt cannot be persisted, cleanup fails closed with `status: receipt-failed` unless the operator explicitly passes `--allow-unreceipted`; an optional `FIXMEM_EMERGENCY_DIR` provides a fallback journal on another filesystem. A receipt reports `status` (`finished`, `finished-unreceipted`, `completed-with-errors`, `interrupted`, `receipt-failed`, `receipt-update-failed`, `plan-mismatch`, `locked`) and `passed`; cleanup exits non-zero when any removal fails or a plan does not match.
+
+An exclusive per-project lock at `.fixmem/cleanup.lock` prevents concurrent `fixmem clean --apply` runs. A stale lock must be inspected and removed manually; fixmem never steals it automatically.
 
 ## Ownership boundaries
 
