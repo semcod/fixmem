@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- `fixmem observe PATH -- COMMAND...` records created/modified/deleted paths from a command and classifies newly created cache candidates without deleting anything
 - Read-only `fixmem xdg --json` report resolves XDG cache/state/data/config roots and classifies cache entries as reviewable generated data; XDG state/data/config cleanup is blocked as `xdg-durable`
 - `CACHEDIR.TAG` cache declarations are discovered, classified and require review before `.cache` writes
 - `discover --include-nested` and `audit --include-nested` support monorepo/nested project discovery

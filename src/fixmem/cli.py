@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import __version__, audit, cachefile, diagnostics, memory, storage, xdg
+from . import __version__, audit, cachefile, diagnostics, memory, observe, storage, xdg
 
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
@@ -209,6 +209,66 @@ def cmd_xdg(args: argparse.Namespace) -> int:
     return 0
 
 
+def _observe_tokens(args: argparse.Namespace) -> tuple[Path, list[str], bool, int, float | None]:
+    tokens = list(args.tokens)
+    if "--" not in tokens:
+        raise ValueError("usage: fixmem observe [OPTIONS] [PATH] -- COMMAND...")
+    separator = tokens.index("--")
+    options = tokens[:separator]
+    command = tokens[separator + 1:]
+    if not command:
+        raise ValueError("observe requires a command after --")
+    as_json = args.json
+    max_files = observe.DEFAULT_MAX_FILES
+    timeout = None
+    path_value = "."
+    index = 0
+    while index < len(options):
+        token = options[index]
+        if token == "--json":
+            as_json = True
+        elif token in {"--max-files", "--timeout"}:
+            if index + 1 >= len(options):
+                raise ValueError(f"{token} requires a value")
+            value = options[index + 1]
+            index += 1
+            if token == "--max-files":
+                max_files = int(value)
+            else:
+                timeout = float(value)
+        elif token.startswith("--max-files="):
+            max_files = int(token.split("=", 1)[1])
+        elif token.startswith("--timeout="):
+            timeout = float(token.split("=", 1)[1])
+        elif token.startswith("-"):
+            raise ValueError(f"unknown observe option: {token}")
+        elif path_value == ".":
+            path_value = token
+        else:
+            raise ValueError(f"unexpected observe argument: {token}")
+        index += 1
+    return Path(path_value), command, as_json, max_files, timeout
+
+
+def cmd_observe(args: argparse.Namespace) -> int:
+    path, command, as_json, max_files, timeout = _observe_tokens(args)
+    report = observe.run_observe(path, command, max_files=max_files, timeout=timeout)
+    if as_json:
+        _emit(report, as_json=True)
+    else:
+        print(f"command exit: {report['exitCode']} ({report['durationSeconds']}s)")
+        print(f"created={len(report['created'])} modified={len(report['modified'])} deleted={len(report['deleted'])}")
+        for item in report["candidates"]:
+            print(f"candidate {item['path']}: {item['disposition']}/{item['cleanup']} — {item['reason']}")
+        for path_value in report["unknownCreated"]:
+            print(f"unknown {path_value}")
+        if report["truncated"]:
+            print("warning: snapshot truncated; results are incomplete")
+    if report["exitCode"] in (None, 0):
+        return 0
+    return int(report["exitCode"])
+
+
 def cmd_cache_list(args: argparse.Namespace) -> int:
     document = cachefile.load_cache(Path(args.path).resolve())
     if args.json:
@@ -331,6 +391,11 @@ def build_parser() -> argparse.ArgumentParser:
     explain.add_argument("path")
     explain.add_argument("--json", action="store_true")
     explain.set_defaults(func=cmd_explain)
+
+    observe_cmd = sub.add_parser("observe", help="Run a command and report filesystem changes (read-only observer)")
+    observe_cmd.add_argument("--json", action="store_true")
+    observe_cmd.add_argument("tokens", nargs=argparse.REMAINDER)
+    observe_cmd.set_defaults(func=cmd_observe)
 
     xdg_cmd = sub.add_parser("xdg", help="Show XDG cache/state/data/config roots and cache entries (read-only)")
     xdg_cmd.add_argument("--json", action="store_true")
