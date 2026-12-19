@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-19
+
+### Docs
+- Update README.md
+
 ## [0.2.1] - 2026-12-19
 
 ### Docs
