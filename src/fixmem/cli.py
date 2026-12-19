@@ -49,7 +49,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if _is_project_root(root):
         report = audit.audit_project(root)
     else:
-        report = audit.audit_workspace(root, max_depth=args.depth, recursive=getattr(args, "recursive", False))
+        report = audit.audit_workspace(root, max_depth=args.depth,
+                                       recursive=getattr(args, "recursive", False),
+                                       include_nested=getattr(args, "include_nested", False))
         if report.get("schema") == "fixmem.workspace-cache-audit/v1" and report.get("projectCount", 0) == 0:
             report = audit.audit_project(root)
     if args.write:
@@ -190,7 +192,8 @@ def cmd_explain(args: argparse.Namespace) -> int:
 
 
 def cmd_cache_coverage(args: argparse.Namespace) -> int:
-    payload = diagnostics.cache_coverage(Path(args.path), recursive=args.recursive, max_depth=args.depth)
+    payload = diagnostics.cache_coverage(Path(args.path), recursive=args.recursive, max_depth=args.depth,
+                                         include_nested=args.include_nested)
     _emit(payload, as_json=args.json)
     return 0
 
@@ -225,16 +228,22 @@ def cmd_cache_match(args: argparse.Namespace) -> int:
 
 def _is_project_root(root: Path) -> bool:
     cache = root / ".cache"
-    return cache.is_file() or cache.is_symlink()
+    if cache.is_file() or cache.is_symlink():
+        return True
+    if not root.is_dir() or not storage.has_project_marker(root):
+        return False
+    return not storage.discover_projects(root, require_cache=True)
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
     root = Path(args.path).resolve()
-    projects = storage.discover_projects(root, max_depth=args.depth, require_cache=not args.recursive)
+    projects = storage.discover_projects(root, max_depth=args.depth, require_cache=not args.recursive,
+                                         include_nested=args.include_nested)
     payload = {
         "schema": "fixmem.discovery/v1",
         "root": str(root),
         "recursive": args.recursive,
+        "includeNested": args.include_nested,
         "projects": [
             {"root": str(project), "hasCache": (project / ".cache").is_file() or (project / ".cache").is_symlink()}
             for project in projects
@@ -309,6 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     audit_cmd.add_argument("--recursive", action="store_true", help="Discover projects without .cache using repository markers")
     audit_cmd.add_argument("--write", action="store_true", help="Merge discovered entries into .cache")
     audit_cmd.add_argument("--include-review", action="store_true", help="Also write review-required suggestions")
+    audit_cmd.add_argument("--include-nested", action="store_true", help="Include projects nested inside another project")
     audit_cmd.add_argument("--project")
     audit_cmd.add_argument("--json", action="store_true")
     audit_cmd.set_defaults(func=cmd_audit)
@@ -327,6 +337,7 @@ def build_parser() -> argparse.ArgumentParser:
     discover.add_argument("path", nargs="?", default=".")
     discover.add_argument("--depth", type=int, default=4)
     discover.add_argument("--recursive", action="store_true", help="Include projects without .cache using repository markers")
+    discover.add_argument("--include-nested", action="store_true", help="Discover projects nested inside projects/repositories")
     discover.add_argument("--json", action="store_true")
     discover.set_defaults(func=cmd_discover)
 
@@ -386,6 +397,7 @@ def build_parser() -> argparse.ArgumentParser:
     coverage.add_argument("path", nargs="?", default=".")
     coverage.add_argument("--depth", type=int, default=4)
     coverage.add_argument("--recursive", action="store_true")
+    coverage.add_argument("--include-nested", action="store_true")
     coverage.add_argument("--json", action="store_true")
     coverage.set_defaults(func=cmd_cache_coverage)
 
@@ -402,6 +414,7 @@ def build_parser() -> argparse.ArgumentParser:
     cache_audit.add_argument("--recursive", action="store_true")
     cache_audit.add_argument("--write", action="store_true")
     cache_audit.add_argument("--include-review", action="store_true")
+    cache_audit.add_argument("--include-nested", action="store_true")
     cache_audit.add_argument("--project")
     cache_audit.add_argument("--json", action="store_true")
     cache_audit.set_defaults(func=cmd_audit)
