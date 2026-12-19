@@ -39,6 +39,8 @@ fixmem scan ~/github --json                  # workspace scan
 fixmem audit [PATH] --json                   # find undeclared cache/build paths
 fixmem audit [PATH] --write                  # merge safe discovered entries into .cache
 fixmem audit [PATH] --write --include-review # also write build/dist/node_modules-style review entries
+fixmem audit [PATH] --recursive --include-nested # include projects nested inside a project/repository
+fixmem discover [PATH] --recursive --include-nested --json
 fixmem classify PATH... --json              # classify files/directories (read-only)
 fixmem explain PATH --json                  # explain declarations, detection, safety, usage
 fixmem cache coverage PATH --recursive      # declared vs discovered coverage
@@ -49,7 +51,7 @@ fixmem cache verify PATH --recursive        # structural + semantic validation
 
 By default `--write`/`reconcile --apply` adds only safe cache suggestions; review-required suggestions (`build`, `dist`, `node_modules`, `target`, `work/*`, etc.) require `--include-review`. Reconcile output includes an added-entry diff.
 
-`fixmem audit` walks a project (or every project under a workspace with `--recursive`, including projects without `.cache`) and reports known regenerable paths that are missing from `.cache`; `--write` merges safe suggestions into the file. `fixmem discover PATH --recursive` lists project roots without requiring `.cache`.
+`fixmem audit` walks a project (or every project under a workspace with `--recursive`, including projects without `.cache`) and reports known regenerable paths that are missing from `.cache`; `--write` merges safe suggestions into the file. `fixmem discover PATH --recursive` lists project roots without requiring `.cache`; add `--include-nested` to include projects inside a monorepo or repository. Directories containing a valid `CACHEDIR.TAG` signature are reported as `source: cachedir-tag` cache candidates, require review before `.cache` is written, and are classified as `generated` / `cleanup: manual`. CLI commands recognize projects without `.cache` from standard repository manifests, while a directory that only groups nested projects is treated as a workspace. `--depth` counts the root as depth 0 and is exact.
 
 When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projects with a regular `.cache` (up to `--depth`, default 4) and process all of them together. Each project writes its own receipt under `.fixmem/receipts/`; matched directories are removed recursively with their contents, while symlinks, durable/protected/evidence entries and non-matching files are never touched.
 

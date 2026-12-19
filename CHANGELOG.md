@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+- `CACHEDIR.TAG` cache declarations are discovered, classified and require review before `.cache` writes
+- `discover --include-nested` and `audit --include-nested` support monorepo/nested project discovery
+- CLI project-root detection recognizes repository manifests without requiring `.cache`
+
 ### Fixed
 - Cleanup fails closed when open files of other users' processes cannot be verified; `--allow-unverified-open-files` is an explicit acknowledgment
 - Cleanup revalidates path type, content and run result immediately before removal

@@ -9,3 +9,4 @@ Ticket storage is local file-based for the initial scaffold.
 | ticket-003 | application | IN_PROGRESS | Guards for destructive cleanup |
 | ticket-004 | application | IN_PROGRESS | Read-only diagnostics: classify, explain, coverage, verify |
 | ticket-005 | application | IN_PROGRESS | Cleanup plan integrity, fail-closed visibility and pre-removal checks |
+| ticket-008 | application | IN_PROGRESS | CACHEDIR.TAG, nested discovery and project markers |
