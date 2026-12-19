@@ -23,6 +23,11 @@
 - `clean --apply` skips `cleanup: manual` entries unless `--include-manual` is given
 - Cleanup plans include a deterministic `planId`; `--expect-plan PLAN_ID` rejects a changed plan before removal
 
+## [0.2.5] - 2026-12-19
+
+### Docs
+- Update README.md
+
 ## [0.2.4] - 2026-12-19
 
 ### Docs
