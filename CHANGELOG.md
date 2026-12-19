@@ -1,0 +1,39 @@
+# Changelog
+
+## [Unreleased]
+
+## [0.1.1] - 2026-12-19
+
+### Docs
+- Update AGENTS.md
+- Update CHANGELOG.md
+- Update README.md
+- Update TODO.md
+- Update docs/README.md
+- Update docs/architecture.md
+- Update project/TICKETS.md
+- Update project/ticket-001/README.md
+
+### Test
+- Update tests/test_fixmem.py
+
+### Other
+- Update .cache
+- Update .env.example
+- Update .gitignore
+- Update .wellmanifest/adoption.json
+- Update LICENSE
+- Update VERSION
+- Update project/ticket-001/intent.json
+- Update uv.lock
+
+
+## 0.1.0 - 2026-12-19
+
+- Initial `fixmem` package for RAM/swap and storage inspection.
+- Extracted storage decision rules and date-partition retention scanning from
+  `semcod/fixos`.
+- Reads the same memory/swap facts as `semcod/fixswap` and reports the
+  compatible policy decision without mutating host settings.
+- Added `.cache` creation, validation, matching and receipted dry-run cleanup.
+- Added renewable cache defaults (`__pycache__`, `.pytest_cache`, ruff/mypy/code2llm caches, `build`, `dist`, `*.egg-info`, libguestfs cache).

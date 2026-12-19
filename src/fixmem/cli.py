@@ -1,0 +1,205 @@
+"""Command-line interface for fixmem."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+from . import __version__, cachefile, memory, storage
+
+
+def _emit(value: Any, *, as_json: bool = False) -> None:
+    if as_json:
+        print(json.dumps(value, indent=2, ensure_ascii=False, sort_keys=True))
+    else:
+        print(value if isinstance(value, str) else json.dumps(value, indent=2, ensure_ascii=False))
+
+
+def _parse_kv(value: str) -> tuple[str, str]:
+    key, separator, raw = value.partition("=")
+    if not separator or not key:
+        raise argparse.ArgumentTypeError(f"expected key=value: {value}")
+    return key, raw
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    payload = memory.memory_status(limit=args.limit)
+    if args.json:
+        _emit(payload, as_json=True)
+    else:
+        snapshot, policy = payload["snapshot"], payload["policy"]
+        print(f"RAM: {snapshot['ram_percent']}% used, {snapshot['ram_available_bytes']} B available")
+        print(f"SWAP: {snapshot['swap_percent']}% used, swappiness={snapshot['swappiness']}")
+        print(f"fixswap-compatible target: {policy['target']} (available {policy['available_percent']}%, read-only)")
+        for row in payload["top_processes"]:
+            print(f"  {row['pid']:>7} {row['name']:<24} RSS={row['rss_bytes']} SWAP={row['vmswap_bytes']}")
+    return 0
+
+
+def cmd_storage(args: argparse.Namespace) -> int:
+    payload = storage.storage_status(args.path)
+    _emit(payload, as_json=args.json)
+    return 0
+
+
+def cmd_cache_init(args: argparse.Namespace) -> int:
+    root = Path(args.path).resolve()
+    entries = cachefile.default_entries(args.profile)
+    if args.pattern:
+        for raw in args.pattern:
+            key, value = _parse_kv(raw)
+            if key == "pattern":
+                entries.append({
+                    "pattern": value, "kind": "any", "disposition": "temporary",
+                    "cleanup": "manual", "reason": "Explicitly declared temporary location",
+                })
+    document = cachefile.write_cache(root, entries, project=args.project, merge=args.merge, force=args.force)
+    _emit({"schema": cachefile.SCHEMA, "file": str(root / ".cache"),
+           "entries": len(document["entries"]), "profile": args.profile}, as_json=args.json)
+    return 0
+
+
+def cmd_cache_add(args: argparse.Namespace) -> int:
+    root = Path(args.path).resolve()
+    entry = {
+        "pattern": args.pattern,
+        "kind": args.kind,
+        "disposition": args.disposition,
+        "cleanup": args.cleanup,
+        "reason": args.reason,
+    }
+    document = cachefile.add_entry(root, entry, project=args.project)
+    _emit({"schema": cachefile.SCHEMA, "file": str(root / ".cache"),
+           "entries": len(document["entries"])}, as_json=args.json)
+    return 0
+
+
+def cmd_cache_validate(args: argparse.Namespace) -> int:
+    result = cachefile.validate_path(Path(args.path))
+    _emit(result, as_json=args.json)
+    return 0 if result["passed"] else 1
+
+
+def cmd_cache_list(args: argparse.Namespace) -> int:
+    document = cachefile.load_cache(Path(args.path).resolve())
+    if args.json:
+        _emit(document, as_json=True)
+    else:
+        for entry in document["entries"]:
+            print(f"{entry['disposition']:<10} {entry['cleanup']:<13} {entry['pattern']} — {entry['reason']}")
+    return 0
+
+
+def cmd_cache_match(args: argparse.Namespace) -> int:
+    root = Path(args.path).resolve()
+    document = cachefile.load_cache(root)
+    matches = cachefile.match_entries(root, document)
+    if args.json:
+        _emit({"root": str(root), "matches": matches}, as_json=True)
+    else:
+        for match in matches:
+            print(f"{match['path']} ({match['entry']['disposition']}/{match['entry']['cleanup']})")
+    return 0
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    payload = storage.scan_project(Path(args.path))
+    _emit(payload, as_json=args.json)
+    return 0 if payload.get("passed") else 1
+
+
+def cmd_clean(args: argparse.Namespace) -> int:
+    root = Path(args.path).resolve()
+    if args.apply:
+        if not args.yes:
+            print("refusing --apply without --yes")
+            return 2
+        payload = storage.apply_cleanup(root, confirmed=True)
+    else:
+        payload = storage.cleanup_plan(root)
+    _emit(payload, as_json=args.json)
+    return 0 if payload.get("passed", True) else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="fixmem", description="RAM/storage inspection and project .cache lifecycle")
+    parser.add_argument("--version", action="version", version="fixmem " + __version__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    status = sub.add_parser("status", help="Show RAM/swap snapshot and top processes")
+    status.add_argument("--json", action="store_true")
+    status.add_argument("--limit", type=int, default=10)
+    status.set_defaults(func=cmd_status)
+
+    storage_cmd = sub.add_parser("storage", help="Show filesystem usage")
+    storage_cmd.add_argument("path", nargs="?", default=".")
+    storage_cmd.add_argument("--json", action="store_true")
+    storage_cmd.set_defaults(func=cmd_storage)
+
+    scan = sub.add_parser("scan", help="Scan .cache matches and sizes")
+    scan.add_argument("path", nargs="?", default=".")
+    scan.add_argument("--json", action="store_true")
+    scan.set_defaults(func=cmd_scan)
+
+    clean = sub.add_parser("clean", help="Plan or apply cleanup of .cache matches")
+    clean.add_argument("path", nargs="?", default=".")
+    clean.add_argument("--dry-run", action="store_true", default=True)
+    clean.add_argument("--apply", action="store_true")
+    clean.add_argument("--yes", action="store_true")
+    clean.add_argument("--json", action="store_true")
+    clean.set_defaults(func=cmd_clean)
+
+    cache = sub.add_parser("cache", help="Manage project .cache declarations")
+    cache_sub = cache.add_subparsers(dest="cache_command", required=True)
+
+    init = cache_sub.add_parser("init", help="Create .cache for a project")
+    init.add_argument("path", nargs="?", default=".")
+    init.add_argument("--profile", choices=["generic", "artifacts"], default="generic")
+    init.add_argument("--artifacts", action="store_true", help="Use the paxlet-com/artifacts temporary locations")
+    init.add_argument("--project")
+    init.add_argument("--pattern", action="append", help="pattern=... (repeatable)")
+    init.add_argument("--merge", action="store_true")
+    init.add_argument("--force", action="store_true")
+    init.add_argument("--json", action="store_true")
+    init.set_defaults(func=cmd_cache_init, resolver=lambda args: setattr(args, "profile", "artifacts") if args.artifacts else None)
+
+    add = cache_sub.add_parser("add", help="Add one .cache entry")
+    add.add_argument("path", nargs="?", default=".")
+    add.add_argument("pattern")
+    add.add_argument("--kind", choices=sorted(cachefile.KINDS), default="any")
+    add.add_argument("--disposition", choices=sorted(cachefile.DISPOSITIONS), default="temporary")
+    add.add_argument("--cleanup", choices=sorted(cachefile.CLEANUP), default="manual")
+    add.add_argument("--reason", required=True)
+    add.add_argument("--project")
+    add.add_argument("--json", action="store_true")
+    add.set_defaults(func=cmd_cache_add)
+
+    validate = cache_sub.add_parser("validate", help="Validate .cache")
+    validate.add_argument("path", nargs="?", default=".")
+    validate.add_argument("--json", action="store_true")
+    validate.set_defaults(func=cmd_cache_validate)
+
+    listing = cache_sub.add_parser("list", help="List .cache entries")
+    listing.add_argument("path", nargs="?", default=".")
+    listing.add_argument("--json", action="store_true")
+    listing.set_defaults(func=cmd_cache_list)
+
+    match = cache_sub.add_parser("match", help="Show paths matched by .cache")
+    match.add_argument("path", nargs="?", default=".")
+    match.add_argument("--json", action="store_true")
+    match.set_defaults(func=cmd_cache_match)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "resolver", None):
+        args.resolver(args)
+    try:
+        return args.func(args)
+    except (OSError, ValueError, FileExistsError) as error:
+        print(f"fixmem: {error}")
+        return 1

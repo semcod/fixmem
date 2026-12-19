@@ -1,0 +1,21 @@
+{
+  "home": "semcod",
+  "shape": "runtime_service",
+  "runtimeOwner": "semcod",
+  "adopt": [
+    {
+      "id": "wellmanifest/cache",
+      "source": "https://github.com/wellmanifest/cache",
+      "revision": null,
+      "status": "pending_upstream_verification",
+      "localArtifacts": [".cache", "src/fixmem/cachefile.py"]
+    },
+    {
+      "id": "wellmanifest/docs",
+      "source": "https://github.com/wellmanifest/docs",
+      "revision": null,
+      "status": "pending_upstream_verification",
+      "localArtifacts": ["docs/README.md", "docs/architecture.md"]
+    }
+  ]
+}

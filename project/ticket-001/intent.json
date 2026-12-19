@@ -1,0 +1,17 @@
+{
+  "ticket": "ticket-001",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "TODO.md",
+    "pyproject.toml",
+    "VERSION",
+    ".cache",
+    "project/**"
+  ]
+}
