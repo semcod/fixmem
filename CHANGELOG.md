@@ -3,18 +3,9 @@
 ## [Unreleased]
 
 ### Added
-- `clean --image-root PATH` also looks for disk images outside the project
-- Tests run on pull requests and pushes to main
 - `CACHEDIR.TAG` cache declarations are discovered, classified and require review before `.cache` writes
 - `discover --include-nested` and `audit --include-nested` support monorepo/nested project discovery
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
-
-### Fixed
-- The cleanup lock is held on the project folder: the 0.2.4 lock file could not be written on a full disk and then blocked every later run
-- Tool caches no longer trigger the disk image scan and its warnings
-- Commands treat a folder that has a manifest but only groups repositories as a workspace
-
-## [0.2.4] - 2026-12-19
 
 ### Fixed
 - Cleanup fails closed when the initial receipt cannot be written; `--allow-unreceipted` is an explicit emergency mode and `FIXMEM_EMERGENCY_DIR` provides a fallback journal
@@ -22,16 +13,6 @@
 - Cleanup fails closed when open files of other users' processes cannot be verified; `--allow-unverified-open-files` is an explicit acknowledgment
 - Cleanup revalidates path type, content and run result immediately before removal
 - Partial removal failures are reported with `status: completed-with-errors` and a non-zero exit code
-
-### Changed
-- Cleanup plans include a deterministic `planId`; `--expect-plan PLAN_ID` rejects a changed plan before removal
-
-### Docs
-- Update README.md
-
-## [0.2.3] - 2026-12-19
-
-### Fixed
 - `clean` keeps qcow2 bases used by other images, folders holding databases, and runs that failed or have no recorded result
 - `clean` no longer follows a symlink and removes its target
 - Git protection uses the repository enclosing each path
@@ -40,6 +21,19 @@
 
 ### Changed
 - `clean --apply` skips `cleanup: manual` entries unless `--include-manual` is given
+- Cleanup plans include a deterministic `planId`; `--expect-plan PLAN_ID` rejects a changed plan before removal
+
+## [0.2.5] - 2026-12-19
+
+### Docs
+- Update README.md
+
+## [0.2.4] - 2026-12-19
+
+### Docs
+- Update README.md
+
+## [0.2.3] - 2026-12-19
 
 ### Docs
 - Update README.md
