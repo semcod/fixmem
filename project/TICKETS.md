@@ -14,4 +14,5 @@ Ticket storage is local file-based for the initial scaffold.
 | ticket-008 | application | IN_PROGRESS | CACHEDIR.TAG, nested discovery and project markers |
 | ticket-009 | application | IN_PROGRESS | Descriptor-based removal and symlink/device race checks |
 | ticket-010 | application | IN_PROGRESS | XDG cache/state/data discovery and durable-path protection |
+| ticket-011 | application | IN_PROGRESS | Observe command effects and classify newly created cache candidates |
 | ticket-012 | application | IN_PROGRESS | Dry-run target-free optimizer with regeneration-cost strategies |

@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-011",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Observe command filesystem changes and classify newly created cache candidates",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}
