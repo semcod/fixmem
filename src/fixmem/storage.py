@@ -292,6 +292,16 @@ def cleanup_plan(root: Path) -> dict[str, Any]:
             "reason": entry["reason"],
             **usage,
         })
+    kept: list[dict[str, Any]] = []
+    kept_parts: list[tuple[str, ...]] = []
+    for item in sorted(candidates, key=lambda row: (len(Path(row["path"]).parts), row["path"])):
+        parts = Path(item["path"]).parts
+        if any(len(parts) > len(parent) and parts[:len(parent)] == parent for parent in kept_parts):
+            skipped.append({"path": item["path"], "reason": "covered-by-parent"})
+            continue
+        kept.append(item)
+        kept_parts.append(parts)
+    candidates = kept
     return {
         "schema": "fixmem.cleanup-plan/v1",
         "root": str(root),

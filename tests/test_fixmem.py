@@ -55,12 +55,17 @@ class FixmemTests(unittest.TestCase):
             (root / "work" / "mini-pc-lab-demo").mkdir(parents=True)
             (root / "work" / "mini-pc-lab-demo" / "blob.qcow2").write_bytes(b"x" * 1024)
             (root / "keep.txt").write_text("keep")
+            (root / "__pycache__").mkdir()
+            (root / "__pycache__" / "mod.pyc").write_bytes(b"pyc")
             cachefile.write_cache(root, cachefile.default_entries("generic"))
             scan = storage.scan_project(root)
             self.assertTrue(scan["passed"])
             self.assertEqual(scan["entries"][0]["path"], "work/mini-pc-lab-demo")
             plan = storage.cleanup_plan(root)
             self.assertTrue(plan["dry_run"])
+            paths = [item["path"] for item in plan["candidates"]]
+            self.assertEqual(len(paths), len(set(paths)))
+            self.assertNotIn("__pycache__/mod.pyc", paths)
             self.assertTrue((root / "work" / "mini-pc-lab-demo").exists())
             with self.assertRaises(ValueError):
                 storage.apply_cleanup(root, confirmed=False)
