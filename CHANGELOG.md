@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Read-only `fixmem optimize PATH --target-free 30GiB --strategy min-regeneration-cost --dry-run` plans a minimal-cost subset of cleanup candidates to reach a free-space target without deleting anything
 - Read-only `fixmem xdg --json` report resolves XDG cache/state/data/config roots and classifies cache entries as reviewable generated data; XDG state/data/config cleanup is blocked as `xdg-durable`
 - `CACHEDIR.TAG` cache declarations are discovered, classified and require review before `.cache` writes
 - `discover --include-nested` and `audit --include-nested` support monorepo/nested project discovery

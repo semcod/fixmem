@@ -1,0 +1,107 @@
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from fixmem import optimize, safety, storage  # noqa: E402
+
+
+class OptimizeTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        visible = mock.patch.object(safety, "open_paths", return_value=(set(), 0))
+        visible.start()
+        self.addCleanup(visible.stop)
+
+    def project(self):
+        (self.root / ".pytest_cache").mkdir()
+        (self.root / ".pytest_cache" / "state").write_bytes(b"x" * 2048)
+        (self.root / "__pycache__").mkdir()
+        (self.root / "__pycache__" / "mod.pyc").write_bytes(b"x" * 2048)
+        build = self.root / "build"
+        build.mkdir()
+        (build / "artifact").write_bytes(b"x" * 2048)
+        (self.root / ".cache").write_text(json.dumps({
+            "schema": "wellmanifest.cache/v1",
+            "entries": [
+                {"pattern": ".pytest_cache", "kind": "directory", "disposition": "generated",
+                 "cleanup": "after-success", "reason": "pytest cache"},
+                {"pattern": "**/__pycache__", "kind": "directory", "disposition": "generated",
+                 "cleanup": "after-success", "reason": "bytecode"},
+                {"pattern": "build", "kind": "directory", "disposition": "generated",
+                 "cleanup": "manual", "reason": "build output"},
+            ],
+        }) + "\n")
+
+    def test_parse_size(self):
+        self.assertEqual(optimize.parse_size("30GiB"), 30 * 1024 ** 3)
+        self.assertEqual(optimize.parse_size("1.5MiB"), int(1.5 * 1024 ** 2))
+        self.assertEqual(optimize.parse_size("1000"), 1000)
+        with self.assertRaises(ValueError):
+            optimize.parse_size("many")
+
+    def test_select_candidates_min_cost_and_largest(self):
+        candidates = [
+            {"path": "a", "absolutePath": "/a", "reclaimBytes": 10, "regenerationCostSeconds": 100},
+            {"path": "b", "absolutePath": "/b", "reclaimBytes": 8, "regenerationCostSeconds": 1},
+            {"path": "c", "absolutePath": "/c", "reclaimBytes": 100, "regenerationCostSeconds": 1000},
+        ]
+        selected, achieved = optimize.select_candidates(candidates, 8, "min-regeneration-cost")
+        self.assertTrue(achieved)
+        self.assertEqual([item["path"] for item in selected], ["b"])
+        selected, _ = optimize.select_candidates(candidates, 10, "min-regeneration-cost")
+        self.assertEqual([item["path"] for item in selected], ["a"])
+        selected, _ = optimize.select_candidates(candidates, 10, "largest-first")
+        self.assertEqual([item["path"] for item in selected], ["c"])
+
+    def test_optimize_is_dry_run_and_respects_manual(self):
+        self.project()
+        plan = storage.cleanup_plan(self.root)
+        free = shutil.disk_usage(self.root).free
+        target = free + 4096
+        report = optimize.optimize(self.root, target_free_bytes=target)
+        self.assertEqual(report["schema"], "fixmem.optimize-plan/v1")
+        self.assertTrue(report["dryRun"])
+        self.assertTrue(report["readOnly"])
+        self.assertTrue(report["targetAchieved"])
+        self.assertGreaterEqual(report["selectedReclaimBytes"], report["neededBytes"])
+        self.assertNotIn("build", {item["path"] for item in report["selected"]})
+        self.assertTrue((self.root / "build" / "artifact").exists())
+        self.assertTrue((self.root / ".pytest_cache" / "state").exists())
+        self.assertTrue((self.root / "__pycache__" / "mod.pyc").exists())
+        all_paths = {item["path"] for item in optimize._candidates(self.root, max_depth=4, include_manual=True)[0]}
+        self.assertIn("build", all_paths)
+        self.assertGreater(plan["potential_owned_allocated_bytes"], 0)
+
+    def test_cli_optimize(self):
+        self.project()
+        env = {"PYTHONPATH": str(ROOT / "src")}
+        result = subprocess.run(
+            [sys.executable, "-m", "fixmem", "optimize", str(self.root),
+             "--target-free", "1GiB", "--json"],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["schema"], "fixmem.optimize-plan/v1")
+        self.assertTrue(payload["dryRun"])
+        impossible = subprocess.run(
+            [sys.executable, "-m", "fixmem", "optimize", str(self.root),
+             "--target-free", "999TiB", "--json"],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        self.assertEqual(impossible.returncode, 1, impossible.stdout + impossible.stderr)
+        self.assertFalse(json.loads(impossible.stdout)["targetAchieved"])
+
+
+if __name__ == "__main__":
+    unittest.main()

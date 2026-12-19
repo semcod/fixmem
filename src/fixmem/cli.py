@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import __version__, audit, cachefile, diagnostics, memory, storage, xdg
+from . import __version__, audit, cachefile, diagnostics, memory, optimize, storage, xdg
 
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
@@ -209,6 +209,30 @@ def cmd_xdg(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_optimize(args: argparse.Namespace) -> int:
+    try:
+        target = optimize.parse_size(args.target_free)
+    except ValueError as error:
+        print(f"fixmem: {error}")
+        return 2
+    report = optimize.optimize(
+        Path(args.path), target_free_bytes=target, strategy=args.strategy,
+        include_manual=args.include_manual, max_depth=args.depth,
+    )
+    if args.json:
+        _emit(report, as_json=True)
+    else:
+        print(f"target free: {report['targetFreeBytes']} B, current: {report['currentFreeBytes']} B, "
+              f"needed: {report['neededBytes']} B")
+        print(f"selected: {report['selectedCount']} path(s), reclaim: {report['selectedReclaimBytes']} B, "
+              f"estimated regeneration: {report['estimatedRegenerationMinutes']} min")
+        for item in report["selected"]:
+            print(f"  {item['path']} ({item['reclaimBytes']} B, {item['regenerationCostSeconds']}s: "
+                  f"{item['regenerationReason']})")
+        print("dry-run only: nothing was deleted")
+    return 0 if report["targetAchieved"] else 1
+
+
 def cmd_cache_list(args: argparse.Namespace) -> int:
     document = cachefile.load_cache(Path(args.path).resolve())
     if args.json:
@@ -331,6 +355,17 @@ def build_parser() -> argparse.ArgumentParser:
     explain.add_argument("path")
     explain.add_argument("--json", action="store_true")
     explain.set_defaults(func=cmd_explain)
+
+    optimize_cmd = sub.add_parser("optimize", help="Plan a subset of cleanup candidates to reach a target free space (dry-run)")
+    optimize_cmd.add_argument("path", nargs="?", default=".")
+    optimize_cmd.add_argument("--target-free", required=True, help="Target free space, e.g. 30GiB")
+    optimize_cmd.add_argument("--strategy", choices=["min-regeneration-cost", "largest-first"],
+                              default="min-regeneration-cost")
+    optimize_cmd.add_argument("--include-manual", action="store_true")
+    optimize_cmd.add_argument("--depth", type=int, default=4)
+    optimize_cmd.add_argument("--dry-run", action="store_true", default=True)
+    optimize_cmd.add_argument("--json", action="store_true")
+    optimize_cmd.set_defaults(func=cmd_optimize)
 
     xdg_cmd = sub.add_parser("xdg", help="Show XDG cache/state/data/config roots and cache entries (read-only)")
     xdg_cmd.add_argument("--json", action="store_true")
