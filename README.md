@@ -72,7 +72,7 @@ Limits: overlays outside the project and formats other than qcow2 are not follow
 
 The receipt under `.fixmem/receipts/` is written before the first removal and completed at the end, so an interrupted run leaves the list of planned paths. If the receipt cannot be persisted, cleanup fails closed with `status: receipt-failed` unless the operator explicitly passes `--allow-unreceipted`; an optional `FIXMEM_EMERGENCY_DIR` provides a fallback journal on another filesystem. A receipt reports `status` (`finished`, `finished-unreceipted`, `completed-with-errors`, `interrupted`, `receipt-failed`, `receipt-update-failed`, `plan-mismatch`, `locked`) and `passed`; cleanup exits non-zero when any removal fails or a plan does not match.
 
-An exclusive per-project lock at `.fixmem/cleanup.lock` prevents concurrent `fixmem clean --apply` runs. A stale lock must be inspected and removed manually; fixmem never steals it automatically.
+An exclusive per-project lock at `.fixmem/cleanup.lock` prevents concurrent `fixmem clean --apply` runs. A stale lock must be inspected and removed manually; fixmem never steals it automatically. Removal walks parent components with `O_NOFOLLOW` directory descriptors, deletes entries relative to those descriptors and rechecks inode/type, mount and content before deleting, so a symlink swap or cross-device traversal fails closed.
 
 ## Ownership boundaries
 

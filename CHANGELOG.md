@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Removal uses directory descriptors plus `O_NOFOLLOW` parent traversal and rejects symlink swaps, inode changes and cross-device traversal
 - Cleanup fails closed when the initial receipt cannot be written; `--allow-unreceipted` is an explicit emergency mode and `FIXMEM_EMERGENCY_DIR` provides a fallback journal
 - Concurrent cleanup applies are blocked by `.fixmem/cleanup.lock`
 - Cleanup fails closed when open files of other users' processes cannot be verified; `--allow-unverified-open-files` is an explicit acknowledgment
