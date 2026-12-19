@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-003",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Guards for destructive cleanup: disk image bases, manual and unverified entries, databases, symlinks, enclosing repositories, container discovery, early receipts",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

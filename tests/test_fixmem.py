@@ -54,6 +54,7 @@ class FixmemTests(unittest.TestCase):
             root = Path(temporary)
             (root / "work" / "mini-pc-lab-demo").mkdir(parents=True)
             (root / "work" / "mini-pc-lab-demo" / "blob.qcow2").write_bytes(b"x" * 1024)
+            (root / "work" / "mini-pc-lab-demo" / "qualification.json").write_text('{"passed": true}')
             (root / "keep.txt").write_text("keep")
             (root / "__pycache__").mkdir()
             (root / "__pycache__" / "mod.pyc").write_bytes(b"pyc")
@@ -107,6 +108,7 @@ class FixmemTests(unittest.TestCase):
                 }])
                 (project / "work" / "job-1").mkdir(parents=True)
                 (project / "work" / "job-1" / "big.qcow2").write_bytes(b"x" * 2048)
+                (project / "work" / "job-1" / "result.json").write_text('{"passed": true}')
                 (project / "__pycache__").mkdir()
                 (project / "__pycache__" / "mod.pyc").write_bytes(b"pyc")
                 (project / ".pytest_cache").mkdir()
@@ -150,6 +152,7 @@ class FixmemTests(unittest.TestCase):
             }])
             (project / "work" / "job").mkdir(parents=True)
             (project / "work" / "job" / "blob").write_text("x")
+            (project / "work" / "job" / "result.json").write_text('{"passed": true}')
             env = {"PYTHONPATH": str(ROOT / "src")}
             dry = subprocess.run(
                 [sys.executable, "-m", "fixmem", "clean", str(workspace), "--json"],

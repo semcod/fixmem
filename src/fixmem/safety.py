@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
+import stat
+import struct
 import subprocess
+from bisect import bisect_left
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +16,11 @@ PROTECTED_PARTS = {
     "localhistory", "backup", "backups", "snapshots",
 }
 DATABASE_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".mdb", ".ibd"}
+# Tools keep their own, rebuildable databases in these folders.
+TOOL_CACHE_NAMES = {"__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+IMAGE_SUFFIXES = {".qcow2", ".qcow", ".raw", ".img", ".vmdk", ".vdi", ".vhdx"}
+QCOW2_MAGIC = b"QFI\xfb"
+RESULT_KEYS = ("passed", "ok", "success")
 
 
 def is_protected_path(relative: str) -> bool:
@@ -19,147 +28,249 @@ def is_protected_path(relative: str) -> bool:
     return bool(parts & {part.casefold() for part in PROTECTED_PARTS})
 
 
-def is_git_repository(root: Path) -> bool:
+def _git(root: Path, *arguments: str) -> bytes | None:
+    # A hook exports GIT_DIR and similar, which would point at another repository.
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     try:
-        result = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
-            capture_output=True, text=True, timeout=5, check=False,
-        )
-        return result.returncode == 0 and result.stdout.strip() == "true"
+        result = subprocess.run(["git", "-C", str(root), *arguments], capture_output=True,
+                                timeout=30, check=False, env=environment)
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
+    return result.stdout if result.returncode == 0 else None
 
 
 def git_tracked_paths(root: Path) -> set[str] | None:
-    """Return tracked paths once per project; None means Git state is unknown."""
-    try:
-        if not (root / ".git").exists() and not (root / ".git").is_symlink():
-            return set()
-    except OSError:
-        return None
-    if not is_git_repository(root):
+    """Return paths tracked by the repository at root; None means unknown."""
+    if not os.path.lexists(Path(root) / ".git"):
         return set()
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z"],
-            capture_output=True, timeout=10, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+    raw = _git(root, "ls-files", "-z")
+    if raw is None:
         return None
-    if result.returncode != 0:
-        return None
-    raw = result.stdout.decode("utf-8", errors="surrogateescape")
-    return {item for item in raw.split("\0") if item}
+    return {item for item in raw.decode("utf-8", errors="surrogateescape").split("\0") if item}
 
 
-def _path_covered(relative: str, tracked: set[str]) -> bool:
-    prefix = relative.rstrip("/") + "/"
-    return any(path == relative or path.startswith(prefix) for path in tracked)
+def _covered(path: str, ordered: list[str]) -> bool:
+    """Tell whether a sorted list holds the path or anything below it."""
+    index = bisect_left(ordered, path)
+    if index < len(ordered) and ordered[index] == path:
+        return True
+    prefix = path.rstrip("/") + "/"
+    index = bisect_left(ordered, prefix)
+    return index < len(ordered) and ordered[index].startswith(prefix)
 
 
 def git_tracked(root: Path, relative: str, tracked: set[str] | None = None) -> bool:
     snapshot = git_tracked_paths(root) if tracked is None else tracked
-    if snapshot is None:
-        return True
-    return _path_covered(relative, snapshot)
+    return True if snapshot is None else _covered(relative, sorted(snapshot))
 
 
-def contains_nested_repository(root: Path, relative: str) -> bool:
-    path = root / relative
-    if not path.is_dir() or path.is_symlink():
-        return False
-    for current, dirs, files in os.walk(path, followlinks=False):
-        current_path = Path(current)
-        if current_path != root and any(name == ".git" for name in dirs + files):
-            return True
-    return False
+class GitIndex:
+    """Answer tracking questions from the repository that encloses each path."""
 
+    def __init__(self) -> None:
+        self._repositories: dict[Path, Path | None] = {}
+        self._tracked: dict[Path, list[str] | None] = {}
 
-def has_foreign_mount(root: Path, relative: str) -> bool:
-    try:
-        root_device = os.lstat(root).st_dev
-        path = root / relative
-        if not path.exists():
+    def _repository(self, folder: Path) -> Path | None:
+        if folder not in self._repositories:
+            if os.path.lexists(folder / ".git"):
+                self._repositories[folder] = folder
+            else:
+                self._repositories[folder] = None if folder == folder.parent else self._repository(folder.parent)
+        return self._repositories[folder]
+
+    def tracks(self, path: Path) -> bool:
+        repository = self._repository(path.parent)
+        if repository is None:
             return False
-        if os.lstat(path).st_dev != root_device:
-            return True
-        if path.is_dir() and not path.is_symlink():
-            for current, dirs, files in os.walk(path, followlinks=False):
-                for name in dirs:
-                    child = os.path.join(current, name)
-                    try:
-                        if os.lstat(child).st_dev != root_device:
-                            return True
-                    except OSError:
-                        continue
-    except OSError:
-        return False
-    return False
+        if repository not in self._tracked:
+            tracked = git_tracked_paths(repository)
+            self._tracked[repository] = None if tracked is None else sorted(tracked)
+        ordered = self._tracked[repository]
+        return True if ordered is None else _covered(path.relative_to(repository).as_posix(), ordered)
 
 
-def is_database_file(root: Path, relative: str) -> bool:
-    path = root / relative
-    if path.suffix.casefold() in DATABASE_SUFFIXES:
+def _is_database(path: str) -> bool:
+    name = os.path.basename(path)
+    if os.path.splitext(name)[1].casefold() in DATABASE_SUFFIXES or name == "PG_VERSION":
         return True
-    if path.is_file() and not path.is_symlink():
+    with open(path, "rb") as stream:
+        return stream.read(16) == b"SQLite format 3\0"
+
+
+def content_problem(path: Path, *, allow_databases: bool = False) -> str | None:
+    """Look through the whole path for content that must not be removed."""
+    unreadable: list[OSError] = []
+    try:
+        device = os.lstat(path.parent).st_dev
+        if os.lstat(path).st_dev != device:
+            return "foreign-mount"
+        if not path.is_dir():
+            walk: Any = [(str(path.parent), [], [path.name])]
+        else:
+            walk = os.walk(path, followlinks=False, onerror=unreadable.append)
+        for current, dirs, files in walk:
+            if ".git" in dirs or ".git" in files:
+                return "nested-repository"
+            for name in dirs:
+                if os.lstat(os.path.join(current, name)).st_dev != device:
+                    return "foreign-mount"
+            for name in files:
+                item = os.path.join(current, name)
+                info = os.lstat(item)
+                if info.st_dev != device:
+                    return "foreign-mount"
+                if not allow_databases and stat.S_ISREG(info.st_mode) and _is_database(item):
+                    return "database-file"
+    except OSError:
+        return "unreadable-content"
+    return "unreadable-content" if unreadable else None
+
+
+def run_result(path: Path) -> str | None:
+    """Check the success recorded by JSON files directly inside a run folder."""
+    results: list[bool] = []
+    try:
+        for item in sorted(path.glob("*.json")) if path.is_dir() else []:
+            try:
+                document = json.loads(item.read_text(encoding="utf-8"))
+            except ValueError:
+                continue
+            if isinstance(document, dict):
+                results += [document[key] for key in RESULT_KEYS if isinstance(document.get(key), bool)]
+    except OSError:
+        return "success-unverified"
+    if False in results:
+        return "run-failed"
+    return None if results else "success-unverified"
+
+
+def _filenames(value: Any) -> list[str]:
+    if isinstance(value, dict):
+        found = [item for key, item in value.items()
+                 if key.rsplit(".", 1)[-1] == "filename" and isinstance(item, str)]
+        return found + [name for item in value.values() for name in _filenames(item)]
+    if isinstance(value, list):
+        return [name for item in value for name in _filenames(item)]
+    return []
+
+
+def _backing_names(stream: Any, header: bytes) -> list[str]:
+    offset, size = struct.unpack(">QI", header[8:20])
+    if not offset or not size:
+        return []
+    stream.seek(offset)
+    name = os.fsdecode(stream.read(min(size, 4096)))
+    if name.startswith("json:"):
         try:
-            with path.open("rb") as stream:
-                return stream.read(16) == b"SQLite format 3\0"
+            names = _filenames(json.loads(name[5:]))
+        except ValueError:
+            names = []
+        return names or [name]
+    return [name]
+
+
+class DiskImages:
+    """Disk images below a project and the base images that they need."""
+
+    def __init__(self, root: Path) -> None:
+        self.unreadable: list[str] = []
+        self._images: list[str] = []
+        self._links: list[tuple[str, str]] = []
+        self._missing: list[tuple[str, str]] = []
+
+        def failed(error: OSError) -> None:
+            self.unreadable.append(str(error.filename))
+
+        for current, dirs, files in os.walk(root, followlinks=False, onerror=failed):
+            dirs[:] = [name for name in dirs if name != ".git"]
+            for name in files:
+                self._read(os.path.join(current, name))
+        self._images.sort()
+
+    def _read(self, path: str) -> None:
+        names: list[str] = []
+        image = os.path.splitext(path)[1].casefold() in IMAGE_SUFFIXES
+        try:
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode) or info.st_size < 512:
+                return
+            with open(path, "rb") as stream:
+                header = stream.read(20)
+                if header[:4] == QCOW2_MAGIC:
+                    image = True
+                    names = _backing_names(stream, header)
         except OSError:
-            return False
-    return False
+            self.unreadable.append(path)
+        if image:
+            self._images.append(path)
+        for name in names:
+            name = name.removeprefix("file:")
+            base = os.path.realpath(os.path.join(os.path.dirname(path), name))
+            if os.path.exists(base):
+                self._links.append((path, base))
+            else:
+                # Recorded in a container or before a move: only the name is left to compare.
+                self._missing.append((path, os.path.basename(name)))
+
+    def problem(self, path: Path) -> str | None:
+        own = str(path)
+        prefix = own + "/"
+
+        def inside(item: str) -> bool:
+            return item == own or item.startswith(prefix)
+
+        if any(inside(base) and not inside(image) for image, base in self._links):
+            return "disk-image-in-use"
+        index = bisect_left(self._images, own)
+        images = []
+        while index < len(self._images) and self._images[index].startswith(own):
+            if inside(self._images[index]):
+                images.append(self._images[index])
+            index += 1
+        if not images:
+            return None
+        names = {os.path.basename(item) for item in images}
+        if self.unreadable or any(name in names and not inside(image) for image, name in self._missing):
+            return "disk-image-unverified"
+        return None
 
 
-def open_paths() -> set[str]:
-    """Resolve paths currently held by processes via /proc (best effort)."""
+def open_paths() -> tuple[set[str], int]:
+    """Return paths held by processes and the number of processes not visible to us."""
     result: set[str] = set()
-    proc = Path("/proc")
-    if not proc.is_dir():
-        return result
-    for entry in proc.glob("[0-9]*"):
+    hidden = 0
+    for entry in Path("/proc").glob("[0-9]*"):
         try:
-            for name in ("cwd", "exe"):
-                try:
-                    target = os.readlink(entry / name)
-                    if target.startswith("/"):
-                        result.add(os.path.realpath(target))
-                except OSError:
-                    pass
-            for fd in (entry / "fd").iterdir():
-                try:
-                    target = os.readlink(fd)
-                except OSError:
-                    continue
-                if target.startswith("/"):
-                    result.add(os.path.realpath(target))
-        except (OSError, PermissionError):
+            if not (entry / "cmdline").read_bytes():
+                continue  # kernel thread or finished process
+            links = [entry / "cwd", entry / "exe", *(entry / "fd").iterdir()]
+        except PermissionError:
+            hidden += 1
             continue
-    return result
+        except OSError:
+            continue
+        for link in links:
+            try:
+                target = os.readlink(link)
+            except OSError:
+                continue
+            if target.startswith("/"):
+                result.add(os.path.realpath(target))
+    return result, hidden
 
 
-def path_in_use(path: Path, open_set: set[str]) -> bool:
-    try:
-        resolved = str(path.resolve())
-    except OSError:
-        return False
-    if resolved in open_set:
-        return True
-    prefix = resolved.rstrip("/") + "/"
-    return any(item.startswith(prefix) for item in open_set)
-
-
-def check_candidate(root: Path, relative: str, entry: dict[str, Any], *, open_set: set[str] | None = None,
-                    tracked_paths: set[str] | None = None) -> str | None:
+def check_candidate(path: Path, relative: str, entry: dict[str, Any], *, git: GitIndex,
+                    opened: list[str]) -> str | None:
+    """Return why a path must stay. ``opened`` must be sorted."""
     if is_protected_path(relative):
         return "protected-path"
-    if git_tracked(root, relative, tracked_paths):
+    if git.tracks(path):
         return "git-tracked"
-    if contains_nested_repository(root, relative):
-        return "nested-repository"
-    if has_foreign_mount(root, relative):
-        return "foreign-mount"
-    if is_database_file(root, relative):
-        return "database-file"
-    if open_set is not None and path_in_use(root / relative, open_set):
+    if _covered(str(path), opened):
         return "open-by-process"
-    return None
+    tool_cache = entry["disposition"] == "generated" and path.name in TOOL_CACHE_NAMES
+    reason = content_problem(path, allow_databases=tool_cache)
+    if reason is None and entry["disposition"] == "temporary" and entry["cleanup"] == "after-success":
+        reason = run_result(path)
+    return reason

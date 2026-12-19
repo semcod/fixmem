@@ -234,11 +234,12 @@ def cmd_clean(args: argparse.Namespace) -> int:
         if not args.yes:
             print("refusing --apply without --yes")
             return 2
-        payload = (storage.apply_workspace_cleanup(root, confirmed=True, max_depth=args.depth)
-                   if workspace else storage.apply_cleanup(root, confirmed=True))
+        payload = (storage.apply_workspace_cleanup(root, confirmed=True, max_depth=args.depth,
+                                                   include_manual=args.include_manual)
+                   if workspace else storage.apply_cleanup(root, confirmed=True, include_manual=args.include_manual))
     else:
-        payload = (storage.cleanup_workspace_plan(root, max_depth=args.depth)
-                   if workspace else storage.cleanup_plan(root))
+        payload = (storage.cleanup_workspace_plan(root, max_depth=args.depth, include_manual=args.include_manual)
+                   if workspace else storage.cleanup_plan(root, include_manual=args.include_manual))
     _emit(payload, as_json=args.json)
     return 0 if payload.get("passed", True) else 1
 
@@ -288,6 +289,8 @@ def build_parser() -> argparse.ArgumentParser:
     clean_mode.add_argument("--dry-run", action="store_true")
     clean_mode.add_argument("--apply", action="store_true")
     clean.add_argument("--yes", action="store_true")
+    clean.add_argument("--include-manual", action="store_true",
+                       help="Also select entries declared with cleanup=manual; review the dry run first")
     clean.add_argument("--json", action="store_true")
     clean.set_defaults(func=cmd_clean)
 

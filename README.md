@@ -31,6 +31,7 @@ fixmem cache validate [PATH]
 fixmem cache match [PATH] --json
 fixmem clean [PATH] --dry-run
 fixmem clean [PATH] --apply --yes
+fixmem clean [PATH] --apply --yes --include-manual  # also remove reviewed cleanup=manual entries
 fixmem clean ~/github --dry-run              # discover all projects with .cache
 fixmem clean ~/github --apply --yes          # clean all matched temporary/generated paths
 fixmem scan ~/github --json                  # workspace scan
@@ -47,7 +48,18 @@ By default `--write`/`reconcile --apply` adds only safe cache suggestions; revie
 
 When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projects with a regular `.cache` (up to `--depth`, default 4) and process all of them together. Each project writes its own receipt under `.fixmem/receipts/`; matched directories are removed recursively with their contents, while symlinks, durable/protected/evidence entries and non-matching files are never touched.
 
-`fixmem clean` is a dry-run by default and `--dry-run`/`--apply` are mutually exclusive. `--apply` requires `--yes`, resolves only paths matched by `.cache` entries with `temporary` or `generated` disposition, writes a receipt under `.fixmem/receipts/`, and applies hard safety blocks for Git-tracked files, nested repositories, protected paths, foreign mounts, database files, symlinks and paths open by running processes.
+`fixmem clean` is a dry-run by default and `--dry-run`/`--apply` are mutually exclusive. `--apply` requires `--yes` and resolves only paths matched by `.cache` entries with `temporary` or `generated` disposition. A path stays, with the reason listed under `skipped`, when:
+
+- `manual-review`: the entry says `cleanup: manual`; add `--include-manual` after reviewing the dry run;
+- `success-unverified`, `run-failed`: a `temporary` entry with `after-success` needs a JSON file directly in the folder with `passed`, `ok` or `success` set to `true`, and none set to `false`;
+- `disk-image-in-use`, `disk-image-unverified`: a qcow2 image elsewhere in the project uses a base from this path, or part of the project could not be read to rule that out;
+- `database-file`: a database is anywhere inside (rebuildable tool caches such as `.mypy_cache` are exempt);
+- `git-tracked`, `nested-repository`, `protected-path`, `foreign-mount`, `symlink`, `unsafe-path`, `open-by-process`, `unreadable-content`;
+- `contains-skipped-path`: something inside it has to stay.
+
+Limits: overlays outside the project and formats other than qcow2 are not followed, and files opened by other users' processes are visible only to root. The plan lists such gaps it detects under `warnings`.
+
+The receipt under `.fixmem/receipts/` is written before the first removal and completed at the end, so an interrupted run leaves the list of planned paths.
 
 ## Ownership boundaries
 
