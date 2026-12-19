@@ -104,6 +104,7 @@ SPECIAL_PATHS = {
 SKIP_DIRS = {
     ".git", ".hg", ".svn", ".venv", "venv", "env", ".worktrees", ".subactor",
     "inputs", "heyasa-candidates", "heyasa-lab-images", "runs", "work",
+    "project", ".planfile", ".koru", ".idea", ".benchmarks", ".github", ".vscode",
 }
 
 
@@ -217,6 +218,41 @@ def discover_cache_candidates(root: Path) -> list[dict[str, Any]]:
     return list(unique.values())
 
 
+def dangerous_rules(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flag broad or unsafe declarations that need semantic review."""
+    findings: list[dict[str, Any]] = []
+    risky_exact = {
+        "work": "Broad work directory can hold unfinished work, VMs or evidence",
+        "work/*": "work/* treats every item under work/ as disposable without checking contents",
+        "*": "Root wildcard can match source, secrets and protected data",
+        "**": "Recursive wildcard can match source, secrets and protected data",
+        "build": "build/ may contain release artifacts or unique outputs; verify contents",
+        "dist": "dist/ may contain release artifacts; verify contents",
+        "node_modules": "node_modules is a dependency tree; verify package manager recovery",
+        "target": "target/ is a build output tree; verify no unique artifacts",
+        ".venv": "Virtual environment may contain local editable state; verify recovery",
+        "venv": "Virtual environment may contain local editable state; verify recovery",
+        "*.egg-info": "Egg metadata may be part of a source distribution; verify",
+        "**/*.egg-info": "Egg metadata may be part of a source distribution; verify",
+    }
+    for entry in entries:
+        pattern = entry.get("pattern", "")
+        reason = risky_exact.get(pattern)
+        if reason is None:
+            if pattern.endswith("/*") and pattern.count("/") == 0:
+                reason = "Top-level wildcard treats every child as disposable"
+            elif pattern in {"**/*", "**"}:
+                reason = "Recursive wildcard treats all descendants as disposable"
+        if reason:
+            findings.append({
+                "pattern": pattern,
+                "severity": "review",
+                "reason": reason,
+                "entry": entry,
+            })
+    return findings
+
+
 def audit_project(root: Path) -> dict[str, Any]:
     root = Path(root).resolve()
     path = root / ".cache"
@@ -246,6 +282,8 @@ def audit_project(root: Path) -> dict[str, Any]:
                 pass
         discovered.append(candidate)
     undeclared = [item for item in discovered if not item["declared"]]
+    entries_for_rules = document["entries"] if document else []
+    risky = dangerous_rules(entries_for_rules)
     return {
         "schema": SCHEMA,
         "root": str(root),
@@ -256,10 +294,16 @@ def audit_project(root: Path) -> dict[str, Any]:
         "declaredPatterns": patterns,
         "discovered": discovered,
         "undeclared": undeclared,
+        "dangerousRules": risky,
+        "semantic": {
+            "passed": cache_status["passed"] and not risky,
+            "dangerousRules": len(risky),
+        },
         "summary": {
             "discovered": len(discovered),
             "declared": len(discovered) - len(undeclared),
             "undeclared": len(undeclared),
+            "dangerousRules": len(risky),
             "undeclaredOwnedAllocatedBytes": sum(item.get("owned_allocated_bytes", 0) for item in undeclared),
         },
         "read_only": True,
@@ -296,21 +340,23 @@ def write_cache_suggestions(root: Path, *, project: str | None = None) -> dict[s
     }
 
 
-def audit_workspace(root: Path, *, max_depth: int = 4) -> dict[str, Any]:
+def audit_workspace(root: Path, *, max_depth: int = 4, recursive: bool = False) -> dict[str, Any]:
     root = Path(root).resolve()
     if (root / ".cache").is_file() or (root / ".cache").is_symlink():
         return audit_project(root)
-    projects = storage.discover_projects(root, max_depth=max_depth)
+    projects = storage.discover_projects(root, max_depth=max_depth, require_cache=not recursive)
     results = [audit_project(project) for project in projects]
     return {
         "schema": "fixmem.workspace-cache-audit/v1",
         "root": str(root),
-        "passed": all(item["cacheFile"]["valid"] for item in results) if results else True,
+        "passed": all(item["semantic"]["passed"] for item in results) if results else True,
         "projects": results,
         "projectCount": len(results),
         "summary": {
             "projects": len(results),
+            "missingCacheFile": sum(1 for item in results if not item["cacheFile"]["exists"]),
             "undeclared": sum(item["summary"]["undeclared"] for item in results),
+            "dangerousRules": sum(item["summary"]["dangerousRules"] for item in results),
             "undeclaredOwnedAllocatedBytes": sum(item["summary"]["undeclaredOwnedAllocatedBytes"] for item in results),
         },
         "read_only": True,

@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import cachefile
+from . import cachefile, safety
 
 
 def _safe_relative(root: Path, relative: str) -> Path | None:
@@ -77,13 +77,44 @@ DISCOVERY_SKIP = {
 }
 
 
-def discover_projects(root: Path, *, max_depth: int = 4) -> list[Path]:
-    """Find descendant project roots with a regular .cache declaration."""
+PROJECT_MARKERS = (
+    ".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod",
+    "composer.json", "pom.xml", "build.gradle", "build.gradle.kts", "Makefile",
+    "setup.py", "setup.cfg",
+)
+
+
+def _is_project_directory(path: Path) -> bool:
+    cache = path / ".cache"
+    try:
+        if cache.is_file() or cache.is_symlink():
+            return True
+    except OSError:
+        pass
+    for marker in PROJECT_MARKERS:
+        try:
+            if (path / marker).exists() or (path / marker).is_symlink():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = True) -> list[Path]:
+    """Find descendant project roots.
+
+    With ``require_cache=True`` only directories with a regular .cache are
+    returned.  With ``require_cache=False`` Git repositories and projects with
+    common manifests are included even when they have no .cache yet.
+    """
     root = Path(root).resolve()
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
-    root_cache = root / ".cache"
-    if root_cache.is_file() or root_cache.is_symlink():
+    if require_cache:
+        root_cache = root / ".cache"
+        if root_cache.is_file() or root_cache.is_symlink():
+            return [root]
+    elif _is_project_directory(root):
         return [root]
     found: list[Path] = []
 
@@ -104,17 +135,23 @@ def discover_projects(root: Path, *, max_depth: int = 4) -> list[Path]:
                 continue
             cache = entry / ".cache"
             try:
-                is_project = cache.is_file() or cache.is_symlink()
+                has_cache = cache.is_file() or cache.is_symlink()
             except OSError:
-                is_project = False
-            if is_project:
-                found.append(entry.resolve())
-                continue
+                has_cache = False
             try:
-                if (entry / ".git").exists():
-                    continue
+                has_git = (entry / ".git").exists() or (entry / ".git").is_symlink()
             except OSError:
-                continue
+                has_git = False
+            if require_cache:
+                if has_cache:
+                    found.append(entry.resolve())
+                    continue
+                if has_git:
+                    continue
+            else:
+                if has_cache or has_git or _is_project_directory(entry):
+                    found.append(entry.resolve())
+                    continue
             walk(entry, depth + 1)
 
     walk(root, 0)
@@ -264,6 +301,7 @@ def cleanup_plan(root: Path) -> dict[str, Any]:
     candidates: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     seen: set[str] = set()
+    open_paths = safety.open_paths()
     for match in cachefile.match_entries(root, document):
         relative = match["path"]
         entry = match["entry"]
@@ -283,13 +321,24 @@ def cleanup_plan(root: Path) -> dict[str, Any]:
         if any(part in {".git", ".subactor", ".worktrees"} for part in Path(relative).parts):
             skipped.append({"path": relative, "reason": "protected-prefix"})
             continue
+        reason = safety.check_candidate(root, relative, entry, open_set=open_paths)
+        if reason:
+            skipped.append({"path": relative, "reason": reason})
+            continue
         usage = measure_path(path)
+        try:
+            info = os.lstat(path)
+            observation = {"dev": info.st_dev, "ino": info.st_ino,
+                           "mtimeNs": info.st_mtime_ns, "bytes": info.st_size}
+        except OSError:
+            observation = None
         candidates.append({
             "path": relative,
             "pattern": match["pattern"],
             "disposition": entry["disposition"],
             "cleanup": entry["cleanup"],
             "reason": entry["reason"],
+            "observation": observation,
             **usage,
         })
     kept: list[dict[str, Any]] = []
@@ -334,6 +383,14 @@ def apply_cleanup(root: Path, *, confirmed: bool = False) -> dict[str, Any]:
             receipt["failed"].append({"path": item["path"], "error": "unsafe-path"})
             continue
         try:
+            if item.get("observation"):
+                current = os.lstat(path)
+                before = item["observation"]
+                if (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size) != (
+                    before["dev"], before["ino"], before["mtimeNs"], before["bytes"]
+                ):
+                    receipt["failed"].append({"path": item["path"], "error": "path changed after plan"})
+                    continue
             if path.is_symlink() or path.is_file():
                 path.unlink()
             elif path.is_dir():

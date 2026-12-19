@@ -49,7 +49,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if _is_project_root(root):
         report = audit.audit_project(root)
     else:
-        report = audit.audit_workspace(root, max_depth=args.depth)
+        report = audit.audit_workspace(root, max_depth=args.depth, recursive=getattr(args, "recursive", False))
         if report.get("schema") == "fixmem.workspace-cache-audit/v1" and report.get("projectCount", 0) == 0:
             report = audit.audit_project(root)
     if args.write:
@@ -59,7 +59,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
             written = [audit.write_cache_suggestions(root, project=args.project)]
         report = {"audit": report, "written": written, "read_only": False}
     _emit(report, as_json=args.json)
-    return 0 if (report.get("audit", report)).get("passed", True) else 1
+    return 0
 
 
 def cmd_cache_init(args: argparse.Namespace) -> int:
@@ -95,9 +95,76 @@ def cmd_cache_add(args: argparse.Namespace) -> int:
 
 
 def cmd_cache_validate(args: argparse.Namespace) -> int:
-    result = cachefile.validate_path(Path(args.path))
+    root = Path(args.path).resolve()
+    if args.recursive and root.is_dir() and not _is_project_root(root):
+        projects = storage.discover_projects(root, max_depth=args.depth, require_cache=True)
+        results = []
+        for project in projects:
+            result = cachefile.validate_path(project)
+            if args.semantic and result["passed"]:
+                apply_audit = audit.audit_project(project)
+                risky = apply_audit.get("dangerousRules", [])
+                if risky:
+                    result = {**result, "passed": False, "findings": result.get("findings", []) + [
+                        {"code": "CACHE-SEMANTIC-001", "severity": "error",
+                         "message": f"dangerous rule {item['pattern']}: {item['reason']}",
+                         "path": str(project / ".cache")}
+                        for item in risky
+                    ]}
+            results.append(result)
+        payload = {"schema": "fixmem.workspace-cache-validation/v1", "root": str(root),
+                   "passed": all(item["passed"] for item in results) if results else True,
+                   "projectCount": len(results), "projects": results, "read_only": True}
+        _emit(payload, as_json=args.json)
+        return 0 if payload["passed"] else 1
+    result = cachefile.validate_path(root)
+    if args.semantic and result["passed"]:
+        project = root if root.is_dir() else root.parent
+        apply_audit = audit.audit_project(project)
+        risky = apply_audit.get("dangerousRules", [])
+        if risky:
+            result = {**result, "passed": False, "findings": result.get("findings", []) + [
+                {"code": "CACHE-SEMANTIC-001", "severity": "error",
+                 "message": f"dangerous rule {item['pattern']}: {item['reason']}",
+                 "path": str((project / ".cache"))}
+                for item in risky
+            ]}
     _emit(result, as_json=args.json)
     return 0 if result["passed"] else 1
+
+
+def cmd_cache_reconcile(args: argparse.Namespace) -> int:
+    root = Path(args.path).resolve()
+    projects = [root] if _is_project_root(root) else storage.discover_projects(
+        root, max_depth=args.depth, require_cache=not args.recursive
+    )
+    reports = []
+    changed = 0
+    for project in projects:
+        report = audit.audit_project(project)
+        entry = {
+            "root": str(project),
+            "missingCacheFile": not report["cacheFile"]["exists"],
+            "undeclared": [item["suggestedEntry"] for item in report["undeclared"]],
+            "dangerousRules": report.get("dangerousRules", []),
+        }
+        if args.apply:
+            if not args.yes:
+                print("refusing --apply without --yes")
+                return 2
+            if entry["undeclared"]:
+                entry["written"] = audit.write_cache_suggestions(project)
+                changed += 1
+        reports.append(entry)
+    payload = {
+        "schema": "fixmem.cache-reconcile/v1",
+        "root": str(root),
+        "dry_run": not args.apply,
+        "projects": reports,
+        "changedProjects": changed,
+    }
+    _emit(payload, as_json=args.json)
+    return 0
 
 
 def cmd_cache_list(args: argparse.Namespace) -> int:
@@ -125,6 +192,24 @@ def cmd_cache_match(args: argparse.Namespace) -> int:
 def _is_project_root(root: Path) -> bool:
     cache = root / ".cache"
     return cache.is_file() or cache.is_symlink()
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    root = Path(args.path).resolve()
+    projects = storage.discover_projects(root, max_depth=args.depth, require_cache=not args.recursive)
+    payload = {
+        "schema": "fixmem.discovery/v1",
+        "root": str(root),
+        "recursive": args.recursive,
+        "projects": [
+            {"root": str(project), "hasCache": (project / ".cache").is_file() or (project / ".cache").is_symlink()}
+            for project in projects
+        ],
+        "projectCount": len(projects),
+        "read_only": True,
+    }
+    _emit(payload, as_json=args.json)
+    return 0
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
@@ -177,16 +262,25 @@ def build_parser() -> argparse.ArgumentParser:
     audit_cmd = sub.add_parser("audit", help="Find cache candidates not declared in .cache")
     audit_cmd.add_argument("path", nargs="?", default=".")
     audit_cmd.add_argument("--depth", type=int, default=4)
+    audit_cmd.add_argument("--recursive", action="store_true", help="Discover projects without .cache using repository markers")
     audit_cmd.add_argument("--write", action="store_true", help="Merge discovered entries into .cache")
     audit_cmd.add_argument("--project")
     audit_cmd.add_argument("--json", action="store_true")
     audit_cmd.set_defaults(func=cmd_audit)
 
+    discover = sub.add_parser("discover", help="Discover projects, including projects without .cache")
+    discover.add_argument("path", nargs="?", default=".")
+    discover.add_argument("--depth", type=int, default=4)
+    discover.add_argument("--recursive", action="store_true", help="Include projects without .cache using repository markers")
+    discover.add_argument("--json", action="store_true")
+    discover.set_defaults(func=cmd_discover)
+
     clean = sub.add_parser("clean", help="Plan or apply cleanup of .cache matches")
     clean.add_argument("path", nargs="?", default=".")
     clean.add_argument("--depth", type=int, default=4, help="Maximum descendant depth for workspace discovery")
-    clean.add_argument("--dry-run", action="store_true", default=True)
-    clean.add_argument("--apply", action="store_true")
+    clean_mode = clean.add_mutually_exclusive_group()
+    clean_mode.add_argument("--dry-run", action="store_true")
+    clean_mode.add_argument("--apply", action="store_true")
     clean.add_argument("--yes", action="store_true")
     clean.add_argument("--json", action="store_true")
     clean.set_defaults(func=cmd_clean)
@@ -218,8 +312,38 @@ def build_parser() -> argparse.ArgumentParser:
 
     validate = cache_sub.add_parser("validate", help="Validate .cache")
     validate.add_argument("path", nargs="?", default=".")
+    validate.add_argument("--depth", type=int, default=4)
+    validate.add_argument("--recursive", action="store_true")
+    validate.add_argument("--semantic", action="store_true")
     validate.add_argument("--json", action="store_true")
     validate.set_defaults(func=cmd_cache_validate)
+
+    cache_audit = cache_sub.add_parser("audit", help="Audit declarations and suggest missing entries")
+    cache_audit.add_argument("path", nargs="?", default=".")
+    cache_audit.add_argument("--depth", type=int, default=4)
+    cache_audit.add_argument("--recursive", action="store_true")
+    cache_audit.add_argument("--write", action="store_true")
+    cache_audit.add_argument("--project")
+    cache_audit.add_argument("--json", action="store_true")
+    cache_audit.set_defaults(func=cmd_audit)
+
+    cache_suggest = cache_sub.add_parser("suggest", help="Suggest missing .cache entries without writing")
+    cache_suggest.add_argument("path", nargs="?", default=".")
+    cache_suggest.add_argument("--depth", type=int, default=4)
+    cache_suggest.add_argument("--recursive", action="store_true")
+    cache_suggest.add_argument("--json", action="store_true")
+    cache_suggest.set_defaults(func=cmd_audit, write=False)
+
+    reconcile = cache_sub.add_parser("reconcile", help="Show or apply missing .cache entries")
+    reconcile.add_argument("path", nargs="?", default=".")
+    reconcile.add_argument("--depth", type=int, default=4)
+    reconcile.add_argument("--recursive", action="store_true")
+    mode = reconcile.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", default=False)
+    mode.add_argument("--apply", action="store_true")
+    reconcile.add_argument("--yes", action="store_true")
+    reconcile.add_argument("--json", action="store_true")
+    reconcile.set_defaults(func=cmd_cache_reconcile)
 
     listing = cache_sub.add_parser("list", help="List .cache entries")
     listing.add_argument("path", nargs="?", default=".")

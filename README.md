@@ -1,12 +1,12 @@
-# fixmem 0.1.1
+# fixmem 0.1.5
 
 
 ## AI Cost Tracking
 
-![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.1.5-blue) ![Python](https://img.shields.io/badge/python-3.9+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
-![AI Cost](https://img.shields.io/badge/AI%20Cost-$0.07-orange) ![Human Time](https://img.shields.io/badge/Human%20Time-1.0h-blue) ![Model](https://img.shields.io/badge/Model-openrouter%2Fqwen%2Fqwen3--coder--next-lightgrey)
+![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.2.0-blue) ![Python](https://img.shields.io/badge/python-3.9+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
+![AI Cost](https://img.shields.io/badge/AI%20Cost-$0.08-orange) ![Human Time](https://img.shields.io/badge/Human%20Time-1.0h-blue) ![Model](https://img.shields.io/badge/Model-openrouter%2Fqwen%2Fqwen3--coder--next-lightgrey)
 
-- 🤖 **LLM usage:** $0.0722 (4 commits)
+- 🤖 **LLM usage:** $0.0832 (5 commits)
 - 👤 **Human dev:** ~$100 (1.0h @ $100/h, 30min dedup)
 
 Generated on 2026-12-19 using [openrouter/qwen/qwen3-coder-next](https://openrouter.ai/qwen/qwen3-coder-next)
@@ -38,15 +38,13 @@ fixmem audit [PATH] --json                   # find undeclared cache/build paths
 fixmem audit [PATH] --write                  # merge discovered entries into .cache
 ```
 
-`.cache` profiles include renewable caches (`__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.code2llm_cache`, `build`, `dist`, `*.egg-info`) and for artifacts the reproducible `cache/libguestfs` and `code2llm_output`.
+`.cache` profiles include safe renewable caches (`**/__pycache__`, `**/*.pyc`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.code2llm_cache`) and for artifacts the reproducible `cache/libguestfs` and `code2llm_output`. Broad `work/*`, `build`, `dist` and `node_modules` rules are intentionally not written by default; `fixmem audit` reports them for review and `--semantic` validation flags them.
 
-`fixmem audit` walks a project (or every project with `.cache` under a workspace) and reports known regenerable paths that are missing from `.cache`; `--write` merges safe suggestions into the file.
+`fixmem audit` walks a project (or every project under a workspace with `--recursive`, including projects without `.cache`) and reports known regenerable paths that are missing from `.cache`; `--write` merges safe suggestions into the file. `fixmem discover PATH --recursive` lists project roots without requiring `.cache`.
 
 When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projects with a regular `.cache` (up to `--depth`, default 4) and process all of them together. Each project writes its own receipt under `.fixmem/receipts/`; matched directories are removed recursively with their contents, while symlinks, durable/protected/evidence entries and non-matching files are never touched.
 
-`fixmem clean` is a dry-run by default. `--apply` requires `--yes`, resolves only
-paths matched by `.cache` entries with `temporary` or `generated` disposition,
-writes a receipt under `.fixmem/receipts/`, and never follows symlinks.
+`fixmem clean` is a dry-run by default and `--dry-run`/`--apply` are mutually exclusive. `--apply` requires `--yes`, resolves only paths matched by `.cache` entries with `temporary` or `generated` disposition, writes a receipt under `.fixmem/receipts/`, and applies hard safety blocks for Git-tracked files, nested repositories, protected paths, foreign mounts, database files, symlinks and paths open by running processes.
 
 ## Ownership boundaries
 

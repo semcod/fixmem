@@ -57,10 +57,14 @@ class FixmemTests(unittest.TestCase):
             (root / "keep.txt").write_text("keep")
             (root / "__pycache__").mkdir()
             (root / "__pycache__" / "mod.pyc").write_bytes(b"pyc")
-            cachefile.write_cache(root, cachefile.default_entries("generic"))
+            entries = cachefile.default_entries("generic") + [{
+                "pattern": "work/mini-pc-lab-*", "kind": "directory", "disposition": "temporary",
+                "cleanup": "after-success", "reason": "test workspace",
+            }]
+            cachefile.write_cache(root, entries)
             scan = storage.scan_project(root)
             self.assertTrue(scan["passed"])
-            self.assertEqual(scan["entries"][0]["path"], "work/mini-pc-lab-demo")
+            self.assertIn("work/mini-pc-lab-demo", {item["path"] for item in scan["entries"]})
             plan = storage.cleanup_plan(root)
             self.assertTrue(plan["dry_run"])
             paths = [item["path"] for item in plan["candidates"]]
@@ -97,7 +101,10 @@ class FixmemTests(unittest.TestCase):
             for name in ("org/one", "org/two", "other/three"):
                 project = workspace / name
                 project.mkdir(parents=True)
-                cachefile.write_cache(project, cachefile.default_entries("generic"))
+                cachefile.write_cache(project, cachefile.default_entries("generic") + [{
+                    "pattern": "work/*", "kind": "directory", "disposition": "temporary",
+                    "cleanup": "after-success", "reason": "test workspace",
+                }])
                 (project / "work" / "job-1").mkdir(parents=True)
                 (project / "work" / "job-1" / "big.qcow2").write_bytes(b"x" * 2048)
                 (project / "__pycache__").mkdir()
@@ -137,7 +144,10 @@ class FixmemTests(unittest.TestCase):
             workspace = Path(temporary)
             project = workspace / "org" / "demo"
             project.mkdir(parents=True)
-            cachefile.write_cache(project, cachefile.default_entries("generic"))
+            cachefile.write_cache(project, cachefile.default_entries("generic") + [{
+                "pattern": "work/*", "kind": "directory", "disposition": "temporary",
+                "cleanup": "after-success", "reason": "test workspace",
+            }])
             (project / "work" / "job").mkdir(parents=True)
             (project / "work" / "job" / "blob").write_text("x")
             env = {"PYTHONPATH": str(ROOT / "src")}
@@ -217,6 +227,95 @@ class FixmemTests(unittest.TestCase):
             self.assertEqual(written.returncode, 0, written.stdout + written.stderr)
             self.assertTrue((root / ".cache").is_file())
             self.assertTrue(cachefile.validate_path(root)["passed"])
+
+    def test_safety_blocks_git_tracked_data_and_nested_repository(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "tracked-cache").mkdir()
+            (root / "tracked-cache" / "keep.txt").write_text("important")
+            subprocess.run(["git", "-C", str(root), "add", "tracked-cache/keep.txt"], check=True)
+            (root / "nested").mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root / "nested", check=True)
+            (root / "nested" / "x").write_text("nested")
+            (root / ".cache").write_text(json.dumps({
+                "schema": "wellmanifest.cache/v1",
+                "entries": [
+                    {"pattern": "tracked-cache", "kind": "directory", "disposition": "temporary", "cleanup": "manual", "reason": "test"},
+                    {"pattern": "nested", "kind": "directory", "disposition": "temporary", "cleanup": "manual", "reason": "test"},
+                ],
+            }) + "\n")
+            plan = storage.cleanup_plan(root)
+            self.assertEqual(plan["candidates"], [])
+            reasons = {item["path"]: item["reason"] for item in plan["skipped"]}
+            self.assertEqual(reasons["tracked-cache"], "git-tracked")
+            self.assertEqual(reasons["nested"], "nested-repository")
+            receipt = storage.apply_cleanup(root, confirmed=True)
+            self.assertEqual(receipt["removed"], [])
+            self.assertTrue((root / "tracked-cache" / "keep.txt").exists())
+            self.assertTrue((root / "nested" / "x").exists())
+
+    def test_cli_rejects_dry_run_and_apply_together(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            env = {"PYTHONPATH": str(ROOT / "src")}
+            result = subprocess.run(
+                [sys.executable, "-m", "fixmem", "clean", temporary, "--dry-run", "--apply", "--yes"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_recursive_discovery_includes_projects_without_cache_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            (workspace / "org" / "with-cache").mkdir(parents=True)
+            cachefile.write_cache(workspace / "org" / "with-cache", cachefile.default_entries("generic"))
+            (workspace / "org" / "no-cache").mkdir(parents=True)
+            (workspace / "org" / "no-cache" / "pyproject.toml").write_text("[project]\nname='demo'\n")
+            (workspace / "org" / "no-cache" / ".pytest_cache").mkdir()
+            discovered = storage.discover_projects(workspace, require_cache=False)
+            self.assertEqual({p.name for p in discovered}, {"with-cache", "no-cache"})
+            report = audit.audit_workspace(workspace, recursive=True)
+            self.assertEqual(report["projectCount"], 2)
+            self.assertEqual(report["summary"]["missingCacheFile"], 1)
+            by_name = {Path(item["root"]).name: item for item in report["projects"]}
+            self.assertFalse(by_name["no-cache"]["cacheFile"]["exists"])
+            self.assertIn(".pytest_cache", {item["path"] for item in by_name["no-cache"]["undeclared"]})
+
+    def test_audit_flags_dangerous_rules_and_semantic_validate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cachefile.write_cache(root, [{
+                "pattern": "work/*", "kind": "directory", "disposition": "temporary",
+                "cleanup": "after-success", "reason": "broad work rule",
+            }])
+            report = audit.audit_project(root)
+            self.assertEqual([item["pattern"] for item in report["dangerousRules"]], ["work/*"])
+            self.assertFalse(report["semantic"]["passed"])
+            env = {"PYTHONPATH": str(ROOT / "src")}
+            result = subprocess.run(
+                [sys.executable, "-m", "fixmem", "cache", "validate", str(root), "--semantic", "--json"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertTrue(any(item["code"] == "CACHE-SEMANTIC-001" for item in payload["findings"]))
+
+    def test_cli_cache_audit_recursive_alias(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            project = workspace / "org" / "demo"
+            project.mkdir(parents=True)
+            (project / "pyproject.toml").write_text("[project]\nname='demo'\n")
+            (project / "__pycache__").mkdir()
+            env = {"PYTHONPATH": str(ROOT / "src")}
+            result = subprocess.run(
+                [sys.executable, "-m", "fixmem", "cache", "audit", str(workspace), "--recursive", "--json"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload.get("projectCount"), 1)
+            self.assertTrue(any(item["path"] == "__pycache__" for item in payload["projects"][0]["undeclared"]))
 
 
 if __name__ == "__main__":
