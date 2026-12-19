@@ -9,3 +9,4 @@ dist/
 .venv/
 venv/
 .env
+/.worktrees/

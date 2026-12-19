@@ -30,19 +30,38 @@ def is_git_repository(root: Path) -> bool:
         return False
 
 
-def git_tracked(root: Path, relative: str) -> bool:
+def git_tracked_paths(root: Path) -> set[str] | None:
+    """Return tracked paths once per project; None means Git state is unknown."""
+    try:
+        if not (root / ".git").exists() and not (root / ".git").is_symlink():
+            return set()
+    except OSError:
+        return None
     if not is_git_repository(root):
-        return False
+        return set()
     try:
         result = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "--", relative],
-            capture_output=True, text=True, timeout=10, check=False,
+            ["git", "-C", str(root), "ls-files", "-z"],
+            capture_output=True, timeout=10, check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return True
+        return None
     if result.returncode != 0:
+        return None
+    raw = result.stdout.decode("utf-8", errors="surrogateescape")
+    return {item for item in raw.split("\0") if item}
+
+
+def _path_covered(relative: str, tracked: set[str]) -> bool:
+    prefix = relative.rstrip("/") + "/"
+    return any(path == relative or path.startswith(prefix) for path in tracked)
+
+
+def git_tracked(root: Path, relative: str, tracked: set[str] | None = None) -> bool:
+    snapshot = git_tracked_paths(root) if tracked is None else tracked
+    if snapshot is None:
         return True
-    return bool(result.stdout.strip())
+    return _path_covered(relative, snapshot)
 
 
 def contains_nested_repository(root: Path, relative: str) -> bool:
@@ -129,10 +148,11 @@ def path_in_use(path: Path, open_set: set[str]) -> bool:
     return any(item.startswith(prefix) for item in open_set)
 
 
-def check_candidate(root: Path, relative: str, entry: dict[str, Any], *, open_set: set[str] | None = None) -> str | None:
+def check_candidate(root: Path, relative: str, entry: dict[str, Any], *, open_set: set[str] | None = None,
+                    tracked_paths: set[str] | None = None) -> str | None:
     if is_protected_path(relative):
         return "protected-path"
-    if git_tracked(root, relative):
+    if git_tracked(root, relative, tracked_paths):
         return "git-tracked"
     if contains_nested_repository(root, relative):
         return "nested-repository"

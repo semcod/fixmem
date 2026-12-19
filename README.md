@@ -35,10 +35,13 @@ fixmem clean ~/github --dry-run              # discover all projects with .cache
 fixmem clean ~/github --apply --yes          # clean all matched temporary/generated paths
 fixmem scan ~/github --json                  # workspace scan
 fixmem audit [PATH] --json                   # find undeclared cache/build paths
-fixmem audit [PATH] --write                  # merge discovered entries into .cache
+fixmem audit [PATH] --write                  # merge safe discovered entries into .cache
+fixmem audit [PATH] --write --include-review # also write build/dist/node_modules-style review entries
 ```
 
 `.cache` profiles include safe renewable caches (`**/__pycache__`, `**/*.pyc`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.code2llm_cache`) and for artifacts the reproducible `cache/libguestfs` and `code2llm_output`. Broad `work/*`, `build`, `dist` and `node_modules` rules are intentionally not written by default; `fixmem audit` reports them for review and `--semantic` validation flags them.
+
+By default `--write`/`reconcile --apply` adds only safe cache suggestions; review-required suggestions (`build`, `dist`, `node_modules`, `target`, `work/*`, etc.) require `--include-review`. Reconcile output includes an added-entry diff.
 
 `fixmem audit` walks a project (or every project under a workspace with `--recursive`, including projects without `.cache`) and reports known regenerable paths that are missing from `.cache`; `--write` merges safe suggestions into the file. `fixmem discover PATH --recursive` lists project roots without requiring `.cache`.
 

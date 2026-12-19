@@ -302,6 +302,7 @@ def cleanup_plan(root: Path) -> dict[str, Any]:
     skipped: list[dict[str, Any]] = []
     seen: set[str] = set()
     open_paths = safety.open_paths()
+    tracked_paths = safety.git_tracked_paths(root)
     for match in cachefile.match_entries(root, document):
         relative = match["path"]
         entry = match["entry"]
@@ -321,7 +322,7 @@ def cleanup_plan(root: Path) -> dict[str, Any]:
         if any(part in {".git", ".subactor", ".worktrees"} for part in Path(relative).parts):
             skipped.append({"path": relative, "reason": "protected-prefix"})
             continue
-        reason = safety.check_candidate(root, relative, entry, open_set=open_paths)
+        reason = safety.check_candidate(root, relative, entry, open_set=open_paths, tracked_paths=tracked_paths)
         if reason:
             skipped.append({"path": relative, "reason": reason})
             continue
