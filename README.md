@@ -32,6 +32,7 @@ fixmem cache match [PATH] --json
 fixmem clean [PATH] --dry-run
 fixmem clean [PATH] --apply --yes
 fixmem clean [PATH] --apply --yes --include-manual  # also remove reviewed cleanup=manual entries
+fixmem clean [PATH] --apply --yes --expect-plan PLAN_ID  # require reviewed dry-run plan
 fixmem clean ~/github --dry-run              # discover all projects with .cache
 fixmem clean ~/github --apply --yes          # clean all matched temporary/generated paths
 fixmem scan ~/github --json                  # workspace scan
@@ -54,12 +55,15 @@ When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projec
 - `success-unverified`, `run-failed`: a `temporary` entry with `after-success` needs a JSON file directly in the folder with `passed`, `ok` or `success` set to `true`, and none set to `false`;
 - `disk-image-in-use`, `disk-image-unverified`: a qcow2 image elsewhere in the project uses a base from this path, or part of the project could not be read to rule that out;
 - `database-file`: a database is anywhere inside (rebuildable tool caches such as `.mypy_cache` are exempt);
+- `open-files-unverified`: open files of processes owned by other users cannot be read; by default cleanup is blocked until the operator explicitly acknowledges this with `--allow-unverified-open-files`;
 - `git-tracked`, `nested-repository`, `protected-path`, `foreign-mount`, `symlink`, `unsafe-path`, `open-by-process`, `unreadable-content`;
 - `contains-skipped-path`: something inside it has to stay.
 
-Limits: overlays outside the project and formats other than qcow2 are not followed, and files opened by other users' processes are visible only to root. The plan lists such gaps it detects under `warnings`.
+Each cleanup plan includes a deterministic `planId`. Pass it to `--apply --expect-plan PLAN_ID` to prove that the operator reviewed exactly the current plan; a changed plan is rejected before any removal. Content and observation checks run again immediately before each removal.
 
-The receipt under `.fixmem/receipts/` is written before the first removal and completed at the end, so an interrupted run leaves the list of planned paths.
+Limits: overlays outside the project and formats other than qcow2 are not followed, and files opened by other users' processes are visible only to root. The plan lists such gaps it detects under `warnings`; if they affect open-file visibility, cleanup stays blocked unless `--allow-unverified-open-files` is given.
+
+The receipt under `.fixmem/receipts/` is written before the first removal and completed at the end, so an interrupted run leaves the list of planned paths. A receipt reports `status` (`finished`, `completed-with-errors`, `interrupted`, `plan-mismatch`) and `passed`; cleanup exits non-zero when any removal fails or a plan does not match.
 
 ## Ownership boundaries
 

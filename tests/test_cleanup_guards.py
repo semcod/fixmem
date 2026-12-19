@@ -32,6 +32,9 @@ class CleanupGuardTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
+        visible = mock.patch.object(safety, "open_paths", return_value=(set(), 0))
+        visible.start()
+        self.addCleanup(visible.stop)
 
     def declare(self, *entries, root=None):
         ((root or self.root) / ".cache").write_text(
