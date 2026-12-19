@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+- `CACHEDIR.TAG` cache declarations are discovered, classified and require review before `.cache` writes
+- `discover --include-nested` and `audit --include-nested` support monorepo/nested project discovery
+- CLI project-root detection recognizes repository manifests without requiring `.cache`
+
 ### Fixed
 - Cleanup fails closed when the initial receipt cannot be written; `--allow-unreceipted` is an explicit emergency mode and `FIXMEM_EMERGENCY_DIR` provides a fallback journal
 - Concurrent cleanup applies are blocked by `.fixmem/cleanup.lock`

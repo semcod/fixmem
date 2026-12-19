@@ -101,6 +101,20 @@ SPECIAL_PATHS = {
     }
 }
 
+CACHEDIR_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+
+
+def has_cachedir_tag(directory: Path) -> bool:
+    """Recognize the standard CACHEDIR.TAG declaration inside a directory."""
+    tag = Path(directory) / "CACHEDIR.TAG"
+    try:
+        with tag.open("rb") as stream:
+            head = stream.read(128)
+    except OSError:
+        return False
+    return CACHEDIR_TAG_SIGNATURE in head
+
+
 SKIP_DIRS = {
     ".git", ".hg", ".svn", ".venv", "venv", "env", ".worktrees", ".subactor",
     "inputs", "heyasa-candidates", "heyasa-lab-images", "runs", "work",
@@ -151,6 +165,14 @@ def discover_cache_candidates(root: Path) -> list[dict[str, Any]]:
                         "reason": "Build workspace directory may contain disposable data; inspect before cleanup",
                         "confidence": "low",
                     })
+                continue
+            if has_cachedir_tag(path):
+                candidates.append({
+                    "path": relative, "suggestedPattern": relative, "kind": "directory",
+                    "disposition": "generated", "cleanup": "manual",
+                    "reason": "CACHEDIR.TAG marks this directory as application cache; verify owner and recovery",
+                    "confidence": "high", "source": "cachedir-tag",
+                })
                 continue
             if name in KNOWN_DIRS or name.endswith(".egg-info"):
                 info = KNOWN_DIRS.get(name, {
@@ -263,6 +285,8 @@ def review_reason(candidate: dict[str, Any]) -> str | None:
     path = str(candidate.get("path", ""))
     pattern = str(candidate.get("suggestedPattern", ""))
     name = Path(path).name
+    if candidate.get("source") == "cachedir-tag":
+        return "CACHEDIR.TAG declares cache; verify the owning application can recreate it before writing"
     if candidate.get("confidence") == "low":
         return "low-confidence discovery heuristic"
     if name in REVIEW_DIR_NAMES or name.endswith(".egg-info"):
@@ -374,11 +398,13 @@ def write_cache_suggestions(root: Path, *, project: str | None = None,
     }
 
 
-def audit_workspace(root: Path, *, max_depth: int = 4, recursive: bool = False) -> dict[str, Any]:
+def audit_workspace(root: Path, *, max_depth: int = 4, recursive: bool = False,
+                    include_nested: bool = False) -> dict[str, Any]:
     root = Path(root).resolve()
     if (root / ".cache").is_file() or (root / ".cache").is_symlink():
         return audit_project(root)
-    projects = storage.discover_projects(root, max_depth=max_depth, require_cache=not recursive)
+    projects = storage.discover_projects(root, max_depth=max_depth, require_cache=not recursive,
+                                         include_nested=include_nested)
     results = [audit_project(project) for project in projects]
     return {
         "schema": "fixmem.workspace-cache-audit/v1",
