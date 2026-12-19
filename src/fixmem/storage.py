@@ -510,13 +510,79 @@ class _CleanupLock:
             self._handle = None
 
 
+_DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+              | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+
+
+def _open_parent_fd(root: Path, relative: str) -> tuple[int, str]:
+    """Walk to a path's parent using directory descriptors and O_NOFOLLOW."""
+    parts = Path(relative).parts
+    if not parts or ".." in parts or relative.startswith("/"):
+        raise OSError("unsafe-path")
+    descriptor = os.open(root, _DIR_FLAGS)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, _DIR_FLAGS, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor, parts[-1]
+
+
+def _empty_directory_fd(descriptor: int, device: int) -> str | None:
+    """Remove contents relative to an open descriptor without following symlinks."""
+    while True:
+        try:
+            with os.scandir(descriptor) as iterator:
+                entries = list(iterator)
+        except OSError as error:
+            return str(error)
+        if not entries:
+            return None
+        changed = False
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    os.unlink(entry.name, dir_fd=descriptor)
+                    changed = True
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    child = os.open(entry.name, _DIR_FLAGS, dir_fd=descriptor)
+                    try:
+                        info = os.fstat(child)
+                        if info.st_dev != device:
+                            return "foreign-mount"
+                        problem = _empty_directory_fd(child, device)
+                        if problem:
+                            return problem
+                    finally:
+                        os.close(child)
+                    os.rmdir(entry.name, dir_fd=descriptor)
+                    changed = True
+                else:
+                    os.unlink(entry.name, dir_fd=descriptor)
+                    changed = True
+            except OSError as error:
+                return str(error)
+        if not changed:
+            return "directory-changed"
+
+
 def _remove(root: Path, item: dict[str, Any]) -> str | None:
-    """Remove one planned path; return the error when it stays."""
-    path = _safe_relative(root, item["path"])
+    """Remove one planned path using descriptors; return the error when it stays."""
+    relative = item["path"]
+    path = _safe_relative(root, relative)
     if path is None:
         return "unsafe-path"
     try:
-        current = os.lstat(path)
+        parent_fd, name = _open_parent_fd(root, relative)
+    except OSError as error:
+        return str(error) if str(error) else "unsafe-path"
+    try:
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         before = item["observation"]
         if before is None or (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size) != (
                 before["dev"], before["ino"], before["mtimeNs"], before["bytes"]):
@@ -534,13 +600,27 @@ def _remove(root: Path, item: dict[str, Any]) -> str | None:
             if problem:
                 return problem
         if stat.S_ISDIR(current.st_mode):
-            shutil.rmtree(path)
+            directory = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+            try:
+                info = os.fstat(directory)
+                if (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) != (
+                        before["dev"], before["ino"], before["mtimeNs"], before["bytes"]):
+                    return "path changed after plan"
+                if info.st_dev != os.fstat(parent_fd).st_dev:
+                    return "foreign-mount"
+                problem = _empty_directory_fd(directory, info.st_dev)
+                if problem:
+                    return problem
+            finally:
+                os.close(directory)
+            os.rmdir(name, dir_fd=parent_fd)
         else:
-            path.unlink()
+            os.unlink(name, dir_fd=parent_fd)
     except OSError as error:
         return str(error)
+    finally:
+        os.close(parent_fd)
     return None
-
 
 def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool = False,
                   expected_plan_id: str | None = None,

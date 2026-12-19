@@ -75,7 +75,7 @@ Limits: overlays outside the project are found only below folders given with `--
 
 The receipt under `.fixmem/receipts/` is written before the first removal and completed at the end, so an interrupted run leaves the list of planned paths. If the receipt cannot be persisted, cleanup fails closed with `status: receipt-failed` unless the operator explicitly passes `--allow-unreceipted`; an optional `FIXMEM_EMERGENCY_DIR` provides a fallback journal on another filesystem. A receipt reports `status` (`finished`, `finished-unreceipted`, `completed-with-errors`, `interrupted`, `receipt-failed`, `receipt-update-failed`, `plan-mismatch`, `locked`) and `passed`; cleanup exits non-zero when any removal fails or a plan does not match.
 
-An exclusive lock on the project folder (`flock`) prevents concurrent `fixmem clean --apply` runs. It needs no disk space and ends with the process, so a full disk or a killed run never leaves the project locked.
+An exclusive lock on the project folder (`flock`) prevents concurrent `fixmem clean --apply` runs. It needs no disk space and ends with the process, so a full disk or a killed run never leaves the project locked. Removal walks parent components with `O_NOFOLLOW` directory descriptors, deletes entries relative to those descriptors and rechecks inode/type, mount and content before deleting, so a symlink swap or cross-device traversal fails closed.
 
 ## Ownership boundaries
 

@@ -157,12 +157,12 @@ class CleanupGuardTests(unittest.TestCase):
         (self.root / "out").mkdir()
         self.declare(rule("out"))
 
-        def interrupted(path):
+        def interrupted(descriptor, device):
             written = list((self.root / ".fixmem/receipts").glob("*.json"))
             self.assertEqual(json.loads(written[0].read_text())["status"], "started")
             raise KeyboardInterrupt
 
-        with mock.patch.object(storage.shutil, "rmtree", interrupted), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(storage, "_empty_directory_fd", interrupted), self.assertRaises(KeyboardInterrupt):
             self.apply()
         receipt, = (self.root / ".fixmem/receipts").glob("*.json")
         self.assertEqual(json.loads(receipt.read_text())["planned"], ["out"])

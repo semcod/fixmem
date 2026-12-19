@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-009",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Descriptor-based removal with O_NOFOLLOW parent traversal and cross-device checks",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}
