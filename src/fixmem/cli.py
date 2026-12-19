@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import __version__, audit, cachefile, diagnostics, memory, storage
+from . import __version__, audit, cachefile, diagnostics, memory, storage, xdg
 
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
@@ -204,6 +204,11 @@ def cmd_cache_verify(args: argparse.Namespace) -> int:
     return 0 if payload.get("passed") else 1
 
 
+def cmd_xdg(args: argparse.Namespace) -> int:
+    _emit(xdg.report(), as_json=args.json)
+    return 0
+
+
 def cmd_cache_list(args: argparse.Namespace) -> int:
     document = cachefile.load_cache(Path(args.path).resolve())
     if args.json:
@@ -326,6 +331,10 @@ def build_parser() -> argparse.ArgumentParser:
     explain.add_argument("path")
     explain.add_argument("--json", action="store_true")
     explain.set_defaults(func=cmd_explain)
+
+    xdg_cmd = sub.add_parser("xdg", help="Show XDG cache/state/data/config roots and cache entries (read-only)")
+    xdg_cmd.add_argument("--json", action="store_true")
+    xdg_cmd.set_defaults(func=cmd_xdg)
 
     discover = sub.add_parser("discover", help="Discover projects, including projects without .cache")
     discover.add_argument("path", nargs="?", default=".")

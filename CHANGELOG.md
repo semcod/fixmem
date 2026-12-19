@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Read-only `fixmem xdg --json` report resolves XDG cache/state/data/config roots and classifies cache entries as reviewable generated data; XDG state/data/config cleanup is blocked as `xdg-durable`
 - `CACHEDIR.TAG` cache declarations are discovered, classified and require review before `.cache` writes
 - `discover --include-nested` and `audit --include-nested` support monorepo/nested project discovery
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
