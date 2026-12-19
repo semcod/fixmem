@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-012",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Read-only optimize command with target free space and regeneration-cost selection",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

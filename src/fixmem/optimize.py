@@ -1,0 +1,185 @@
+"""Read-only target-free optimization over cleanup candidates."""
+
+from __future__ import annotations
+
+import re
+import shutil
+from pathlib import Path
+from typing import Any, Iterable
+
+from . import storage
+
+SIZE_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGTPE]?i?B?)?\s*$", re.IGNORECASE)
+UNITS = {
+    "": 1, "b": 1,
+    "k": 1000, "kb": 1000, "kib": 1024,
+    "m": 1000 ** 2, "mb": 1000 ** 2, "mib": 1024 ** 2,
+    "g": 1000 ** 3, "gb": 1000 ** 3, "gib": 1024 ** 3,
+    "t": 1000 ** 4, "tb": 1000 ** 4, "tib": 1024 ** 4,
+    "p": 1000 ** 5, "pb": 1000 ** 5, "pib": 1024 ** 5,
+    "e": 1000 ** 6, "eb": 1000 ** 6, "eib": 1024 ** 6,
+}
+
+
+def parse_size(value: str) -> int:
+    match = SIZE_PATTERN.match(str(value))
+    if not match or not match.group(1):
+        raise ValueError(f"invalid size: {value}")
+    number = float(match.group(1))
+    unit = (match.group(2) or "").casefold()
+    if unit not in UNITS:
+        raise ValueError(f"invalid size unit: {value}")
+    return int(number * UNITS[unit])
+
+
+def estimate_regeneration_cost(path: str, reason: str, disposition: str, cleanup: str) -> dict[str, Any]:
+    lowered = path.casefold()
+    text = f"{path} {reason}".casefold()
+    if "__pycache__" in lowered or lowered.endswith((".pyc", ".pyo")):
+        return {"regenerationClass": "bytecode", "regenerationCostSeconds": 2,
+                "regenerationReason": "Re-import Python modules"}
+    if ".pytest_cache" in lowered:
+        return {"regenerationClass": "test-cache", "regenerationCostSeconds": 30,
+                "regenerationReason": "Run the test suite again"}
+    if ".ruff_cache" in lowered:
+        return {"regenerationClass": "lint-cache", "regenerationCostSeconds": 15,
+                "regenerationReason": "Run lint again"}
+    if ".mypy_cache" in lowered:
+        return {"regenerationClass": "type-cache", "regenerationCostSeconds": 30,
+                "regenerationReason": "Run type checking again"}
+    if "libguestfs" in lowered:
+        return {"regenerationClass": "appliance-cache", "regenerationCostSeconds": 300,
+                "regenerationReason": "Rebuild the libguestfs appliance cache"}
+    if "node_modules" in lowered:
+        return {"regenerationClass": "dependencies", "regenerationCostSeconds": 600,
+                "regenerationReason": "Reinstall dependencies"}
+    if any(part in {"target", "build", "dist"} for part in Path(path).parts):
+        return {"regenerationClass": "build-output", "regenerationCostSeconds": 300,
+                "regenerationReason": "Rebuild the project"}
+    if lowered.startswith(("work/", "runs/")) or "/work/" in lowered or "/runs/" in lowered:
+        return {"regenerationClass": "work-output", "regenerationCostSeconds": 180,
+                "regenerationReason": "Re-run the producing job"}
+    if ".code2llm" in lowered:
+        return {"regenerationClass": "analysis-cache", "regenerationCostSeconds": 120,
+                "regenerationReason": "Regenerate code analysis output"}
+    if disposition == "generated":
+        return {"regenerationClass": "generated", "regenerationCostSeconds": 60,
+                "regenerationReason": "Regenerate from source"}
+    if disposition == "temporary":
+        return {"regenerationClass": "temporary", "regenerationCostSeconds": 300,
+                "regenerationReason": "Re-run the producing job"}
+    return {"regenerationClass": "unknown", "regenerationCostSeconds": 600,
+            "regenerationReason": "Conservative estimate for an unknown producer"}
+
+
+def _candidates(root: Path, *, max_depth: int, include_manual: bool) -> tuple[list[dict[str, Any]], list[str]]:
+    root = Path(root).resolve()
+    if (root / ".cache").is_file() and not (root / ".cache").is_symlink():
+        projects = [root]
+    else:
+        projects = storage.discover_projects(root, max_depth=max_depth, require_cache=True,
+                                             include_nested=True)
+    candidates: dict[str, dict[str, Any]] = {}
+    warnings: list[str] = []
+    for project in projects:
+        plan = storage.cleanup_plan(project, include_manual=include_manual)
+        if not plan.get("passed"):
+            warnings.append(f"{project}: {plan.get('error', 'cleanup plan failed')}")
+            continue
+        for warning in plan.get("warnings", []):
+            if warning not in warnings:
+                warnings.append(warning)
+        for item in plan.get("candidates", []):
+            absolute = str((project / item["path"]).resolve())
+            if absolute in candidates:
+                continue
+            cost = estimate_regeneration_cost(
+                item["path"], item.get("reason", ""), item.get("disposition", ""), item.get("cleanup", ""))
+            candidates[absolute] = {
+                **item,
+                "projectRoot": str(project),
+                "absolutePath": absolute,
+                "reclaimBytes": int(item.get("owned_allocated_bytes", 0)),
+                **cost,
+            }
+    return sorted(candidates.values(), key=lambda row: (row["projectRoot"], row["path"])), warnings
+
+
+def select_candidates(candidates: Iterable[dict[str, Any]], needed_bytes: int,
+                      strategy: str = "min-regeneration-cost") -> tuple[list[dict[str, Any]], bool]:
+    usable = [item for item in candidates if int(item.get("reclaimBytes", 0)) > 0]
+    if needed_bytes <= 0:
+        return [], True
+    if strategy not in {"min-regeneration-cost", "largest-first"}:
+        raise ValueError(f"unknown optimize strategy: {strategy}")
+    total = sum(int(item["reclaimBytes"]) for item in usable)
+    if total < needed_bytes:
+        return sorted(usable, key=lambda item: (-int(item["reclaimBytes"]), item["absolutePath"])), False
+    if strategy == "largest-first":
+        selected: list[dict[str, Any]] = []
+        reclaimed = 0
+        for item in sorted(usable, key=lambda row: (-int(row["reclaimBytes"]), row["absolutePath"])):
+            selected.append(item)
+            reclaimed += int(item["reclaimBytes"])
+            if reclaimed >= needed_bytes:
+                break
+        return selected, True
+    total_cost = sum(max(1, int(item["regenerationCostSeconds"])) for item in usable)
+    if len(usable) > 200 or total_cost > 50_000:
+        selected = []
+        reclaimed = 0
+        for item in sorted(usable, key=lambda row: (
+                row["regenerationCostSeconds"] / max(1, row["reclaimBytes"]),
+                -row["reclaimBytes"], row["absolutePath"])):
+            selected.append(item)
+            reclaimed += int(item["reclaimBytes"])
+            if reclaimed >= needed_bytes:
+                break
+        return selected, reclaimed >= needed_bytes
+    best: dict[int, tuple[int, tuple[int, ...]]] = {0: (0, ())}
+    for index, item in enumerate(usable):
+        cost = max(1, int(item["regenerationCostSeconds"]))
+        reclaim = int(item["reclaimBytes"])
+        for old_cost, (old_bytes, selection) in list(best.items()):
+            new_cost = old_cost + cost
+            new_bytes = old_bytes + reclaim
+            if new_cost not in best or new_bytes > best[new_cost][0]:
+                best[new_cost] = (new_bytes, selection + (index,))
+    feasible = [(cost, data[0], data[1]) for cost, data in best.items() if data[0] >= needed_bytes]
+    cost, _, selection = min(feasible, key=lambda row: (row[0], row[1], len(row[2])))
+    return [usable[index] for index in selection], True
+
+
+def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regeneration-cost",
+             include_manual: bool = False, max_depth: int = 4) -> dict[str, Any]:
+    root = Path(root).resolve()
+    if not root.exists():
+        raise ValueError(f"not found: {root}")
+    current_free = shutil.disk_usage(root).free
+    needed = max(0, int(target_free_bytes) - current_free)
+    candidates, warnings = _candidates(root, max_depth=max_depth, include_manual=include_manual)
+    selected, achievable = select_candidates(candidates, needed, strategy=strategy)
+    selected_bytes = sum(int(item["reclaimBytes"]) for item in selected)
+    selected_cost = sum(int(item["regenerationCostSeconds"]) for item in selected)
+    resulting_free = current_free + selected_bytes
+    return {
+        "schema": "fixmem.optimize-plan/v1",
+        "root": str(root),
+        "strategy": strategy,
+        "targetFreeBytes": int(target_free_bytes),
+        "currentFreeBytes": current_free,
+        "neededBytes": needed,
+        "selected": selected,
+        "selectedCount": len(selected),
+        "selectedReclaimBytes": selected_bytes,
+        "estimatedRegenerationSeconds": selected_cost,
+        "estimatedRegenerationMinutes": round(selected_cost / 60.0, 1),
+        "resultingFreeBytes": resulting_free,
+        "targetAchieved": resulting_free >= int(target_free_bytes),
+        "achievable": achievable,
+        "candidatesConsidered": len(candidates),
+        "includeManual": include_manual,
+        "warnings": warnings,
+        "dryRun": True,
+        "readOnly": True,
+    }
