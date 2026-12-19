@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-010",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "XDG cache/state/data discovery, classification, CLI report and durable-path cleanup protection",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

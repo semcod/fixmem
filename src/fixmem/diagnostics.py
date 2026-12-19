@@ -7,7 +7,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from . import audit, cachefile, safety, storage, storage_rules
+from . import audit, cachefile, safety, storage, storage_rules, xdg
 
 PROJECT_MARKERS = (
     ".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod",
@@ -60,6 +60,13 @@ def classify_path(path: Path) -> dict[str, Any]:
         return {"schema": "fixmem.classification/v1", "path": str(path), "exists": True,
                 "kind": "symlink", "classification": "protected", "regenerable": False,
                 "reason": "Symlink target is never classified by link name"}
+    xdg_info = xdg.classify_path(path)
+    if xdg_info and xdg_info["xdgKind"] != "cache":
+        return {
+            "schema": "fixmem.classification/v1", "path": str(path), "exists": True,
+            "kind": "directory" if stat.S_ISDIR(info.st_mode) else "file",
+            "reviewRequired": False, **xdg_info,
+        }
     if stat.S_ISDIR(info.st_mode):
         name = path.name
         if audit.has_cachedir_tag(path):
@@ -88,6 +95,8 @@ def classify_path(path: Path) -> dict[str, Any]:
             result = {"kind": "directory", "classification": "unknown", "cleanup": "never",
                       "regenerable": False, "reason": "No known cache signature for this directory",
                       "reviewRequired": True}
+        if xdg_info and xdg_info["xdgKind"] == "cache" and result["classification"] == "unknown":
+            result = {"kind": "directory", **xdg_info}
         result.update({"schema": "fixmem.classification/v1", "path": str(path), "exists": True})
         result.update(storage.measure_path(path))
         return result
@@ -157,6 +166,8 @@ def explain_path(path: Path) -> dict[str, Any]:
             blocked.append("symlink")
         if relative != "." and safety.is_protected_path(relative):
             blocked.append("protected-path")
+        if xdg.is_durable_path(target):
+            blocked.append("xdg-durable")
         if relative != ".":
             try:
                 if safety.GitIndex().tracks(target):

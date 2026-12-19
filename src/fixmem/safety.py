@@ -11,6 +11,8 @@ from bisect import bisect_left
 from pathlib import Path
 from typing import Any
 
+from . import xdg
+
 PROTECTED_PARTS = {
     ".git", ".hg", ".svn", ".worktrees", ".subactor", ".ssh", ".gnupg",
     "localhistory", "backup", "backups", "snapshots",
@@ -270,6 +272,8 @@ def check_candidate(path: Path, relative: str, entry: dict[str, Any], *, git: Gi
     """Return why a path must stay. ``opened`` must be sorted."""
     if is_protected_path(relative):
         return "protected-path"
+    if xdg.is_durable_path(path):
+        return "xdg-durable"
     if git.tracks(path):
         return "git-tracked"
     if _covered(str(path), opened):
