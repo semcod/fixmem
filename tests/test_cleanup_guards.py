@@ -13,7 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from fixmem import safety, storage
+from fixmem import cli, safety, storage
 
 
 def rule(pattern, disposition="generated", cleanup="after-success", kind="directory"):
@@ -145,6 +145,14 @@ class CleanupGuardTests(unittest.TestCase):
                 found = storage.discover_projects(start, require_cache=False)
             self.assertEqual([item.name for item in found], ["one", "plain", "two"])
 
+    def test_commands_treat_a_container_as_a_workspace(self):
+        (self.root / "Makefile").write_text("")
+        for name in ("one", "two"):
+            self.git(self.root / name)
+            (self.root / name / "__pycache__").mkdir()
+        self.assertFalse(cli._is_project_root(self.root))
+        self.assertTrue(cli._is_project_root(self.root / "one"))
+
     def test_receipt_exists_before_the_first_removal(self):
         (self.root / "out").mkdir()
         self.declare(rule("out"))
@@ -168,7 +176,6 @@ class CleanupGuardTests(unittest.TestCase):
         self.assertFalse(receipt["passed"])
         self.assertEqual(receipt["status"], "receipt-failed")
         self.assertTrue((self.root / "out").exists())
-        self.assertFalse((self.root / ".fixmem/cleanup.lock").exists())
 
     def test_receipt_failure_can_be_explicitly_acknowledged(self):
         (self.root / "out").mkdir()
@@ -205,19 +212,52 @@ class CleanupGuardTests(unittest.TestCase):
     def test_cleanup_lock_blocks_concurrent_apply(self):
         (self.root / "out").mkdir()
         self.declare(rule("out"))
-        lock = self.root / ".fixmem" / "cleanup.lock"
-        lock.parent.mkdir(parents=True)
-        lock.write_text('{"pid": 1}')
+        other = storage._CleanupLock(self.root)
+        self.assertIsNone(other.acquire())
         blocked = storage.apply_cleanup(self.root, confirmed=True)
-        self.assertEqual(blocked["status"], "locked")
-        self.assertFalse(blocked["passed"])
+        self.assertEqual((blocked["status"], blocked["passed"]), ("locked", False))
         self.assertTrue((self.root / "out").exists())
-        self.assertTrue(lock.exists())
-        lock.unlink()
-        applied = storage.apply_cleanup(self.root, confirmed=True)
-        self.assertTrue(applied["passed"])
+        other.release()
+        self.assertTrue(storage.apply_cleanup(self.root, confirmed=True)["passed"])
+
+    def test_killed_run_does_not_leave_the_project_locked(self):
+        (self.root / "out").mkdir()
+        self.declare(rule("out"))
+        code = ("import os, sys; from pathlib import Path; from fixmem import storage;"
+                "error = storage._CleanupLock(Path(sys.argv[1])).acquire(); os._exit(9 if error is None else 1)")
+        ended = subprocess.run([sys.executable, "-c", code, str(self.root)], check=False,
+                               env={"PYTHONPATH": str(ROOT / "src")})
+        self.assertEqual(ended.returncode, 9)
+        self.assertEqual(storage.apply_cleanup(self.root, confirmed=True)["status"], "finished")
+
+    def test_full_disk_can_be_cleaned_in_emergency_mode(self):
+        (self.root / "out").mkdir()
+        self.declare(rule("out"))
+        full = OSError(28, "No space left")
+        with mock.patch.object(Path, "mkdir", side_effect=full), mock.patch.object(os, "write", side_effect=full), \
+                mock.patch.object(Path, "write_text", side_effect=full):
+            receipt = storage.apply_cleanup(self.root, confirmed=True, allow_unreceipted=True)
+        self.assertEqual(receipt["status"], "finished-unreceipted")
         self.assertFalse((self.root / "out").exists())
-        self.assertFalse(lock.exists())
+
+    def test_image_root_finds_an_overlay_outside_the_project(self):
+        top, self.root = self.root, self.root / "project"
+        qcow2(self.work("used", passed=True) / "base.qcow2")
+        qcow2(top / "machines/overlay.qcow2", self.root / "work/used/base.qcow2")
+        self.declare(rule("work/*", "temporary"))
+        self.assertEqual(self.apply(image_roots=[top / "machines"]), ([], {"work/used": "disk-image-in-use"}))
+        with self.assertRaises(ValueError):
+            self.apply(image_roots=[top / "typo"])
+        workspace = storage.cleanup_workspace_plan(top, image_roots=[top / "machines"])
+        self.assertEqual(workspace["projects"][0]["candidates"], [])
+        self.assertEqual(self.apply()[0], ["work/used"])
+
+    def test_tool_caches_do_not_need_the_image_scan(self):
+        (self.root / "__pycache__").mkdir()
+        (self.root / "__pycache__/a.pyc").write_bytes(b"x")
+        self.declare(rule("**/__pycache__"), rule("**/*.pyc", kind="file"))
+        with mock.patch.object(safety, "DiskImages", side_effect=AssertionError("scanned")):
+            self.assertEqual(self.apply()[0], ["__pycache__"])
 
     def test_unreadable_processes_and_folders_are_reported(self):
         (self.root / "out").mkdir()

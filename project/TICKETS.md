@@ -10,5 +10,6 @@ Ticket storage is local file-based for the initial scaffold.
 | ticket-004 | application | IN_PROGRESS | Read-only diagnostics: classify, explain, coverage, verify |
 | ticket-005 | application | IN_PROGRESS | Cleanup plan integrity, fail-closed visibility and pre-removal checks |
 | ticket-006 | application | IN_PROGRESS | Receipt resilience, emergency journal and cleanup lock |
+| ticket-007 | application | IN_PROGRESS | CI, outside disk images, lock that survives a full disk |
 | ticket-008 | application | IN_PROGRESS | CACHEDIR.TAG, nested discovery and project markers |
 | ticket-009 | application | IN_PROGRESS | Descriptor-based removal and symlink/device race checks |
