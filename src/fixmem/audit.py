@@ -253,6 +253,26 @@ def dangerous_rules(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return findings
 
 
+REVIEW_DIR_NAMES = {
+    "build", "dist", "node_modules", "target", ".venv", "venv", ".tox",
+    ".nox", ".next", ".nuxt", ".turbo", ".eggs", "work",
+}
+
+
+def review_reason(candidate: dict[str, Any]) -> str | None:
+    path = str(candidate.get("path", ""))
+    pattern = str(candidate.get("suggestedPattern", ""))
+    name = Path(path).name
+    if candidate.get("confidence") == "low":
+        return "low-confidence discovery heuristic"
+    if name in REVIEW_DIR_NAMES or name.endswith(".egg-info"):
+        return f"{name} may contain unique data or requires dependency recovery; review before writing"
+    rules = dangerous_rules([{"pattern": pattern}])
+    if rules:
+        return rules[0]["reason"]
+    return None
+
+
 def audit_project(root: Path) -> dict[str, Any]:
     root = Path(root).resolve()
     path = root / ".cache"
@@ -275,6 +295,10 @@ def audit_project(root: Path) -> dict[str, Any]:
             "cleanup": candidate["cleanup"],
             "reason": candidate["reason"],
         }
+        reason = review_reason(candidate)
+        candidate["reviewRequired"] = reason is not None
+        candidate["reviewReason"] = reason
+        candidate["safeToWrite"] = reason is None
         if not candidate["declared"]:
             try:
                 candidate.update(storage.measure_path(root / candidate["path"]))
@@ -310,14 +334,19 @@ def audit_project(root: Path) -> dict[str, Any]:
     }
 
 
-def write_cache_suggestions(root: Path, *, project: str | None = None) -> dict[str, Any]:
+def write_cache_suggestions(root: Path, *, project: str | None = None,
+                             include_review: bool = False) -> dict[str, Any]:
     root = Path(root).resolve()
     report = audit_project(root)
     entries = []
+    skipped_review = []
     seen: set[str] = set()
     for item in report["undeclared"]:
         entry = dict(item["suggestedEntry"])
         if entry["pattern"] in seen:
+            continue
+        if item.get("reviewRequired") and not include_review:
+            skipped_review.append({"pattern": entry["pattern"], "reason": item.get("reviewReason")})
             continue
         seen.add(entry["pattern"])
         entries.append(entry)
@@ -327,16 +356,21 @@ def write_cache_suggestions(root: Path, *, project: str | None = None) -> dict[s
             raise ValueError("existing .cache is invalid; fix it before merging suggestions")
     if report["cacheFile"]["valid"]:
         existing = cachefile.load_cache(root)
+    before = [dict(entry) for entry in existing["entries"]] if existing else []
     if existing is not None:
         document = cachefile.write_cache(root, entries, project=project or existing.get("project"), merge=True)
     else:
         document = cachefile.write_cache(root, entries, project=project, force=True)
+    added = [entry for entry in document["entries"] if entry not in before]
     return {
         "schema": "fixmem.cache-write/v1",
         "root": str(root),
         "file": str(root / ".cache"),
-        "added": len(entries),
+        "added": len(added),
         "entries": len(document["entries"]),
+        "addedEntries": added,
+        "skippedReview": skipped_review,
+        "diff": {"added": added, "removed": []},
     }
 
 

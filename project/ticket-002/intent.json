@@ -1,0 +1,15 @@
+{
+  "ticket": "ticket-002",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Audit safety, Git snapshot performance, cache init pattern parsing, atomic readable .cache diff",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**",
+    ".gitignore"
+  ]
+}

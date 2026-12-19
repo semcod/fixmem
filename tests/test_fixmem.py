@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from fixmem import audit, cachefile, memory, storage, storage_rules  # noqa: E402
+from fixmem import audit, cachefile, memory, safety, storage, storage_rules  # noqa: E402
 
 
 class FixmemTests(unittest.TestCase):
@@ -186,10 +186,14 @@ class FixmemTests(unittest.TestCase):
             self.assertNotIn("src", undeclared)
             written = audit.write_cache_suggestions(root, project="example/project")
             self.assertGreater(written["added"], 0)
+            self.assertTrue(any(item["pattern"] == "node_modules" for item in written["skippedReview"]))
             self.assertTrue(cachefile.validate_path(root)["passed"])
             after = audit.audit_project(root)
             self.assertTrue(after["cacheFile"]["valid"])
-            self.assertEqual(after["summary"]["undeclared"], 0)
+            self.assertEqual({item["path"] for item in after["undeclared"]}, {"node_modules"})
+            written_review = audit.write_cache_suggestions(root, project="example/project", include_review=True)
+            self.assertGreater(written_review["added"], 0)
+            self.assertEqual(audit.audit_project(root)["summary"]["undeclared"], 0)
 
     def test_audit_respects_existing_declarations(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -316,6 +320,37 @@ class FixmemTests(unittest.TestCase):
             payload = json.loads(result.stdout)
             self.assertEqual(payload.get("projectCount"), 1)
             self.assertTrue(any(item["path"] == "__pycache__" for item in payload["projects"][0]["undeclared"]))
+
+    def test_cache_write_is_readable_and_init_pattern_accepts_plain_value(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = {"PYTHONPATH": str(ROOT / "src")}
+            result = subprocess.run(
+                [sys.executable, "-m", "fixmem", "cache", "init", str(root),
+                 "--pattern", "work/mini-pc-lab-*", "--json"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            cache = root / ".cache"
+            document = json.loads(cache.read_text())
+            self.assertIn("work/mini-pc-lab-*", {item["pattern"] for item in document["entries"]})
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o644)
+
+    def test_git_tracked_snapshot_handles_untracked_and_tracked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "cache-dir").mkdir()
+            (root / "cache-dir" / "tracked.txt").write_text("x")
+            (root / "cache-dir" / "untracked.txt").write_text("y")
+            subprocess.run(["git", "-C", str(root), "add", "cache-dir/tracked.txt"], check=True)
+            snapshot = safety.git_tracked_paths(root)
+            self.assertIn("cache-dir/tracked.txt", snapshot)
+            self.assertNotIn("cache-dir/untracked.txt", snapshot)
+            self.assertTrue(safety.git_tracked(root, "cache-dir", snapshot))
+            (root / "free-dir").mkdir()
+            (root / "free-dir" / "new.txt").write_text("z")
+            self.assertFalse(safety.git_tracked(root, "free-dir", snapshot))
 
 
 if __name__ == "__main__":

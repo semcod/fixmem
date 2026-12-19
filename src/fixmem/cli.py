@@ -54,9 +54,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
             report = audit.audit_project(root)
     if args.write:
         if report.get("schema") == "fixmem.workspace-cache-audit/v1":
-            written = [audit.write_cache_suggestions(Path(item["root"])) for item in report.get("projects", [])]
+            written = [audit.write_cache_suggestions(Path(item["root"]), include_review=getattr(args, "include_review", False)) for item in report.get("projects", [])]
         else:
-            written = [audit.write_cache_suggestions(root, project=args.project)]
+            written = [audit.write_cache_suggestions(root, project=args.project, include_review=getattr(args, "include_review", False))]
         report = {"audit": report, "written": written, "read_only": False}
     _emit(report, as_json=args.json)
     return 0
@@ -67,12 +67,13 @@ def cmd_cache_init(args: argparse.Namespace) -> int:
     entries = cachefile.default_entries(args.profile)
     if args.pattern:
         for raw in args.pattern:
-            key, value = _parse_kv(raw)
-            if key == "pattern":
-                entries.append({
-                    "pattern": value, "kind": "any", "disposition": "temporary",
-                    "cleanup": "manual", "reason": "Explicitly declared temporary location",
-                })
+            value = raw.split("=", 1)[1] if raw.startswith("pattern=") else raw
+            if not value:
+                continue
+            entries.append({
+                "pattern": value, "kind": "any", "disposition": "temporary",
+                "cleanup": "manual", "reason": "Explicitly declared temporary location",
+            })
     document = cachefile.write_cache(root, entries, project=args.project, merge=args.merge, force=args.force)
     _emit({"schema": cachefile.SCHEMA, "file": str(root / ".cache"),
            "entries": len(document["entries"]), "profile": args.profile}, as_json=args.json)
@@ -146,6 +147,10 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
             "root": str(project),
             "missingCacheFile": not report["cacheFile"]["exists"],
             "undeclared": [item["suggestedEntry"] for item in report["undeclared"]],
+            "reviewRequired": [
+                {"pattern": item["suggestedEntry"]["pattern"], "reason": item.get("reviewReason")}
+                for item in report["undeclared"] if item.get("reviewRequired")
+            ],
             "dangerousRules": report.get("dangerousRules", []),
         }
         if args.apply:
@@ -153,7 +158,7 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
                 print("refusing --apply without --yes")
                 return 2
             if entry["undeclared"]:
-                entry["written"] = audit.write_cache_suggestions(project)
+                entry["written"] = audit.write_cache_suggestions(project, include_review=args.include_review)
                 changed += 1
         reports.append(entry)
     payload = {
@@ -264,6 +269,7 @@ def build_parser() -> argparse.ArgumentParser:
     audit_cmd.add_argument("--depth", type=int, default=4)
     audit_cmd.add_argument("--recursive", action="store_true", help="Discover projects without .cache using repository markers")
     audit_cmd.add_argument("--write", action="store_true", help="Merge discovered entries into .cache")
+    audit_cmd.add_argument("--include-review", action="store_true", help="Also write review-required suggestions")
     audit_cmd.add_argument("--project")
     audit_cmd.add_argument("--json", action="store_true")
     audit_cmd.set_defaults(func=cmd_audit)
@@ -323,6 +329,7 @@ def build_parser() -> argparse.ArgumentParser:
     cache_audit.add_argument("--depth", type=int, default=4)
     cache_audit.add_argument("--recursive", action="store_true")
     cache_audit.add_argument("--write", action="store_true")
+    cache_audit.add_argument("--include-review", action="store_true")
     cache_audit.add_argument("--project")
     cache_audit.add_argument("--json", action="store_true")
     cache_audit.set_defaults(func=cmd_audit)
@@ -342,6 +349,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", action="store_true", default=False)
     mode.add_argument("--apply", action="store_true")
     reconcile.add_argument("--yes", action="store_true")
+    reconcile.add_argument("--include-review", action="store_true")
     reconcile.add_argument("--json", action="store_true")
     reconcile.set_defaults(func=cmd_cache_reconcile)
 
