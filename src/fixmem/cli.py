@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import __version__, audit, cachefile, memory, storage
+from . import __version__, audit, cachefile, diagnostics, memory, storage
 
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
@@ -172,6 +172,35 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_classify(args: argparse.Namespace) -> int:
+    results = [diagnostics.classify_path(Path(raw)) for raw in args.paths]
+    payload = {"schema": "fixmem.classification-report/v1", "results": results, "read_only": True}
+    if args.json:
+        _emit(payload, as_json=True)
+    else:
+        for item in results:
+            print(f"{item['path']}: {item.get('classification')} ({item.get('kind', 'unknown')})")
+    return 0
+
+
+def cmd_explain(args: argparse.Namespace) -> int:
+    payload = diagnostics.explain_path(Path(args.path))
+    _emit(payload, as_json=args.json)
+    return 0
+
+
+def cmd_cache_coverage(args: argparse.Namespace) -> int:
+    payload = diagnostics.cache_coverage(Path(args.path), recursive=args.recursive, max_depth=args.depth)
+    _emit(payload, as_json=args.json)
+    return 0
+
+
+def cmd_cache_verify(args: argparse.Namespace) -> int:
+    payload = diagnostics.verify_cache(Path(args.path), recursive=args.recursive, max_depth=args.depth)
+    _emit(payload, as_json=args.json)
+    return 0 if payload.get("passed") else 1
+
+
 def cmd_cache_list(args: argparse.Namespace) -> int:
     document = cachefile.load_cache(Path(args.path).resolve())
     if args.json:
@@ -275,6 +304,16 @@ def build_parser() -> argparse.ArgumentParser:
     audit_cmd.add_argument("--json", action="store_true")
     audit_cmd.set_defaults(func=cmd_audit)
 
+    classify = sub.add_parser("classify", help="Classify files and directories without changing them")
+    classify.add_argument("paths", nargs="+")
+    classify.add_argument("--json", action="store_true")
+    classify.set_defaults(func=cmd_classify)
+
+    explain = sub.add_parser("explain", help="Explain declaration, classification and safety for a path")
+    explain.add_argument("path")
+    explain.add_argument("--json", action="store_true")
+    explain.set_defaults(func=cmd_explain)
+
     discover = sub.add_parser("discover", help="Discover projects, including projects without .cache")
     discover.add_argument("path", nargs="?", default=".")
     discover.add_argument("--depth", type=int, default=4)
@@ -326,6 +365,20 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--semantic", action="store_true")
     validate.add_argument("--json", action="store_true")
     validate.set_defaults(func=cmd_cache_validate)
+
+    coverage = cache_sub.add_parser("coverage", help="Report declared versus discovered cache coverage")
+    coverage.add_argument("path", nargs="?", default=".")
+    coverage.add_argument("--depth", type=int, default=4)
+    coverage.add_argument("--recursive", action="store_true")
+    coverage.add_argument("--json", action="store_true")
+    coverage.set_defaults(func=cmd_cache_coverage)
+
+    verify = cache_sub.add_parser("verify", help="Run structural and semantic .cache validation")
+    verify.add_argument("path", nargs="?", default=".")
+    verify.add_argument("--depth", type=int, default=4)
+    verify.add_argument("--recursive", action="store_true")
+    verify.add_argument("--json", action="store_true")
+    verify.set_defaults(func=cmd_cache_verify)
 
     cache_audit = cache_sub.add_parser("audit", help="Audit declarations and suggest missing entries")
     cache_audit.add_argument("path", nargs="?", default=".")

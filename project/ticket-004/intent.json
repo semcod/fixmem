@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-004",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Read-only diagnostics commands and JSON reports",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}
