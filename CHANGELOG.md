@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Fixed
+- `clean` keeps qcow2 bases used by other images, folders holding databases, and runs that failed or have no recorded result
+- `clean` no longer follows a symlink and removes its target
+- Git protection uses the repository enclosing each path
+- Discovery descends into folders that only group repositories
+- The receipt is written before the first removal
+
+### Changed
+- `clean --apply` skips `cleanup: manual` entries unless `--include-manual` is given
+
 ## [0.2.2] - 2026-12-19
 
 ### Docs
