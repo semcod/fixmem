@@ -38,6 +38,10 @@ fixmem scan ~/github --json                  # workspace scan
 fixmem audit [PATH] --json                   # find undeclared cache/build paths
 fixmem audit [PATH] --write                  # merge safe discovered entries into .cache
 fixmem audit [PATH] --write --include-review # also write build/dist/node_modules-style review entries
+fixmem classify PATH... --json              # classify files/directories (read-only)
+fixmem explain PATH --json                  # explain declarations, detection, safety, usage
+fixmem cache coverage PATH --recursive      # declared vs discovered coverage
+fixmem cache verify PATH --recursive        # structural + semantic validation
 ```
 
 `.cache` profiles include safe renewable caches (`**/__pycache__`, `**/*.pyc`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.code2llm_cache`) and for artifacts the reproducible `cache/libguestfs` and `code2llm_output`. Broad `work/*`, `build`, `dist` and `node_modules` rules are intentionally not written by default; `fixmem audit` reports them for review and `--semantic` validation flags them.
@@ -47,6 +51,8 @@ By default `--write`/`reconcile --apply` adds only safe cache suggestions; revie
 `fixmem audit` walks a project (or every project under a workspace with `--recursive`, including projects without `.cache`) and reports known regenerable paths that are missing from `.cache`; `--write` merges safe suggestions into the file. `fixmem discover PATH --recursive` lists project roots without requiring `.cache`.
 
 When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projects with a regular `.cache` (up to `--depth`, default 4) and process all of them together. Each project writes its own receipt under `.fixmem/receipts/`; matched directories are removed recursively with their contents, while symlinks, durable/protected/evidence entries and non-matching files are never touched.
+
+`classify`, `explain`, `cache coverage` and `cache verify` are read-only diagnostics; they never delete or modify project data.
 
 `fixmem clean` is a dry-run by default and `--dry-run`/`--apply` are mutually exclusive. `--apply` requires `--yes` and resolves only paths matched by `.cache` entries with `temporary` or `generated` disposition. A path stays, with the reason listed under `skipped`, when:
 
