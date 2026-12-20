@@ -6,8 +6,15 @@
 - Clean requires the reviewed plan ID for every apply, including Python callers. Regenerate old previews. Project identity, declaration bytes and policy are now bound to the plan.
 - Workspace cleanup locks all projects and prepares receipts before execution. A bounded progress record identifies the last attempted path after interruption.
 - Refuse removal without descriptor support, across nested mounts or after moving a checked directory. Empty reproduced outputs can no longer qualify as verified regeneration.
+- Protect XDG state, data and configuration even inside a cache folder. Missing home information and late aliases block removal.
 
 ### Added
+- Opt in to local operation events with `--event-log`. Inspect the history and export Planfile or Koru records through `integrations --replay`.
+- Use `status --pressure` for finite host samples with index freshness, or `integrations --probe` for read-only protocol checks of trusted sibling tools.
+- `observe --trace-writes` can attribute transient file writes to traced Linux child processes. Trace collection and command execution are both opt-in.
+- Checkpoint a report with `--incremental` and resume it against the same inventory policy. Apply time, CPU, RSS and I/O budgets to shared queries and supervised commands.
+- Measure isolated cold and warm benchmark scans, confirm cleanup of the temporary database, and report a distinct free-space delta after an approved operation.
+- Report wall time, CPU and block I/O from verified reproductions. Explain the cost range and selection method in optimizer results.
 - Review the exact reconcile diff and optionally bind it with `--expect-plan`. Concurrent declarations are checked again before replacement.
 - Audit and reconcile accept `--include-hidden` for unfamiliar hidden directories. Nine marker-based technology profiles add review-only evidence.
 - Static analysis distinguishes literal Python reads, writes and removals, reports file kinds and exposes conflicting evidence.
@@ -54,7 +61,7 @@
 - Overlapping paths and hard links contribute once to workspace scan, audit and plan totals. Optimizer targets respect mount boundaries and share process and Git snapshots across projects.
 - Overlapping declarations now retain protected subtrees and flag policy conflicts, redundant coverage and wrong kinds. A directory occupying the declaration path is preserved.
 - Declaration updates and cleanup receipts use atomic writes through verified parent directories. Incomplete process snapshots and failed glob scans block normal cleanup.
-- Portable removal fallback for platforms without dir_fd/O_NOFOLLOW, `lsof`-based open-file fallback for non-/proc systems, and lock-file fallback when fcntl is unavailable
+- Use `lsof` for process inspection on non-/proc systems when available. Platforms without safe removal support retain read-only previews.
 - Empty `.git` placeholder directories are ignored. Inaccessible or unsafe Git metadata blocks automatic cleanup.
 - Removal uses directory descriptors plus `O_NOFOLLOW` parent traversal and rejects symlink swaps, inode changes and cross-device traversal
 - Cleanup fails closed when the initial receipt cannot be written; `--allow-unreceipted` is an explicit emergency mode and `FIXMEM_EMERGENCY_DIR` provides a fallback journal

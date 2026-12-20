@@ -19,6 +19,13 @@ memory/storage inspection and cleanup-planning concerns that previously lived
 in `semcod/fixos` and integrates with the existing `semcod/fixswap` memory
 policy instead of duplicating its swappiness controller.
 
+The commands below describe the development branch. The version badge
+still identifies the last release, 0.2.6. For the changes in this branch,
+see the [changelog](CHANGELOG.md) and [acceptance report](docs/acceptance-617e311.md).
+Before applying cleanup, preview the operation again with exactly the same
+options and pass its `planId` to `--expect-plan`. This also applies to
+callers using the Python API through `expected_plan_id`.
+
 ## Commands
 
 ```sh

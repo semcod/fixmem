@@ -1,8 +1,8 @@
 # TODO
 
-- [ ] Add optional read-only adapter calls to installed `fixswap` and `fixos`
+- [x] Add optional read-only adapter calls to installed `fixswap` and `fixos`
       versions when available.
-- [ ] Add periodic host pressure reports outside the default path.
+- [x] Add periodic host pressure reports outside the default path.
 - [ ] Publish the package and adopt `wellmanifest/cache` with a pinned revision.
 
 ## 0.2.7+ follow-up from the December audit
@@ -38,7 +38,8 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 ### Provenance and regeneration
 
 - [x] Correlate likely producers from static writes, observed changes and verified rebuilds.
-- [ ] Attribute writes to specific processes when several writers are active.
+- [x] Attribute observed Linux writes to the traced command and its children,
+      including writes to transient files. Report the scope and trace loss.
 - [x] FM-012 uses measured command times from explicit, content-matched
       single-path reproduction reports with a labelled heuristic fallback.
 - [x] Explain differences for every output and revalidate multi-output
@@ -53,8 +54,10 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 
 ### Integration
 
-- [ ] Align events with wellmanifest/logs, apply hostguard budgets and
-      integrate Planfile/Koru with the adapters and reporting tasks above.
+- [x] Validate local operation events against wellmanifest/logs and replay
+      them as Planfile and Koru records. Respect the hostguard sample interval.
+- [ ] Check the actual receiving services and deployed hostguard policies
+      in PLF-001 and PLF-004 before activating external delivery.
 - [x] Check local wheel and source contents and the offline Linux CLI workflow
       using `tests/verify_distribution.py` in isolated installations.
 - [ ] Check the actual published artifacts against the approved release hashes.
@@ -85,5 +88,17 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 - [x] Publish by generation pointer and reconcile bounded inotify batches.
 - [x] Check mount-specific planning and deduplicate matching paths and
       shared inodes in project and workspace summaries.
-- [ ] FM-401 negotiate versions with installed adapters and run distribution
-      and offline E2E checks across Linux, macOS and Windows.
+- [x] FM-401 negotiate versions with trusted sibling tools. The local
+      fixswap source passed the contract via a disposable launcher.
+- [ ] Verify rollout with the installed fixswap CLI in PLF-004.
+
+### Remaining acceptance checks
+
+See the [per-ID report](docs/acceptance-617e311.md) for all 41 cases.
+
+- [ ] FM-111, FM-306 and FM-407 need native macOS and Windows hosts for
+      applicable cleanup, benchmark and E2E checks in PLF-003.
+- [ ] FM-213 needs an agreed alternative declaration location from
+      wellmanifest/cache for projects with a real `.cache` directory.
+- [ ] FM-403 and FM-406 need an upstream revision, the approved version,
+      CI artifacts and release verification in PLF-005.

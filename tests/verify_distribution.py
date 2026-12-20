@@ -1,6 +1,6 @@
-"""Verify local fixmem archives and a wheel installation without publishing.
+"""Verify local fixmem archives and an isolated installation without publishing.
 
-Run with the installed wheel's isolated interpreter and --artifacts DIR.
+Run once for each archive with its isolated interpreter and --artifacts DIR.
 The Linux integration workflow needs an unprivileged Bubblewrap installation.
 """
 
@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -30,6 +31,37 @@ ROOT = Path(__file__).resolve().parents[1]
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
+
+
+def repository_metadata(root, require_cache_revision=False):
+    """Check release inputs, including the static project and lockfile entries."""
+    version = (root / "VERSION").read_text(encoding="utf-8").strip()
+    require(version and len(version.split()) == 1, "expected one VERSION value")
+    for filename, section in (("pyproject.toml", "[project]"), ("uv.lock", "[[package]]")):
+        # Match only fixmem's own table. The verifier also runs on Python 3.10
+        # with just the installed runtime dependencies and no TOML module.
+        blocks = (root / filename).read_text(encoding="utf-8").split(section)[1:]
+        tables = [block.split("\n[", 1)[0].splitlines() for block in blocks]
+        own = [table for table in tables if 'name = "fixmem"' in table]
+        require(len(own) == 1 and [line for line in own[0] if line.startswith("version = ")]
+                == [f'version = "{version}"'], f"version mismatch in {filename}")
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    require(re.findall(r"shields\.io/badge/version-([^\s)]+)-\w+\)", readme) == [version], "README badge mismatch")
+    history = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    releases = re.findall(r"^## \[(\d[^\]]*)\]", history, flags=re.MULTILINE)
+    require(releases and releases[0] == version, "latest CHANGELOG release mismatch")
+    adoption = json.loads((root / ".wellmanifest/adoption.json").read_bytes())
+    cache, = [item for item in adoption["adopt"] if item["id"] == "wellmanifest/cache"]
+    revision = cache["revision"]
+    if revision is None:
+        require(cache["status"] == "pending_upstream_verification", "missing cache revision without pending status")
+    else:
+        require(isinstance(revision, str) and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision),
+                "expected a full cache revision")
+    if require_cache_revision:
+        require(revision and cache["status"] != "pending_upstream_verification",
+                "wellmanifest/cache revision is still pending")
+    return {"version": version, "cacheRevision": revision, "cacheAdoption": cache["status"]}
 
 
 def check_metadata(data, version):
@@ -98,7 +130,7 @@ def installation(version, modules):
     import fixmem
 
     package = distribution("fixmem")
-    require(sys.flags.isolated and sys.prefix != sys.base_prefix, "use the wheel virtualenv's python -I")
+    require(sys.flags.isolated and sys.prefix != sys.base_prefix, "use the installation's virtualenv and python -I")
     installed = Path(fixmem.__file__).resolve()
     require(installed.is_relative_to(Path(sys.prefix).resolve()), "source tree shadows the installation")
     require(package.version == version == fixmem.api_info()["packageVersion"], "installed version mismatch")
@@ -174,6 +206,12 @@ def workflow(binary, folder, version):
     final = report("index", root, "--resume")
     require(final["complete"] and final["generation"] == cut["generation"], "index did not resume")
     shared = ["--inventory", save("inventory", final)]
+    pressure = report("status", "--pressure", root, *shared)
+    require(pressure["readOnly"] and pressure["index"]["status"] == "current"
+            and pressure["index"]["generation"] == final["generation"], "stale pressure report")
+    integration = report("integrations")
+    require(integration["readOnly"] and all("probe" not in tool for tool in integration["tools"]),
+            "unexpected external probe")
     analysis = report("analyze", root, *shared)
     require(analysis["complete"], "static analysis failed")
     evidence = ["--evidence", save("analysis", analysis), "--evidence", observed_file, "--evidence", repro_file]
@@ -200,9 +238,23 @@ def workflow(binary, folder, version):
             break
     require(plan["achievable"] and plan["selectedCount"] == 1, "cannot obtain a nonempty preview")
     plan_path = save("plan", plan)
-    preview = report("clean", root, "--optimization-plan", plan_path, *options, "--dry-run")
+    log = folder / "fixmem.jsonl"
+    preview = report("clean", root, "--optimization-plan", plan_path, *options, "--dry-run",
+                     "--event-log", log, "--correlation-id", "DIST-016")
     require(preview["passed"] and preview["planned"] == [str(root / ".pytest_cache")]
             and preview["dry_run"] and preview["removed"] == 0, "unsafe preview")
+    original = log.read_bytes()
+    replay = report("integrations", "--replay", log)
+    request, = replay["requests"]
+    require(replay["readOnly"] and request["planId"] == preview["planId"] and not request["approved"]
+            and request["state"] == "planned", "incorrect replay of dry run")
+    events = [json.loads(line) for line in original.splitlines()]
+    for projection in ("planfile", "koru"):
+        output = execute("--jsonl", "integrations", "--replay", log, "--projection", projection)
+        rows = [json.loads(line) for line in output.splitlines()]
+        projected = [row["evidence"] if projection == "planfile" else row["payload"]["event"] for row in rows]
+        require(len(events) == 2 and projected == events and log.read_bytes() == original,
+                f"incorrect {projection} projection")
     require((root / ".pytest_cache/state").stat().st_size == 8 << 20, "original output changed")
     require((root / "runtime/custom-index/entries").read_text() == "keep", "unknown output changed")
     (root / "source.txt").write_text("changed")
@@ -225,13 +277,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", required=True, type=Path)
     parser.add_argument("--scratch", required=True, type=Path)
+    parser.add_argument("--require-cache-revision", action="store_true", help="reject pending cache adoption")
     args = parser.parse_args()
-    version = (ROOT / "VERSION").read_text().strip()
+    metadata = repository_metadata(ROOT, args.require_cache_revision)
+    version = metadata["version"]
     modules, digests = archives(args.artifacts, version)
     binary = installation(version, modules)
     with tempfile.TemporaryDirectory(dir=args.scratch) as temporary:
         calls = workflow(binary, Path(temporary).resolve(), version)
-    print(json.dumps({"version": version, "python": sys.version.split()[0], "modules": len(modules),
+    print(json.dumps({**metadata, "python": sys.version.split()[0], "modules": len(modules),
                       "sha256": digests, "cliChecks": calls, "passed": True}))
 
 
