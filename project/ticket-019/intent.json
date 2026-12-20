@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-019",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Read-only static analysis of write operations that reference known cache paths",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

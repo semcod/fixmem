@@ -21,3 +21,4 @@ Ticket storage is local file-based for the initial scaffold.
 | ticket-015 | application | IN_PROGRESS | Index checkpoint, resume and scan time budget |
 | ticket-017 | application | IN_PROGRESS | Shared process snapshot and Git index across workspace plans |
 | ticket-018 | application | IN_PROGRESS | Scan time/memory budgets and cold/warm benchmark |
+| ticket-019 | application | IN_PROGRESS | Static analysis of write operations referencing cache paths |
