@@ -11,7 +11,7 @@ from typing import Any, Sequence
 
 from . import audit
 
-OBSERVE_SKIP = {".git", ".hg", ".svn", ".fixmem"}
+OBSERVE_SKIP = {".git", ".hg", ".svn", ".fixmem", ".subactor", ".worktrees"}
 DEFAULT_MAX_FILES = 200_000
 
 
@@ -161,13 +161,14 @@ def _candidate(path: str, kind: str, root: Path) -> dict[str, Any] | None:
     return None
 
 
-def classify_created(created: list[str], after: dict[str, dict[str, Any]], root: Path) -> list[dict[str, Any]]:
+def classify_created(created: list[str], after: dict[str, Any], root: Path) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
     covered: set[str] = set()
     for path in sorted(created, key=lambda item: (len(Path(item).parts), item)):
-        if any(path == prefix or path.startswith(prefix + "/") for prefix in covered):
+        if path in covered or any(part.as_posix() in covered for part in Path(path).parents):
             continue
-        kind = after[path]["kind"]
+        row = after[path]
+        kind = row if isinstance(row, str) else row["kind"]
         candidate = _candidate(path, kind, root)
         if candidate is None:
             continue
@@ -185,35 +186,41 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
         raise ValueError("observe requires a command after --")
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
-    before, before_truncated, before_errors, before_reason = snapshot_detail(
-        root, max_files=max_files, max_seconds=max_seconds, max_memory_mb=max_memory_mb)
-    started = time.time()
-    timed_out = False
-    error: str | None = None
-    returncode: int | None = None
-    try:
-        completed = subprocess.run(list(command), cwd=root, timeout=timeout, check=False)
-        returncode = completed.returncode
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        returncode = 124
-        error = f"command timed out after {timeout}s"
-    except OSError as failure:
-        returncode = 127
-        error = str(failure)
-    duration = time.time() - started
-    after, after_truncated, after_errors, after_reason = snapshot_detail(
-        root, max_files=max_files, max_seconds=max_seconds, max_memory_mb=max_memory_mb)
-    created = sorted(set(after) - set(before))
-    deleted = sorted(set(before) - set(after))
-    modified = sorted(
-        path for path in set(before) & set(after)
-        if (before[path]["kind"], before[path]["size"], before[path]["mtimeNs"], before[path]["ino"])
-        != (after[path]["kind"], after[path]["size"], after[path]["mtimeNs"], after[path]["ino"])
-        and not (before[path]["kind"] == "directory" and after[path]["kind"] == "directory")
-    )
-    candidates = classify_created(created, after, root)
-    complete = not (before_truncated or after_truncated)
+    # Use a private database so observation cannot mutate a persistent
+    # inventory, even when the command edits the watched project itself.
+    from .watch import InventoryWatch
+
+    limits = dict(max_files=max_files, max_seconds=max_seconds, max_memory_mb=max_memory_mb)
+    with InventoryWatch(root, _private=True) as session:
+        before = session.refresh(**limits)
+        started = time.time()
+        timed_out = False
+        error: str | None = None
+        returncode: int | None = None
+        try:
+            completed = subprocess.run(list(command), cwd=root, timeout=timeout, check=False)
+            returncode = completed.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            returncode = 124
+            error = f"command timed out after {timeout}s"
+        except OSError as failure:
+            returncode = 127
+            error = str(failure)
+        duration = time.time() - started
+        after = session.refresh(**limits, capture_changes=before["complete"])
+
+    delta = after.get("changes") or {}
+    reason = before["stoppedReason"] or after["stoppedReason"] or delta.get("stoppedReason")
+    complete = before["complete"] and after["complete"] and not reason
+    # Never infer creation or deletion from a missing half of the comparison.
+    made = delta.get("created", {}) if complete else {}
+    created = sorted(made)
+    deleted = sorted(delta.get("deleted", [])) if complete else []
+    modified = sorted(delta.get("modified", [])) if complete else []
+    candidates = classify_created(created, made, root)
+    recognized = {item["path"] for item in candidates}
+    truncated = before["truncated"] or after["truncated"] or bool(delta.get("stoppedReason"))
     return {
         "schema": "fixmem.observe/v1",
         "root": str(root),
@@ -224,16 +231,19 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
         "timedOut": timed_out,
         "error": error,
         "complete": complete,
-        "truncated": not complete,
-        "stoppedReason": before_reason or after_reason,
-        "before": {"entries": len(before), "errors": before_errors, "stoppedReason": before_reason},
-        "after": {"entries": len(after), "errors": after_errors, "stoppedReason": after_reason},
+        "truncated": truncated,
+        "stoppedReason": reason,
+        "before": {"entries": before["rootEntries"], "errors": before["errors"],
+                   "stoppedReason": before["stoppedReason"]},
+        "after": {"entries": after["rootEntries"], "errors": after["errors"],
+                  "stoppedReason": after["stoppedReason"]},
+        "incremental": after["incremental"],
+        "filesystemEvents": after["filesystemEvents"],
+        "watchFallback": after["watchFallback"],
         "created": created,
         "modified": modified,
         "deleted": deleted,
         "candidates": candidates,
-        "unknownCreated": sorted(
-            path for path in created if path not in {item["path"] for item in candidates}
-        ),
+        "unknownCreated": [path for path in created if path not in recognized],
         "observerReadOnly": True,
     }

@@ -76,7 +76,33 @@ Source references cannot prove that a command ran or that its output is
 reproducible. Branches, imports and dynamic expressions may give incomplete
 results. Analysis never executes the source or reads environment variables.
 
-`fixmem observe PATH -- COMMAND...` snapshots the tree before and after running a command (`--max-files`, `--max-seconds`, `--max-memory-mb` add scan budgets and `stoppedReason`) (skipping VCS internals) and reports created, modified and deleted paths. Newly created known cache directories/files and `CACHEDIR.TAG` markers become reviewable candidates; other new files stay in `unknownCreated` and are never treated as deletions. `--max-files` marks truncated snapshots as incomplete, and the command's exit code is returned.
+`fixmem observe PATH -- COMMAND...` runs an operator-supplied command on the
+host. Use trusted commands. Observation stores its baseline in a private
+temporary SQLite database and leaves the project's index alone. Linux
+inotify events can include short-lived writes. The output separates events
+from confirmed creations, modifications and deletions. If either inventory
+is incomplete the diff is withheld. Scan limits include --max-files,
+--max-seconds and --max-memory-mb. The CLI returns the command's exit code.
+
+For repeated updates in one Python process, keep an `InventoryWatch` open.
+The first refresh walks the tree. A later refresh can use inotify or fall
+back to a full scan, with `incremental` and `watchFallback` in the report.
+
+```python
+from pathlib import Path
+from fixmem import InventoryWatch, open_inventory, audit_project
+
+root = Path("project").resolve()
+with InventoryWatch(root) as session:
+    baseline = session.refresh(max_files=None, max_memory_mb=64)
+    # After the application updates files in the watched project
+    current = session.refresh(max_files=None, max_memory_mb=64, capture_changes=True)
+    if current["complete"]:
+        with open_inventory(current) as inventory:
+            report = audit_project(root, inventory=inventory)
+```
+
+See the [million-file benchmark and notification limits](docs/scan-integrity-016.md#continuous-observations-and-a-million-files).
 
 Incremental audit and index accept cooperative --cpu-budget and --io-budget
 limits. The latter uses Linux storage counters. Retry a stopped audit with

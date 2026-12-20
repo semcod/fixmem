@@ -9,14 +9,17 @@ import sqlite3
 import stat
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import index_store, observe
 from .budget import ScanBudget
 from .fileio import pinned_directory
 from .inventory import directory_stamp
+
+if TYPE_CHECKING:
+    from .watch import InventoryWatch
 
 DEFAULT_MAX_FILES = observe.DEFAULT_MAX_FILES
 INDEX_RELATIVE_PATH = Path(".fixmem") / "index.sqlite3"
@@ -104,6 +107,29 @@ def _mount_ids() -> dict[str, int]:
     return result
 
 
+def _kind(info: os.stat_result) -> str:
+    if stat.S_ISDIR(info.st_mode):
+        return "directory"
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink"
+    if stat.S_ISREG(info.st_mode):
+        return "file"
+    return "other"
+
+
+def _mount_id(path: Path, mounts: dict[str, int]) -> int | None:
+    return next((mounts[str(folder)] for folder in (path, *path.parents) if str(folder) in mounts), None)
+
+
+def _signature(info: os.stat_result, mount_id: int | None) -> tuple:
+    return (_kind(info), info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino,
+            info.st_blocks, info.st_ctime_ns, info.st_nlink, mount_id)
+
+
+def signature(info: os.stat_result, path: Path, mounts: dict[str, int]) -> tuple:
+    return _signature(info, _mount_id(path, mounts))
+
+
 def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
                     generation: int, reset: bool, mounts: dict[str, int],
                     budget: ScanBudget, stamp: str | None) -> tuple[int, int, int, str | None, str]:
@@ -117,8 +143,7 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
     stopped = None
     listing = index_store.Directory(connection, str(root), relative, generation, reset,
                                     stamp is not None, time.time())
-    mount_id = next((mounts[str(folder)] for folder in (current, *current.parents)
-                     if str(folder) in mounts), None)
+    mount_id = _mount_id(current, mounts)
     with os.scandir(current) as iterator:
         for entry in iterator:
             if entry.name in observe.OBSERVE_SKIP and entry.is_dir(follow_symlinks=False):
@@ -138,19 +163,10 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
             info = entry.stat(follow_symlinks=False)
             if budget.remaining is not None:
                 budget.remaining -= 1
-            if stat.S_ISDIR(info.st_mode):
-                kind = "directory"
-            elif stat.S_ISLNK(info.st_mode):
-                kind = "symlink"
-            elif stat.S_ISREG(info.st_mode):
-                kind = "file"
-            else:
-                kind = "other"
-            if kind == "directory":
+            details = _signature(info, mounts.get(entry.path, mount_id))
+            if details[0] == "directory":
                 connection.execute("INSERT INTO pending(root,path) VALUES (?,?)", key)
-            signature = (kind, info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino,
-                         info.st_blocks, info.st_ctime_ns, info.st_nlink, mounts.get(entry.path, mount_id))
-            listing.record(path, old, signature)
+            listing.record(path, old, details)
     if directory_stamp(current) != initial:
         raise OSError(f"directory changed during scan: {current}")
     listing.finish(stopped is not None)
@@ -168,7 +184,8 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int | Non
 
 def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = None,
                      reset: bool = False, resume: bool = False,
-                     resume_report: bool = False) -> dict[str, Any]:
+                     resume_report: bool = False, watch: InventoryWatch | None = None,
+                     capture_changes: bool = False) -> dict[str, Any]:
     root = Path(root).absolute()
     if root.resolve() != root:
         raise ValueError("linked or noncanonical index root")
@@ -179,7 +196,8 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
     database = Path(db_path).expanduser().absolute() if db_path else root / INDEX_RELATIVE_PATH
     started = time.time()
     mounts = _mount_ids()
-    with _writer(database) as connection:
+    temporary = watch.temporary if watch else None
+    with (nullcontext(temporary) if temporary else _writer(database)) as connection:
         # Bound dirty pages still waiting for the WAL when a scan stops.
         if budget.io_limit is not None:
             cache_kib = min(2048, max(32, budget.io_limit // (16 * 1024)))
@@ -229,6 +247,7 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
                 except OSError:
                     restarted = True
             resumed = not restarted
+        added = changed = reused = removed = scanned = 0
         if not resumed:
             report_only = ready = False
             connection.execute("DELETE FROM meta WHERE key IN (?,?)", (ready_key, f"audit-pending:{root}"))
@@ -236,14 +255,18 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
             connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (stamp_key, root_stamp))
             connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (reset_key, str(int(reset))))
             index_store.restart(connection, str(root))
-            connection.execute("INSERT INTO pending(root,path) VALUES (?, '')", key)
-        added = changed = reused = removed = scanned = 0
+            if watch and watch.prepare(connection, generation, mounts, budget):
+                added, changed, reused, scanned = watch.counts
+            else:
+                connection.execute("INSERT INTO pending(root,path) VALUES (?, '')", key)
         stopped_reason = None
         directories = 0
         while row := connection.execute(pending_sql, key).fetchone():
             stopped_reason = budget.stop()
             if stopped_reason:
                 break
+            if watch and watch.stream:
+                watch.stream.watch(row[1])
             connection.execute("SAVEPOINT directory")
             try:
                 new, modified, same, stopped_reason, stamp = _scan_directory(
@@ -301,6 +324,9 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
         if complete and not reset and not report_only:
             removed = retired
         connection.commit()
+        changes = None
+        if capture_changes and complete:
+            changes = index_store.changes(connection, str(root), generation, budget)
         # A retired row remains invisible even when collection is deferred.
         # Never charge an unbounded cleanup transaction to publication.
         if complete and not report_only:
@@ -310,8 +336,9 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
     budget.reserve_wal = False
     return {
         "schema": "fixmem.index/v1",
+        **({"changes": changes} if capture_changes else {}),
         "root": str(root),
-        "database": str(database),
+        "database": None if temporary else str(database),
         "generation": generation,
         "resumed": resumed,
         "resumedReport": report_only,

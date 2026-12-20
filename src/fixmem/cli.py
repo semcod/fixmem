@@ -382,8 +382,8 @@ def cmd_observe(args: argparse.Namespace) -> int:
             print(f"candidate {item['path']}: {item['disposition']}/{item['cleanup']} — {item['reason']}")
         for path_value in report["unknownCreated"]:
             print(f"unknown {path_value}")
-        if report["truncated"]:
-            print("warning: snapshot truncated; results are incomplete")
+        if not report["complete"]:
+            print(f"warning: incomplete observation ({report['stoppedReason']})")
     if report["exitCode"] in (None, 0):
         return 0
     return int(report["exitCode"])

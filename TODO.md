@@ -29,7 +29,7 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
       classification and optimizer reports with an explicit inventory.
 - [x] Reuse indexed directory listings and sizes during incremental audit.
 - [x] Resume a wide directory within file, elapsed time and sampled RSS budgets.
-- [ ] Detect deep in-place changes without a new full inventory traversal.
+- [x] Detect local in-place writes during a continuous Linux inventory watch.
 - [x] Apply cooperative CPU and I/O budgets to indexing and incremental reports.
 
 ### Provenance and regeneration
@@ -65,7 +65,7 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
       occupying the declaration path.
 - [x] FM-104–107 persist directory errors, stage generations and lock the database.
 - [x] FM-301 repeat the million-entry benchmark after generation changes.
-- [ ] Reduce publication writes and bound the final transaction.
-      Check mount-specific planning and incremental filesystem events.
+- [x] Publish by generation pointer and reconcile bounded inotify batches.
+- [ ] Check mount-specific planning.
 - [ ] FM-401 negotiate versions with installed adapters and run distribution
       and offline E2E checks across Linux, macOS and Windows.

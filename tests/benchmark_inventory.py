@@ -1,0 +1,92 @@
+"""Opt-in benchmark. Only create and clean files in a private temporary fixture."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import resource
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from fixmem import InventoryWatch, build_inventory_index, open_inventory
+from fixmem.budget import storage_bytes
+
+
+def record(label, scan, **kwargs):
+    started = time.monotonic()
+    initial = storage_bytes()
+    report = scan(**kwargs)
+    io = storage_bytes()
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    row = {name: report.get(name) for name in (
+        "complete", "stoppedReason", "scanned", "added", "removed", "changed",
+        "reused", "rootEntries", "incremental", "watchFallback", "generation",
+    )}
+    row.update(phase=label, elapsed=round(time.monotonic() - started, 6),
+               cpu=report["resources"]["cpuSeconds"],
+               peakKiB=peak // 1024 if sys.platform == "darwin" else peak,
+               databaseBytes=Path(report["database"]).stat().st_size,
+               ioBytes=io - initial if initial is not None and io is not None else None)
+    print(json.dumps(row, sort_keys=True), flush=True)
+    if not report["complete"] or row["peakKiB"] > kwargs["max_memory_mb"] * 1024:
+        raise RuntimeError(f"{label} failed the memory or completion goal")
+    return report, row
+
+
+def benchmark(root: Path, count: int, width: int, memory_mib: int, require_events: bool) -> None:
+    directories = math.ceil(count / width)
+    for folder in range(directories):
+        directory = root / str(folder)
+        directory.mkdir()
+        fd = os.open(directory, os.O_DIRECTORY)
+        try:
+            for number in range(min(width, count - width * folder)):
+                os.close(os.open(str(number), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd))
+        finally:
+            os.close(fd)
+    limits = {"max_files": count + directories + 10, "max_memory_mb": memory_mib}
+    cold, _ = record("cold", build_inventory_index, root=root, **limits)
+    if cold["added"] != count + directories:
+        raise RuntimeError("cold scan lost entries")
+    with InventoryWatch(root) as session:
+        warm, _ = record("warm", session.refresh, **limits)
+        if warm["reused"] != count + directories:
+            raise RuntimeError("unchanged baseline should reuse every row")
+        target = root / "0/0"
+        target.write_bytes(b"changed")
+        removed = root / "0/1"
+        removed.unlink()
+        (root / "0/new").write_bytes(b"new")
+        updated, sample = record("incremental", session.refresh, capture_changes=True, **limits)
+        with open_inventory(updated) as inventory:
+            if (inventory.measure(target)["logical_bytes"] != 7 or inventory.measure(removed)
+                    or inventory.measure(root / "0/new")["logical_bytes"] != 3):
+                raise RuntimeError("incremental values differ from filesystem")
+        if (updated["rootEntries"] != count + directories or updated["changes"] != {
+            "created": {"0/new": "file"}, "modified": ["0/0"], "deleted": ["0/1"], "stoppedReason": None,
+        }):
+            raise RuntimeError("incorrect event diff")
+        if require_events and (not updated["incremental"] or sample["elapsed"] >= 5):
+            raise RuntimeError("event refresh must finish within five seconds")
+    check, _ = record("full-verification", build_inventory_index, root=root, **limits)
+    if check["reused"] != count + directories or check["removed"]:
+        raise RuntimeError("the independent full traversal found missed changes")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--directory", type=Path, required=True, help="Existing scratch filesystem")
+    parser.add_argument("--files", type=int, default=1_000_000)
+    parser.add_argument("--width", type=int, default=1000)
+    parser.add_argument("--memory-mib", type=int, default=64)
+    parser.add_argument("--require-events", action="store_true")
+    args = parser.parse_args()
+    if args.files < 2 or args.width < 2 or args.memory_mib < 1:
+        parser.error("need at least two files, width two and a positive memory limit")
+    with tempfile.TemporaryDirectory(dir=args.directory.resolve(strict=True), prefix="fixmem-benchmark-") as folder:
+        benchmark(Path(folder), args.files, args.width, args.memory_mib, args.require_events)

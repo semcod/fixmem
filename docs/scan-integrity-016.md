@@ -239,3 +239,49 @@ Tests cover concurrent readers, read errors, a reset abandoned in favor
 of an ordinary scan, root-specific checkpoints in a shared database,
 directory removal and type changes, dot and bracket names, and a crash
 between staging and publication.
+
+## Continuous observations and a million files
+
+On Linux the observer installs inotify watches as the initial scan enters
+directories. During the same session a refresh checks file events and
+their parent metadata and enumerates new subdirectories. It abandons the
+batch and walks the full tree if notifications overflow, a watch disappears,
+hard links make updates ambiguous, the database generation changes or the
+event backend is unavailable. At most 32768 directories and 4096 changed
+paths are watched per batch. Watch and event buffers also have byte caps.
+
+This is best-effort observation of a local filesystem. A watch cannot
+identify the process that wrote a file, reconstruct every event under a
+newly created directory, or guarantee visibility of memory-mapped writes
+and writes from remote hosts. Filesystem activity can race any scan.
+Use a full traversal across restarts or after unobserved writes. Cleanup
+still requires live safety checks. A report never authorizes removal.
+
+The December 20 Linux benchmark used 1000 directories, each with 1000
+distinct empty regular files. One measurement per phase was taken on a
+shared host. Cold means no database. OS caches were not flushed. The
+warm scan installed watches. The incremental batch changed one file,
+removed another and created its replacement under a new name. The final
+full traversal confirmed every path and metadata signature. Each phase
+ran under a sampled 64 MiB process RSS limit.
+
+| Phase | Wall seconds | CPU seconds | Paths checked | Peak RSS KiB | Storage I/O bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold | 14.323713 | 11.537 | 1001000 | 28132 | 318373888 |
+| Warm | 12.925914 | 12.572 | 1001000 | 28192 | 937984 |
+| Inotify refresh | 0.038406 | 0.022 | 4 | 28380 | 245760 |
+| Full verification | 13.671841 | 13.337 | 1001000 | 28380 | 937984 |
+
+The main SQLite file measured 132870144 bytes after the last scan.
+Storage I/O uses Linux process counters. It excludes cached reads. RSS
+excludes kernel watch memory and the page cache. The measured 38 ms
+refresh applies to an uninterrupted session with this change set.
+Separate CLI invocations cannot reuse a closed inotify descriptor.
+
+Reproduce from a ticket worktree with an explicit existing scratch
+directory outside the delivery checkout. The fixture creates a private
+subdirectory and cleans up only its own files.
+
+```sh
+python tests/benchmark_inventory.py --directory ../../.subactor/recovery --require-events
+```

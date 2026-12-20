@@ -103,6 +103,8 @@ def initialize(db: sqlite3.Connection) -> None:
         if version and version[0] not in {"1", "2", "3", "4", "5", "6"}:
             raise ValueError("unsupported inventory schema")
         _upgrade(db)
+    db.execute("CREATE INDEX IF NOT EXISTS shared_files ON versions(root_id) "
+               "WHERE kind='file' AND nlink>1 AND retired IS NULL")
     db.execute("PRAGMA temp.cache_size=-1024")
     db.execute("CREATE TEMP TABLE seen (id INTEGER PRIMARY KEY)")
     db.commit()
@@ -220,6 +222,13 @@ class Directory:
             self._retire_missing()
             if self.resuming:
                 self.db.execute("DELETE FROM staged WHERE root_id=?", (self.root_id,))
+        self.finish_point()
+
+    def remove(self, row_id: int) -> None:
+        self.db.execute("UPDATE versions SET retired=? WHERE id=?", (self.generation, row_id))
+        self.removed += 1
+
+    def finish_point(self) -> None:
         if self.reused:
             self.db.execute("DELETE FROM seen")
         if self.new_paths or self.removed:
@@ -227,3 +236,31 @@ class Directory:
                 "UPDATE roots SET working=working+?,removed=removed+? WHERE id=?",
                 (self.new_paths - self.removed, self.removed, self.root_id)
             )
+
+
+def changes(db: sqlite3.Connection, root: str, generation: int, budget) -> dict:
+    """Diff just the versions changed in this transaction before collection."""
+    root_id = db.execute("SELECT id FROM roots WHERE root=?", (root,)).fetchone()[0]
+    params = (root_id, generation)
+    result = {"created": {}, "modified": [], "deleted": [], "stoppedReason": None}
+    # Avoid a join over the whole inventory when only a few rows changed.
+    for path, kind, before in db.execute(
+        "SELECT n.path,n.kind,o.kind FROM versions n LEFT JOIN versions o "
+        "ON o.root_id=n.root_id AND o.path=n.path AND +o.retired=n.born "
+        "WHERE n.root_id=? AND n.born=? AND n.retired IS NULL", params
+    ):
+        if reason := budget.stop(boundary=False, report=True):
+            return {"stoppedReason": reason}
+        if before is None:
+            result["created"][path] = kind
+        elif kind != "directory" or before != "directory":
+            result["modified"].append(path)
+    for (path,) in db.execute(
+        "SELECT o.path FROM versions o WHERE o.root_id=? AND o.retired=? AND NOT EXISTS "
+        "(SELECT 1 FROM versions n WHERE n.root_id=o.root_id AND n.path=o.path AND n.retired IS NULL)",
+        params
+    ):
+        if reason := budget.stop(boundary=False, report=True):
+            return {"stoppedReason": reason}
+        result["deleted"].append(path)
+    return result
