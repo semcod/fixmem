@@ -285,3 +285,19 @@ subdirectory and cleans up only its own files.
 ```sh
 python tests/benchmark_inventory.py --directory ../../.subactor/recovery --require-events
 ```
+
+## Declaration and receipt safeguards
+
+A single segment matcher expands globs and retains paths for semantic checks.
+Actual matches determine policy conflicts, duplicate coverage and their examples.
+Unmatched optional outputs remain valid. Live planning stops on an unreadable
+glob or a root catch-all. A more permissive child cannot opt out of a retained
+parent. Manual ancestors apply to the subtree until explicitly included.
+A skipped child prevents removal of its parent.
+
+Regression tests exercise parent links and loops, nested protected state,
+FIFO declarations and status files, duplicate JSON keys, partial writes,
+the full-disk emergency path, linked receipt directories and repeated receipt
+writes in the same second. Declaration and receipt writes pin the parent
+directory, retry short writes and replace only after a successful file sync.
+An unreadable process descriptor makes process visibility incomplete.

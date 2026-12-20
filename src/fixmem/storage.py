@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import stat
 import time
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import cachefile, compose, safety
+from .fileio import atomic_write, pinned_directory
 from .inventory import Inventory
 
 
@@ -21,7 +23,10 @@ def _safe_relative(root: Path, relative: str) -> Path | None:
     if not relative or relative.startswith("/") or ".." in relative.split("/"):
         return None
     candidate = root / relative
-    if candidate == root or candidate.parent.resolve() != candidate.parent:
+    try:
+        if candidate == root or candidate.parent.resolve(strict=True) != candidate.parent:
+            return None
+    except (OSError, RuntimeError):
         return None
     return candidate
 
@@ -317,17 +322,21 @@ def scan_project(root: Path) -> dict[str, Any]:
     root = Path(root).resolve()
     try:
         document = cachefile.load_cache(root)
+        matched = cachefile.match_entries(root, document)
     except (OSError, ValueError) as error:
         return {"schema": "fixmem.project-scan/v1", "root": str(root), "passed": False,
                 "error": str(error), "entries": [], "matches": []}
     entries = []
     seen: set[str] = set()
-    for match in cachefile.match_entries(root, document):
+    for match in matched:
         relative = match["path"]
         if relative in seen:
             continue
         seen.add(relative)
-        path = root / relative
+        path = _safe_relative(root, relative)
+        if path is None:
+            return {"schema": "fixmem.project-scan/v1", "root": str(root), "passed": False,
+                    "error": f"unsafe path: {relative}", "entries": [], "matches": []}
         usage = measure_path(path)
         entries.append({
             "path": relative,
@@ -396,12 +405,14 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
             raise ValueError(f"image root is not a directory: {item}")
     try:
         document = cachefile.load_cache(root)
+        if any(entry["pattern"] in {"*", "**", "**/*"} for entry in document["entries"]):
+            raise ValueError("unsafe root wildcard in declaration")
+        matches: dict[str, list[dict[str, Any]]] = {}
+        for match in cachefile.match_entries(root, document):
+            matches.setdefault(match["path"], []).append(match["entry"])
     except (OSError, ValueError) as error:
         return {"schema": "fixmem.cleanup-plan/v1", "root": str(root), "passed": False,
                 "error": str(error), "candidates": [], "skipped": []}
-    matches: dict[str, list[dict[str, Any]]] = {}
-    for match in cachefile.match_entries(root, document):
-        matches.setdefault(match["path"], []).append(match["entry"])
     candidates: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -417,8 +428,12 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
     mounts = compose.inspect(root)
     if mounts.unresolved:
         warnings.append("Compose mount verification failed for " + ", ".join(mounts.unresolved))
+    barriers = cachefile.retained_paths(matches, include_manual=include_manual)
     for relative, entries in matches.items():
         entry = _strictest(entries)
+        if any(parent.as_posix() in barriers for parent in Path(relative).parents):
+            skipped.append({"path": relative, "reason": "retained-ancestor"})
+            continue
         if entry["disposition"] not in {"temporary", "generated"}:
             skipped.append({"path": relative, "reason": f"disposition={entry['disposition']}"})
             continue
@@ -431,6 +446,9 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
             continue
         if path.is_symlink():
             skipped.append({"path": relative, "reason": "symlink"})
+            continue
+        if not cachefile.kinds_match(path, entries):
+            skipped.append({"path": relative, "reason": "kind-mismatch"})
             continue
         reason = mounts.reason(path) or safety.check_candidate(path, relative, entry, git=git, opened=ordered)
         if reason is None and not safety.is_tool_cache(path, entry["disposition"]):
@@ -491,14 +509,22 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
 
 
 def _write_receipt(path: Path, receipt: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.parent.parent.name == ".fixmem":
-        ignore = path.parent.parent / ".gitignore"
-        if not ignore.exists():
-            ignore.write_text("*\n", encoding="utf-8")
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    try:
+        if path.parent.parent.name == ".fixmem":
+            with pinned_directory(path.parent.parent, create=True) as state:
+                try:
+                    fd = os.open(".gitignore", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                 0o600, dir_fd=state)
+                except FileExistsError:
+                    info = os.stat(".gitignore", dir_fd=state, follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise OSError("unsafe receipt ignore file")
+                else:
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(b"*\n")
+        atomic_write(path, json.dumps(receipt, indent=2) + "\n")
+    except ValueError as error:
+        raise OSError(str(error)) from error
 
 
 class _CleanupLock:
@@ -521,6 +547,8 @@ class _CleanupLock:
         if fcntl is None:
             path = self.root / ".fixmem" / "cleanup.lock"
             try:
+                if path.parent.is_symlink():
+                    return "cleanup-lock-error: linked .fixmem"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             except FileExistsError:
@@ -820,15 +848,18 @@ def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool =
             "warnings": plan["warnings"],
             "freed_owned_allocated_bytes": 0,
         }
-        path = root / ".fixmem" / "receipts" / f"{time.strftime('%Y%m%dT%H%M%SZ', now)}-{os.getpid()}.json"
+        path = root / ".fixmem" / "receipts" / f"{time.strftime('%Y%m%dT%H%M%SZ', now)}-{os.getpid()}-{secrets.token_hex(8)}.json"
         candidates = [path]
         fallback = os.environ.get("FIXMEM_EMERGENCY_DIR")
         if fallback:
-            candidates.append(Path(fallback).expanduser().resolve() / f"{root.name}-{path.name}")
+            candidates.append(Path(fallback).expanduser().absolute() / f"{root.name}-{path.name}")
 
         def record() -> OSError | None:
             last_error: OSError | None = None
-            for candidate in candidates:
+            for candidate in sorted(candidates, key=lambda p: str(p) != receipt.get("receipt")):
+                if any(candidate.is_relative_to(root / name) for name in receipt["planned"]):
+                    last_error = OSError("receipt would be inside a cleanup target")
+                    continue
                 try:
                     _write_receipt(candidate, receipt)
                     receipt["receipt"] = str(candidate)

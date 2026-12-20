@@ -22,14 +22,14 @@ def has_cachedir_tag(directory: Path) -> bool:
 
 
 SKIP_DIRS = {
-    ".fixmem", ".ssh", ".gnupg", ".git", ".hg", ".svn", ".venv", "venv", "env", ".worktrees", ".subactor",
+    ".cache", ".fixmem", ".ssh", ".gnupg", ".git", ".hg", ".svn", ".venv", "venv", "env", ".worktrees", ".subactor",
     "inputs", "heyasa-candidates", "heyasa-lab-images", "runs", "work",
     "project", ".planfile", ".koru", ".idea", ".benchmarks", ".github", ".vscode",
 }
 
 
 def declaration_coverage(path: str, declared_paths: set[str], patterns: list[str]) -> str:
-    if path in declared_paths:
+    if path in declared_paths or any(parent.as_posix() in declared_paths for parent in Path(path).parents):
         return "full"
     prefix = path.rstrip("/") + "/"
     if any(item.startswith(prefix) for item in declared_paths) or any(
@@ -236,18 +236,43 @@ def valid_match(root: Path, match: dict[str, Any]) -> bool:
         return False
 
 
-def _check_matches(root: Path, document: dict[str, Any]) -> tuple[set[str], list[dict[str, Any]]]:
-    checks = {entry["pattern"]: {"pattern": entry["pattern"], "matches": 0, "invalid": []}
-              for entry in document["entries"]}
-    declared = set()
-    for match in cachefile.match_entries(root, document):
+def _check_matches(root: Path, document: dict[str, Any], inventory: Inventory | None):
+    rules = {entry["pattern"]: entry for entry in document["entries"]}
+    checks = {name: {"pattern": name, "matches": 0, "invalid": []} for name in rules}
+    by_path: dict[str, list[str]] = {}
+    for match in cachefile.match_entries(root, document, inventory=inventory):
         check = checks[match["pattern"]]
         check["matches"] += 1
         if not valid_match(root, match):
             check["invalid"].append(match["path"])
         else:
-            declared.add(match["path"])
-    return declared, list(checks.values())
+            by_path.setdefault(match["path"], []).append(match["pattern"])
+
+    # Count the actual matches subsumed by another rule, including ancestors.
+    # Limit examples so a pair of broad globs does not duplicate the listing.
+    overlaps: dict[tuple[str, str], dict[str, Any]] = {}
+    for path, names in by_path.items():
+        ancestors = {name for parent in Path(path).parents for name in by_path.get(parent.as_posix(), ())}
+        for name in names:
+            for other in (ancestors | set(names)) - {name}:
+                pair = overlaps.setdefault((name, other), {"count": 0, "examples": []})
+                pair["count"] += 1
+                if len(pair["examples"]) < 3:
+                    pair["examples"].append(path)
+    issues = []
+    for (name, other), pair in sorted(overlaps.items()):
+        inverse = overlaps.get((other, name))
+        # Prefer the direction in which the narrower rule is fully redundant.
+        if inverse and (checks[name]["matches"], name) > (checks[other]["matches"], other):
+            continue
+        if any(rules[name][key] != rules[other][key] for key in ("cleanup", "disposition")):
+            kind = "conflict"
+        elif pair["count"] == checks[name]["matches"]:
+            kind = "redundant"
+        else:
+            kind = "overlap"
+        issues.append({"type": kind, "pattern": name, "otherPattern": other, **pair})
+    return set(by_path), list(checks.values()), issues
 
 
 def audit_project(root: Path, *, include_hidden: bool = True,
@@ -258,11 +283,12 @@ def audit_project(root: Path, *, include_hidden: bool = True,
     document = None
     patterns: list[str] = []
     checks = []
+    issues = []
     declared_paths: set[str] = set()
     if cache_status["passed"]:
         document = cachefile.load_cache(root)
         patterns = [entry["pattern"] for entry in document["entries"]]
-        declared_paths, checks = _check_matches(root, document)
+        declared_paths, checks, issues = _check_matches(root, document, inventory)
     if inventory is not None:
         inventory.check_budget()
     mounts = compose.inspect(root)
@@ -285,6 +311,8 @@ def audit_project(root: Path, *, include_hidden: bool = True,
             candidate["protection"] = protection
             candidate["evidence"].append({"source": "compose", "reason": protection})
         reason = protection or review_reason(candidate)
+        if path.is_dir() and not path.is_symlink():
+            reason = "Directory occupies declaration path"
         if not candidate["declared"] and candidate["suggestedPattern"] in patterns:
             reason = "Existing declaration needs manual review"
         candidate["reviewRequired"] = reason is not None
@@ -303,6 +331,10 @@ def audit_project(root: Path, *, include_hidden: bool = True,
     undeclared = [item for item in discovered if not item["declared"]]
     entries_for_rules = document["entries"] if document else []
     risky = dangerous_rules(entries_for_rules)
+    for issue in issues:
+        if issue["type"] == "conflict":
+            risky.append({**issue, "severity": "error",
+                          "reason": f"Conflicting lifecycle policy with {issue['otherPattern']}"})
     for check in checks:
         if check["invalid"]:
             risky.append({"pattern": check["pattern"], "severity": "error",
@@ -312,11 +344,14 @@ def audit_project(root: Path, *, include_hidden: bool = True,
         "root": str(root),
         "cacheFile": {
             "path": str(path), "exists": path.exists() or path.is_symlink(),
+            "directoryConflict": not path.is_symlink() and path.is_dir(),
             "valid": cache_status["passed"], "findings": cache_status.get("findings", []),
         },
         "compose": mounts.report(root),
         "declaredPatterns": patterns,
         "declarationChecks": checks,
+        "declarationIssues": issues,
+        "unmatchedPatterns": [check["pattern"] for check in checks if not check["matches"]],
         "discovered": discovered,
         "undeclared": undeclared,
         "dangerousRules": risky,
@@ -344,6 +379,8 @@ def write_cache_suggestions(root: Path, *, project: str | None = None,
 
 def _suggestions_locked(root: Path, project: str | None, include_review: bool) -> dict[str, Any]:
     report = audit_project(root)
+    if report["cacheFile"]["directoryConflict"]:
+        raise cachefile.DeclarationDirectory(f"directory occupies declaration path: {root / '.cache'}")
     entries = []
     skipped_review = []
     seen: set[str] = set()

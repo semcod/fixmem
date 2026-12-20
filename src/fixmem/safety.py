@@ -13,10 +13,12 @@ from pathlib import Path
 from typing import Any
 
 from . import xdg
+from .fileio import open_regular
 
 PROTECTED_PARTS = {
     ".git", ".hg", ".svn", ".worktrees", ".subactor", ".ssh", ".gnupg",
     "localhistory", "backup", "backups", "snapshots",
+    ".cache", ".fixmem", ".planfile", ".koru", ".env", ".netrc", ".aws",
 }
 DATABASE_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".mdb", ".ibd"}
 # Tools keep their own, rebuildable databases in these folders.
@@ -28,7 +30,7 @@ RESULT_KEYS = ("passed", "ok", "success")
 
 def is_protected_path(relative: str) -> bool:
     parts = {part.casefold() for part in Path(relative).parts}
-    return bool(parts & {part.casefold() for part in PROTECTED_PARTS})
+    return bool(parts & PROTECTED_PARTS)
 
 
 def _git(root: Path, *arguments: str, stdin: bytes | None = None,
@@ -107,7 +109,7 @@ def _is_database(path: str) -> bool:
     name = os.path.basename(path)
     if os.path.splitext(name)[1].casefold() in DATABASE_SUFFIXES or name == "PG_VERSION":
         return True
-    with open(path, "rb") as stream:
+    with open_regular(Path(path)) as stream:
         return stream.read(16) == b"SQLite format 3\0"
 
 
@@ -126,13 +128,19 @@ def content_problem(path: Path, *, allow_databases: bool = False) -> str | None:
             if ".git" in dirs or ".git" in files:
                 return "nested-repository"
             for name in dirs:
+                if name.casefold() in PROTECTED_PARTS:
+                    return "protected-path"
                 if os.lstat(os.path.join(current, name)).st_dev != device:
                     return "foreign-mount"
             for name in files:
+                if name.casefold() in PROTECTED_PARTS:
+                    return "protected-path"
                 item = os.path.join(current, name)
                 info = os.lstat(item)
                 if info.st_dev != device:
                     return "foreign-mount"
+                if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                    return "special-file"
                 if not allow_databases and stat.S_ISREG(info.st_mode) and _is_database(item):
                     return "database-file"
     except OSError:
@@ -146,8 +154,9 @@ def run_result(path: Path) -> str | None:
     try:
         for item in sorted(path.glob("*.json")) if path.is_dir() else []:
             try:
-                document = json.loads(item.read_text(encoding="utf-8"))
-            except ValueError:
+                with open_regular(item) as stream:
+                    document = json.load(stream)
+            except (ValueError, RecursionError):
                 continue
             if isinstance(document, dict):
                 results += [document[key] for key in RESULT_KEYS if isinstance(document.get(key), bool)]
@@ -209,7 +218,7 @@ class DiskImages:
             info = os.lstat(path)
             if not stat.S_ISREG(info.st_mode) or info.st_size < 512:
                 return
-            with open(path, "rb") as stream:
+            with open_regular(Path(path)) as stream:
                 header = stream.read(20)
                 if header[:4] == QCOW2_MAGIC:
                     image = True
@@ -279,23 +288,33 @@ def open_paths() -> tuple[set[str], int]:
         return _open_paths_lsof()
     result: set[str] = set()
     hidden = 0
-    for entry in PROC_PATH.glob("[0-9]*"):
+    try:
+        processes = [item for item in PROC_PATH.iterdir() if item.name.isdecimal()]
+    except OSError:
+        return result, 1
+    for entry in processes:
         try:
-            if not (entry / "cmdline").read_bytes():
-                continue  # kernel thread or finished process
+            with (entry / "cmdline").open("rb") as command:
+                if not command.read(1):
+                    continue  # kernel thread or finished process
             links = [entry / "cwd", entry / "exe", *(entry / "fd").iterdir()]
-        except PermissionError:
-            hidden += 1
+        except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError:
+            hidden += 1
             continue
+        incomplete = False
         for link in links:
             try:
                 target = os.readlink(link)
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # descriptor was closed during the snapshot
             except OSError:
+                incomplete = True
                 continue
             if target.startswith("/"):
                 result.add(os.path.realpath(target))
+        hidden += int(incomplete)
     return result, hidden
 
 

@@ -155,6 +155,14 @@ exits nonzero when the free-space target is unreachable.
 
 `fixmem xdg --json` resolves `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME` and `XDG_CONFIG_HOME` (with spec defaults) and lists cache entries as reviewable generated data; XDG state, data and config paths are reported as durable/protected and cleanup blocks them with `xdg-durable`. `fixmem discover PATH --recursive` lists project roots without requiring `.cache`; add `--include-nested` to include projects inside a monorepo or repository. Directories containing a valid `CACHEDIR.TAG` signature are reported as `source: cachedir-tag` cache candidates, require review before `.cache` is written, and are classified as `generated` / `cleanup: manual`. CLI commands recognize projects without `.cache` from standard repository manifests, while a directory that only groups nested projects is treated as a workspace. `--depth` counts the root as depth 0 and is exact.
 
+Audit lists actual matches, unmatched patterns and examples of overlapping
+rules in `declarationChecks`, `unmatchedPatterns` and `declarationIssues`.
+Retention applies to the whole declared subtree. A generated child cannot
+override an evidence, durable or protected ancestor. A retained child also
+prevents cleanup of its parent. A directory named `.cache` is reported as
+a conflict and preserved, even with `--force`. Repeating a merge with no
+changes preserves the declaration file and its modification time.
+
 When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projects with a regular `.cache` (up to `--depth`, default 4) and process all of them together. Workspace cleanup planning takes one process/open-file snapshot and shares one Git index across all projects instead of repeating the work per project. Each project writes its own receipt under `.fixmem/receipts/`; matched directories are removed recursively with their contents, while symlinks, durable/protected/evidence entries and non-matching files are never touched.
 
 `classify`, `explain`, `cache coverage` and `cache verify` are read-only diagnostics; they never delete or modify project data.

@@ -61,7 +61,7 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
       simple Python assignments and Path expressions.
 - [ ] Resolve configuration and dynamic paths and correlate source locations
       with discovery, observe and repro.
-- [ ] Detect conflicting or redundant declarations and a .cache directory
+- [x] Detect conflicting or redundant declarations and a .cache directory
       occupying the declaration path.
 - [x] FM-104–107 persist directory errors, stage generations and lock the database.
 - [x] FM-301 repeat the million-entry benchmark after generation changes.

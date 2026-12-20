@@ -45,3 +45,7 @@ cold, warm and observed incremental scans against the PLF-002 goals. Reuse
 the inventory for workspace accounting (PLF-006) and correlate source,
 observation and reproduction evidence without authorizing removal. Keep
 the other Planfile requests separate, including release and housekeeping.
+
+Finish declaration safety and integrity. Flag overlapping policies and
+duplicate coverage, protect descendants of retained paths, reject
+nonregular declarations, and preserve the operator's opt-in apply model.

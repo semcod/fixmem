@@ -2,20 +2,30 @@
 
 from contextlib import contextmanager
 import os
+import secrets
 import stat
 from pathlib import Path
+
+
+@contextmanager
+def open_regular(path: Path):
+    """Reject links, devices and changes between inspection and opening."""
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise OSError(f"not a regular file: {path}")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
+            raise OSError(f"file changed during open: {path}")
+        yield stream
 
 
 def regular_header(path: Path, size: int) -> bytes:
     """Read only regular files, including when a link or FIFO replaces a file."""
     try:
-        if not stat.S_ISREG(path.lstat().st_mode):
-            return b""
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        try:
-            return os.read(fd, size) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
-        finally:
-            os.close(fd)
+        with open_regular(path) as stream:
+            return stream.read(size)
     except OSError:
         return b""
 
@@ -45,3 +55,31 @@ def pinned_directory(path, parent=None, *, create=False):
         yield fd
     finally:
         os.close(fd)
+
+
+def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
+    """Replace a declaration or receipt relative to the verified parent directory."""
+    with pinned_directory(path.absolute().parent, create=True) as parent:
+        temporary = ".fixmem-" + secrets.token_hex(12)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(temporary, flags, 0o600, dir_fd=parent)
+        try:
+            try:
+                pending = memoryview(text.encode("utf-8"))
+                while pending:
+                    written = os.write(fd, pending)
+                    if written <= 0:
+                        raise OSError("short write")
+                    pending = pending[written:]
+                os.fchmod(fd, mode)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+            raise
+        os.fsync(parent)

@@ -50,6 +50,10 @@ def find_project_root(path: Path) -> Path:
 
 def classify_path(path: Path, *, inventory: Inventory | None = None) -> dict[str, Any]:
     path = Path(path).absolute()
+    if any(part.is_symlink() for part in reversed(path.parents)):
+        return {"schema": "fixmem.classification/v1", "path": str(path), "exists": None,
+                "kind": "symlink", "classification": "protected", "regenerable": False,
+                "cleanup": "never", "reason": "symlink-ancestor", "automatic_delete": False}
     try:
         info = os.lstat(path)
     except OSError as error:
@@ -72,12 +76,14 @@ def classify_path(path: Path, *, inventory: Inventory | None = None) -> dict[str
             "reviewRequired": False, **xdg_info,
         }
     root = find_project_root(path)
-    protection = compose.inspect(root).reason(path)
+    relative = path.relative_to(root).as_posix()
+    retention = cachefile.retention_reason(root, relative)
+    protection = compose.inspect(root).reason(path) or retention
     if protection:
         return {"schema": "fixmem.classification/v1", "path": str(path), "exists": True,
                 "kind": "directory" if stat.S_ISDIR(info.st_mode) else "file",
                 "classification": "protected", "cleanup": "never", "reason": protection,
-                "evidence": [{"source": "compose", "reason": protection}],
+                "evidence": [{"source": ".cache" if protection == retention else "compose", "reason": protection}],
                 "regenerable": False, "regenerationVerified": False, "automatic_delete": False}
     hints = provenance.producers(root).get(path.relative_to(root).as_posix(), [])
     state = provenance.git_states([path]).get(path, "unknown")
@@ -163,6 +169,14 @@ def classify_path(path: Path, *, inventory: Inventory | None = None) -> dict[str
 
 def explain_path(path: Path) -> dict[str, Any]:
     target = Path(path).absolute()
+    classification = classify_path(target)
+    if classification.get("reason") == "symlink-ancestor":
+        return {"schema": "fixmem.path-explanation/v1", "path": str(target),
+                "projectRoot": None, "relativePath": None, "cacheFile": None, "declared": False,
+                "matchingEntries": [], "coverage": "none", "discovered": [],
+                "classification": classification,
+                "safety": {"blocked": True, "reasons": ["symlink-ancestor"]},
+                "usage": None, "removableByClean": False, "read_only": True}
     root = find_project_root(target.parent if target.is_symlink() else target)
     if target == root:
         relative = "."
@@ -220,11 +234,19 @@ def explain_path(path: Path) -> dict[str, Any]:
         except OSError:
             blocked.append("disk-image-unverified")
     usage = storage.measure_path(target) if not target.is_symlink() and target.exists() else None
-    classification = classify_path(target)
-    if classification.get("reason") in {"compose-bind", "compose-unverified"}:
+    if classification.get("reason") in {"compose-bind", "compose-unverified", "retained-declaration",
+                                         "invalid-declaration"}:
         blocked.append(classification["reason"])
     if classification.get("kind") == "special":
         blocked.append("special-file")
+    if document:
+        retention = cachefile.retention_reason(root, relative, include_manual=False)
+        if retention:
+            blocked.append(retention)
+        if any(item["path"].startswith(relative + "/") and
+               (item["entry"]["disposition"] not in {"generated", "temporary"} or
+                item["entry"]["cleanup"] == "manual") for item in matches):
+            blocked.append("contains-skipped-path")
     declared = bool(matching)
     return {
         "schema": "fixmem.path-explanation/v1",
