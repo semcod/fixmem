@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import audit, cli, gitfiles, provenance, safety
+from fixmem import audit, cli, gitfiles, provenance, safety, storage
 from fixmem.budget import BudgetExceeded, ScanBudget
 
 
@@ -65,13 +65,64 @@ class GitListingTests(unittest.TestCase):
         expected = {"child": "tracked", "dir with spaces": "tracked", "f*o": "tracked",
                     "foo": "untracked", "f*": "untracked", "no.temp": "ignored",
                     ".pytest_cache": "tracked", "other": "untracked"}
-        with patch.object(gitfiles, "PAGE_BYTES", 32):
-            states = provenance.git_states([self.root / name for name in expected])
-            snapshot = safety.GitIndex()
-            for name, state in expected.items():
-                with self.subTest(name=name):
-                    self.assertEqual(states[self.root / name], state)
-                    self.assertEqual(snapshot.tracks(self.root / name), state == "tracked")
+        # A real enclosing index may contain longer records than this fixture.
+        # The separate page-splitting test exercises a deliberately tiny page.
+        states = provenance.git_states([self.root / name for name in expected])
+        snapshot = safety.GitIndex()
+        for name, state in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(states[self.root / name], state)
+                self.assertEqual(snapshot.tracks(self.root / name), state == "tracked")
+
+    def test_outer_repository_tracking_survives_nested_git_root(self):
+        nested = self.root / "nested"
+        tracked = nested / ".pytest_cache"
+        tracked.mkdir(parents=True)
+        (tracked / "saved").write_text("outer repository data")
+        self.git("add", "-f", "--", "nested/.pytest_cache/saved")
+        self.git("-C", "nested", "init", "-q")
+        (nested / ".gitignore").write_text(".pytest_cache/\n__pycache__/\n")
+        untracked = nested / "__pycache__"
+        untracked.mkdir()
+        (untracked / "regenerable.pyc").write_bytes(b"cache")
+        (nested / ".cache").write_text(json.dumps({
+            "schema": "wellmanifest.cache/v1",
+            "entries": [
+                {"pattern": path.name, "kind": "directory", "disposition": "generated",
+                 "cleanup": "after-success", "reason": "fixture"} for path in (tracked, untracked)
+            ],
+        }))
+        snapshot = safety.GitIndex()
+        self.assertTrue(snapshot.tracks(tracked))
+        self.assertFalse(snapshot.tracks(untracked))
+        self.assertEqual(provenance.git_states([tracked, untracked]),
+                         {tracked: "tracked", untracked: "ignored"})
+        plan = storage.cleanup_plan(nested, process_snapshot=(set(), 0))
+        self.assertEqual([item["path"] for item in plan["candidates"]], ["__pycache__"])
+        self.assertIn({"path": ".pytest_cache", "reason": "git-tracked"},
+                      [{key: item[key] for key in ("path", "reason")} for item in plan["skipped"]])
+
+    def test_unreadable_outer_repository_blocks_nested_cache(self):
+        nested = self.root / "nested"
+        nested.mkdir()
+        self.git("-C", "nested", "init", "-q")
+        target = nested / "__pycache__"
+        target.mkdir()
+        (self.root / ".git/HEAD").unlink()
+        self.assertTrue(safety.GitIndex().tracks(target))
+        self.assertEqual(provenance.git_states([target])[target], "unverified")
+
+    def test_gitlink_does_not_make_submodule_outputs_tracked(self):
+        nested = self.root / "submodule"
+        nested.mkdir()
+        self.git("-C", "submodule", "init", "-q")
+        self.git("-C", "submodule", "-c", "user.name=Fixture", "-c",
+                 "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture")
+        self.git("add", "--", "submodule")
+        target = nested / "__pycache__"
+        target.mkdir()
+        self.assertFalse(safety.GitIndex().tracks(target))
+        self.assertEqual(provenance.git_states([target])[target], "untracked")
 
     def test_expired_budget_prevents_lookup_and_git_environment_is_read_only(self):
         target = self.root / "work"

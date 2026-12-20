@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Safety changes
+- Check tracking in enclosing Git repositories even for projects with their own Git root.
+- Protect file-backed Linux memory mappings after the original file descriptor closes, including processes with empty command lines.
 - Clean requires the reviewed plan ID for every apply, including Python callers. Regenerate old previews. Project identity, declaration bytes and policy are now bound to the plan.
 - Workspace cleanup locks all projects and prepares receipts before execution. A bounded progress record identifies the last attempted path after interruption.
 - Refuse removal without descriptor support, across nested mounts or after moving a checked directory. Empty reproduced outputs can no longer qualify as verified regeneration.

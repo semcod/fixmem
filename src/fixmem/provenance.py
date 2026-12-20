@@ -98,19 +98,23 @@ def producers(root: Path) -> Evidence:
 
 
 def git_states(paths: list[Path], *, budget: ScanBudget | None = None) -> dict[Path, str]:
-    """Batch ignore queries per enclosing repository, giving tracked data priority."""
+    """Batch tracking queries for enclosing repositories and local ignore rules."""
     budget = budget or active_budget()
     index = safety.GitIndex()
     groups = defaultdict(list)
     states = {}
+    nearest = {}
     for path in paths:
         checkpoint()
-        repo = index._repository(path.parent)
-        if repo is None:
-            states[path] = "unknown"
-        else:
+        states[path] = "unknown"
+        for repo in index.repositories(path.parent):
+            nearest.setdefault(path, repo)
             groups[repo].append(path)
-    for repo, items in groups.items():
+    # Resolve the closest repository first, keeping its ignore rules. Any
+    # tracked or unreadable enclosing index is already sufficient to retain
+    # the path.
+    for repo in sorted(groups, key=lambda path: len(path.parts), reverse=True):
+        items = [path for path in groups[repo] if states[path] not in {"tracked", "unverified"}]
         for offset in range(0, len(items), 128):
             batch = items[offset:offset + 128]
             names = {path: path.relative_to(repo).as_posix() for path in batch}
@@ -118,9 +122,10 @@ def git_states(paths: list[Path], *, budget: ScanBudget | None = None) -> dict[P
             if tracked is None:
                 states.update(dict.fromkeys(batch, "unverified"))
                 continue
+            local = [name for path, name in names.items() if nearest[path] == repo]
             raw = safety._git(repo, "check-ignore", "-z", "--stdin",
-                              stdin=b"".join(os.fsencode(name) + b"\0" for name in names.values()),
-                              success=(0, 1), budget=budget)
+                              stdin=b"".join(os.fsencode(name) + b"\0" for name in local),
+                              success=(0, 1), budget=budget) if local else None
             ignored = set(raw.split(b"\0")) if raw is not None else set()
             for path, name in names.items():
                 try:
@@ -130,10 +135,11 @@ def git_states(paths: list[Path], *, budget: ScanBudget | None = None) -> dict[P
                     continue
                 if protected:
                     states[path] = "tracked"
-                elif raw is None:
-                    states[path] = "unverified"
-                else:
-                    states[path] = "ignored" if os.fsencode(name) in ignored else "untracked"
+                elif nearest[path] == repo:
+                    if raw is None:
+                        states[path] = "unverified"
+                    else:
+                        states[path] = "ignored" if os.fsencode(name) in ignored else "untracked"
     return states
 
 

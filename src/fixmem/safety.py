@@ -14,7 +14,7 @@ import time
 from bisect import bisect_left
 from functools import cached_property
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Iterator
 
 from . import fileio, xdg
 from .budget import BudgetExceeded, ScanBudget, active_budget, checkpoint
@@ -160,7 +160,7 @@ def git_tracked(root: Path, relative: str, tracked: set[str] | Listing | None = 
 
 
 class GitIndex:
-    """Answer tracking questions from the repository that encloses each path."""
+    """Answer tracking questions from all repositories enclosing each path."""
 
     def __init__(self) -> None:
         self._repositories: dict[Path, Path | None] = {}
@@ -184,17 +184,25 @@ class GitIndex:
                 self._repositories[folder] = None if folder == folder.parent else self._repository(folder.parent)
         return self._repositories[folder]
 
+    def repositories(self, folder: Path) -> Iterator[Path]:
+        repository = self._repository(folder)
+        while repository is not None:
+            yield repository
+            if repository == repository.parent:
+                break
+            repository = self._repository(repository.parent)
+
     def tracks(self, path: Path) -> bool:
-        repository = self._repository(path.parent)
-        if repository is None:
-            return False
-        if repository not in self._tracked:
-            self._tracked[repository] = self.listing(repository)
-        tracked = self._tracked[repository]
-        try:
-            return tracked is None or git_tracked(repository, path.relative_to(repository).as_posix(), tracked)
-        except OSError:
-            return True
+        for repository in self.repositories(path.parent):
+            if repository not in self._tracked:
+                self._tracked[repository] = self.listing(repository)
+            tracked = self._tracked[repository]
+            try:
+                if tracked is None or git_tracked(repository, path.relative_to(repository).as_posix(), tracked):
+                    return True
+            except OSError:
+                return True
+        return False
 
 
 def _is_database(path: str, *, dir_fd: int | None = None) -> bool:
@@ -443,6 +451,11 @@ def _open_in_tree(path: Path, ordered: list[str]) -> bool:
     value = str(path)
     if _covered(value, ordered):
         return True
+    # /proc/PID/maps leaves literal backslashes intact but quotes newlines.
+    # Match the kernel spelling for names containing both kinds of character.
+    mapped = value.replace("\n", "\\012")
+    if mapped != value and _covered(mapped, ordered):
+        return True
     # A name can mix any number of literal carets and control bytes.
     # Compare its C-locale spelling instead of expanding every permutation.
     spelling = os.fsdecode(_LSOF_QUOTE.sub(
@@ -509,19 +522,22 @@ def open_paths() -> tuple[set[str], int]:
         return result, 1
     if not processes:
         return result, 1
+
+    def remember(target: str) -> None:
+        if target.startswith("/") and target not in result:
+            result.add(target)
+            result.add(os.path.realpath(target))
+
     for entry in processes:
         checkpoint()
-        try:
-            with (entry / "cmdline").open("rb") as command:
-                if not command.read(1):
-                    continue  # kernel thread or finished process
-            links = [entry / "cwd", entry / "exe", *(entry / "fd").iterdir()]
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except OSError:
-            hidden += 1
-            continue
         incomplete = False
+        links = [entry / "cwd", entry / "exe"]
+        try:
+            links.extend((entry / "fd").iterdir())
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        except OSError:
+            incomplete = True
         for link in links:
             checkpoint()
             try:
@@ -531,8 +547,28 @@ def open_paths() -> tuple[set[str], int]:
             except OSError:
                 incomplete = True
                 continue
-            if target.startswith("/"):
-                result.add(os.path.realpath(target))
+            remember(target)
+        # A mapping can outlive the file descriptor used to create it.
+        # cmdline is also writable by a process, so an empty cmdline cannot
+        # establish that there are no open files.
+        try:
+            with (entry / "maps").open("rb") as mappings:
+                for line in mappings:
+                    checkpoint()
+                    fields = line.rstrip(b"\n").split(None, 5)
+                    if len(fields) != 6 or not fields[5].startswith(b"/"):
+                        continue
+                    name = fields[5]
+                    remember(os.fsdecode(name))
+                    # The kernel escapes newlines as a literal backslash-012.
+                    # Preserve both spellings because original names can
+                    # contain those characters too.
+                    if b"\\012" in name:
+                        remember(os.fsdecode(name.replace(b"\\012", b"\n")))
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        except OSError:
+            incomplete = True
         hidden += int(incomplete)
     return result, hidden
 

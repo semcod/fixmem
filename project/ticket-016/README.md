@@ -99,3 +99,9 @@ cache decision, CI rollout and release in PLF-003 and PLF-005.
 The [acceptance report](../../docs/analysis/acceptance-617e311.md) records
 the results per ID. The [earlier measurements](../../docs/analysis/scan-integrity-016.md)
 retain their original scope and revision.
+
+Continue the local acceptance review from `b81f535` for FM-110, FM-111
+and Git tracking evidence. Protect files mapped into live processes and
+data tracked by any enclosing repository, using the existing process
+snapshot and Git listing. Verify with disposable fixtures and preserve
+the native-platform and publication dependencies.

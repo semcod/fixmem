@@ -1,5 +1,6 @@
 """Classify live process use and disclose source exclusions without sampling devices."""
 
+import ctypes
 import io
 import json
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import analysis, audit, cli, diagnostics, index, open_inventory, safety
+from fixmem import analysis, audit, cli, diagnostics, index, open_inventory, safety, storage
 
 
 class DiagnosticSourceTests(unittest.TestCase):
@@ -44,6 +45,63 @@ class DiagnosticSourceTests(unittest.TestCase):
                 self.assertTrue(result["open_by_process"])
                 self.assertFalse(result["automatic_delete"])
                 self.assertEqual(result["cleanup"], "never")
+
+    @unittest.skipUnless(sys.platform == "linux", "real proc mapping check")
+    def test_mapped_file_stays_protected_after_descriptor_is_closed(self):
+        folder = self.root / "__pycache__"
+        folder.mkdir()
+        target = folder / "module\\012literal\nwith space.pyc"
+        target.write_bytes(b"mapped")
+        (self.root / ".cache").write_text(json.dumps({
+            "schema": "wellmanifest.cache/v1", "entries": [
+                {"pattern": "__pycache__", "kind": "directory", "disposition": "generated",
+                 "cleanup": "after-success", "reason": "fixture"},
+            ],
+        }))
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int, ctypes.c_long]
+        libc.mmap.restype = ctypes.c_void_p
+        libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        with target.open("rb") as stream:
+            address = libc.mmap(None, 6, 1, 1, stream.fileno(), 0)
+        self.assertNotEqual(address, ctypes.c_void_p(-1).value)
+        try:
+            snapshot = safety.ProcessSnapshot()
+            self.assertTrue(snapshot.in_use(target))
+            self.assertTrue(snapshot.in_use(folder))
+            self.assertTrue(diagnostics.classify_path(target)["open_by_process"])
+            plan = storage.cleanup_plan(self.root, allow_hidden_processes=True,
+                                        process_snapshot=snapshot.observed)
+            self.assertFalse(plan["candidates"])
+            self.assertIn("open-by-process", [item["reason"] for item in plan["skipped"]])
+        finally:
+            self.assertEqual(libc.munmap(address, 6), 0)
+
+    @unittest.skipUnless(sys.platform == "linux", "proc process fixture")
+    def test_empty_command_line_does_not_hide_visible_file_descriptors(self):
+        process = self.root / "123"
+        (process / "fd").mkdir(parents=True)
+        (process / "cmdline").touch()
+        (process / "maps").touch()
+        target = self.root / "active"
+        target.touch()
+        (process / "fd/4").symlink_to(target)
+        with patch.object(safety, "PROC_PATH", self.root):
+            paths, hidden = safety.open_paths()
+        self.assertIn(str(target), paths)
+        self.assertEqual(hidden, 0)
+        original_open = Path.open
+
+        def denied_maps(path, *args, **kwargs):
+            if path == process / "maps":
+                raise PermissionError("mapping visibility denied")
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(safety, "PROC_PATH", self.root), patch.object(Path, "open", denied_maps):
+            paths, hidden = safety.open_paths()
+        self.assertIn(str(target), paths)
+        self.assertEqual(hidden, 1)
 
     def test_one_visibility_snapshot_per_command_and_no_false_assurance(self):
         files = [self.root / name for name in ("input.txt", "module.pyc")]
