@@ -24,6 +24,7 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Preserve unreadable scan checkpoints for non-UTF-8 names and integer overflow. Emit JSON errors for machine-readable invocations and parse byte targets without floating-point rounding.
 - Explain individual paths with the same live policy checks as cleanup, including open files, verified run results and skipped descendants. Refuse equivalent unrestricted wildcard spellings.
 - Escape literal filenames in audit, reconcile and observe suggestions. Keep unrepresentable names out of generated declarations.
 - Stream live discovery, source analysis, disk-image enumeration and declaration validation on wide directories.

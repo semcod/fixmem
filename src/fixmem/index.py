@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import index_store, observe
 from .budget import ScanBudget
-from .fileio import pinned_directory
+from .fileio import checked_path, pinned_directory
 from .inventory import directory_stamp
 from .mounts import identity as _mount_id, snapshot as _mount_ids
 
@@ -158,6 +158,17 @@ def _checkpoint_path(root: Path, relative: str) -> Path:
     return root / relative
 
 
+def _read_error(error: Exception, directory: str) -> str:
+    """Keep the checkpoint writable even for filenames SQLite TEXT cannot hold."""
+    if isinstance(error, UnicodeEncodeError):
+        message = f"non-UTF-8 inventory path: {ascii(error.object)}"
+    elif isinstance(error, OverflowError):
+        message = f"inventory metadata out of range in {directory or '.'}: {error}"
+    else:
+        message = str(error)
+    return message.encode("utf-8", "backslashreplace").decode("utf-8")[:2048]
+
+
 @contextmanager
 def _directory_entries(path: Path):
     with pinned_directory(path) as fd:
@@ -223,13 +234,18 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
                      resume_report: bool = False, watch: InventoryWatch | None = None,
                      capture_changes: bool = False) -> dict[str, Any]:
     root = Path(root).absolute()
-    if root.resolve() != root:
+    if checked_path(root) != root:
         raise ValueError("linked or noncanonical index root")
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
     if reset and resume:
         raise ValueError("--reset and --resume cannot be combined")
     database = Path(db_path).expanduser().absolute() if db_path else root / INDEX_RELATIVE_PATH
+    try:
+        str(root).encode("utf-8")
+        str(database).encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError("index root and database paths must be UTF-8") from error
     if database.is_relative_to(root) and not database.is_relative_to(root / ".fixmem"):
         raise ValueError("use an index database under .fixmem or outside the indexed tree")
     if database.name in {".cache", ".gitignore", ".fixmem", "cleanup.lock"}:
@@ -320,10 +336,10 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
                 new, modified, same, stopped_reason, stamp = _scan_directory(
                     connection, root, row[1], generation, reset, mounts, budget, row[2]
                 )
-            except OSError as error:
+            except (OSError, UnicodeError, OverflowError) as error:
                 connection.execute("ROLLBACK TO directory")
                 connection.execute("RELEASE directory")
-                connection.execute("UPDATE pending SET error=? WHERE id=?", (str(error)[:2048], row[0]))
+                connection.execute("UPDATE pending SET error=? WHERE id=?", (_read_error(error, row[1]), row[0]))
                 stopped_reason = "unreadable"
                 break
             added += new
@@ -354,7 +370,7 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
                     raise OSError("root listing changed during scan")
             except OSError as error:
                 connection.execute("INSERT INTO pending(root,path,stamp,error) VALUES (?,'',?,?)",
-                                   (str(root), root_stamp, str(error)[:2048]))
+                                   (str(root), root_stamp, _read_error(error, "")))
                 pending, stopped_reason = 1, "unreadable"
         errors = [item[0] for item in connection.execute(
             "SELECT error FROM pending WHERE root=? AND error IS NOT NULL", key

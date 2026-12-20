@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import stat
 import subprocess
@@ -154,6 +155,8 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
     root = checked_path(root)
     if not command:
         raise ValueError("observe requires a command after --")
+    if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+        raise ValueError("observe timeout must be finite and positive")
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
     # Use a private database so observation cannot mutate a persistent

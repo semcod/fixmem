@@ -152,6 +152,17 @@ limits. The latter uses Linux storage counters. Retry a stopped audit with
 --resume to finish indexing or rebuild its report. See the [limits and
 checkpoint behavior](docs/scan-integrity-016.md#resource-budget-validation).
 
+SQLite inventory keys require UTF-8 paths. An undecodable POSIX filename or
+an out-of-range metadata value stops publication with `stoppedReason` set to
+`unreadable`. The checkpoint keeps the error and the prior complete generation.
+Resume after the affected path or metadata has been corrected. Live discovery
+can still report these paths without generating unsafe declarations.
+
+With `--json` or `--jsonl`, argument and runtime errors without a command
+report produce a `fixmem.error/v1` object containing `error`, `exitCode`,
+`passed: false` and `complete: false`. Interrupted scans keep their own schema
+and checkpoint details. Flags after the command separator belong to the child.
+
 Git tracking checks use one anonymous file for paged lookups. A Linux
 audit with `--memory-budget` reserves only the remaining headroom for
 each Git helper. An index larger than that allowance stops the report

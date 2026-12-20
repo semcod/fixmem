@@ -38,6 +38,15 @@ def _parse_kv(value: str) -> tuple[str, str]:
     return key, raw
 
 
+def _failure(args: argparse.Namespace, message: str, code: int = 1) -> int:
+    if getattr(args, "json", False):
+        _emit({"schema": "fixmem.error/v1", "passed": False, "complete": False,
+               "exitCode": code, "error": message}, as_json=True)
+    else:
+        print(f"fixmem: {message}")
+    return code
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     payload = memory.memory_status(limit=args.limit)
     if args.json:
@@ -271,8 +280,7 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
         }
         if args.apply:
             if not args.yes:
-                print("refusing --apply without --yes")
-                return 2
+                return _failure(args, "refusing --apply without --yes", 2)
             if entry["undeclared"]:
                 entry["written"] = audit.write_cache_suggestions(project, include_review=args.include_review,
                                                                 nested_roots=boundaries)
@@ -335,8 +343,7 @@ def cmd_optimize(args: argparse.Namespace, *, inventory: Inventory | None = None
     try:
         target = optimize.parse_size(args.target_free)
     except ValueError as error:
-        print(f"fixmem: {error}")
-        return 2
+        return _failure(args, str(error), 2)
     report = optimize.optimize(
         Path(args.path), target_free_bytes=target, strategy=args.strategy, inventory=inventory,
         repro_reports=[regeneration.read_report(path) for path in args.repro_report],
@@ -637,8 +644,7 @@ def cmd_scan(args: argparse.Namespace, *, inventory: Inventory | None = None) ->
 def cmd_clean(args: argparse.Namespace) -> int:
     if args.optimization_plan is not None:
         if args.apply and (not args.yes or not args.expect_plan):
-            print("refusing optimization --apply without --yes and --expect-plan PLAN_ID")
-            return 2
+            return _failure(args, "refusing optimization --apply without --yes and --expect-plan PLAN_ID", 2)
         report = regeneration.read_json_report(args.optimization_plan, limit=selection.PLAN_BYTES)
         result = selection.reviewed_cleanup(
             Path(args.path), report, apply=args.apply, confirmed=args.yes, expected_plan_id=args.expect_plan,
@@ -658,8 +664,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
         options["max_depth"] = args.depth
     if args.apply:
         if not args.yes:
-            print("refusing --apply without --yes")
-            return 2
+            return _failure(args, "refusing --apply without --yes", 2)
         apply = storage.apply_workspace_cleanup if workspace else storage.apply_cleanup
         payload = apply(root, confirmed=True, expected_plan_id=args.expect_plan,
                         allow_unreceipted=args.allow_unreceipted, **options)
@@ -670,8 +675,14 @@ def cmd_clean(args: argparse.Namespace) -> int:
     return 0 if payload.get("passed", True) else 1
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="fixmem", description="RAM/storage inspection and project .cache lifecycle")
+class _ReportParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(f"{self.prog}: {message}")
+
+
+def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
+    parser_type = _ReportParser if json_errors else argparse.ArgumentParser
+    parser = parser_type(prog="fixmem", description="RAM/storage inspection and project .cache lifecycle")
     parser.add_argument("--version", action="version", version="fixmem " + __version__)
     parser.add_argument("--jsonl", action="store_true", help="Emit compact one-object-per-line JSON")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -935,14 +946,18 @@ def main(argv: list[str] | None = None) -> int:
             jsonl = True
         else:
             cleaned.append(token)
-    parser = build_parser()
-    args = parser.parse_args(cleaned)
-    if jsonl or getattr(args, "jsonl", False):
-        _emit.jsonl = True
-        if hasattr(args, "json"):
-            args.json = True
-    else:
-        _emit.jsonl = False
+    options = cleaned[:cleaned.index("--")] if "--" in cleaned else cleaned
+    machine = jsonl or "--json" in options
+    _emit.jsonl = jsonl
+    parser = build_parser(json_errors=machine)
+    try:
+        args = parser.parse_args(cleaned)
+    except ValueError as error:
+        return _failure(argparse.Namespace(json=machine), str(error), 2)
+    # observe/repro parse trailing options themselves. Keep child flags
+    # following the separator entirely outside the caller's output policy.
+    if machine:
+        args.json = True
     if getattr(args, "resolver", None):
         args.resolver(args)
     try:
@@ -955,5 +970,4 @@ def main(argv: list[str] | None = None) -> int:
         with open_snapshot(report, [Path(path) for path in files]) as snapshot:
             return args.func(args, inventory=snapshot)
     except (OSError, ValueError, sqlite3.Error) as error:
-        print(f"fixmem: {error}")
-        return 1
+        return _failure(args, str(error))

@@ -111,7 +111,7 @@ class InventoryWatch:
                 db.execute("SAVEPOINT event_batch")
                 try:
                     self._apply(db, generation, mounts, budget)
-                except (OSError, ValueError, _Rescan) as exc:
+                except (OSError, ValueError, OverflowError, _Rescan) as exc:
                     db.execute("ROLLBACK TO event_batch")
                     self._fallback = str(exc) if isinstance(exc, _Rescan) else "path-changed"
                 else:

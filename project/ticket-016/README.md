@@ -62,3 +62,9 @@ digest, original scope, project membership, live device, declaration and
 per-target observations before the first removal. Never widen the reviewed
 set. Require operator confirmation and preserve the receipt path. Exercise
 apply only in disposable test projects. No workspace cleanup or publication.
+
+Continue the December integrity review on the same local workstream. Preserve
+literal discovered names, align path explanations with live eligibility checks
+and test non-UTF-8 scan errors through reset and resume. Carry verified
+multi-output reproduction evidence into diagnostics. Do not assign a joint
+duration to an individual output or infer permission to clean from evidence.

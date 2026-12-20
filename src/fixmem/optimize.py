@@ -26,11 +26,14 @@ def parse_size(value: str) -> int:
     match = SIZE_PATTERN.match(str(value))
     if not match or not match.group(1):
         raise ValueError(f"invalid size: {value}")
-    number = float(match.group(1))
+    whole, _, fraction = match.group(1).partition(".")
+    if len(whole) + len(fraction) > 128:
+        raise ValueError("size exceeds 128 digits")
     unit = (match.group(2) or "").casefold()
     if unit not in UNITS:
         raise ValueError(f"invalid size unit: {value}")
-    return int(number * UNITS[unit])
+    # Keep every requested byte above 2**53. Fractional bytes round down.
+    return int(whole + fraction) * UNITS[unit] // 10 ** len(fraction)
 
 
 def estimate_regeneration_cost(path: str, reason: str, disposition: str, cleanup: str) -> dict[str, Any]:
