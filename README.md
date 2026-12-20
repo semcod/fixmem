@@ -159,6 +159,14 @@ limits. The latter uses Linux storage counters. Retry a stopped audit with
 --resume to finish indexing or rebuild its report. See the [limits and
 checkpoint behavior](docs/scan-integrity-016.md#resource-budget-validation).
 
+For `audit --incremental --analyze --memory-budget 64MiB` on Linux, large
+Python sources are parsed by an isolated interpreter with a limit on
+address-space growth and a bounded response. Project code stays inert.
+If the parser runs out of headroom, retry with `--resume --analyze` and
+a larger budget. A completed index can be reused for this report. These
+cooperative controls do not guarantee a hard process-tree RSS limit.
+See the [source analysis measurements](docs/scan-integrity-016.md#source-analysis-memory).
+
 SQLite inventory keys require UTF-8 paths. An undecodable POSIX filename or
 an out-of-range metadata value stops publication with `stoppedReason` set to
 `unreadable`. The checkpoint keeps the error and the prior complete generation.

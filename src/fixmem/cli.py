@@ -144,7 +144,7 @@ def _incremental_audit(root: Path, args: argparse.Namespace) -> dict[str, Any]:
             continue
         if scan["resumedReport"]:
             index.report_checkpoint(scan, pending=False)
-        report.update(complete=True, inventory=scan, resources=budget.usage())
+        report.update(inventory=scan, resources=budget.usage())
         return report
     else:
         reason = scan["stoppedReason"]
@@ -179,7 +179,7 @@ def cmd_audit(args: argparse.Namespace, *, inventory: Inventory | None = None) -
             written = [audit.write_cache_suggestions(root, project=args.project, include_review=getattr(args, "include_review", False))]
         report = {"audit": report, "written": written, "read_only": False}
     _emit(report, as_json=args.json)
-    return 0
+    return 0 if report.get("complete", True) else 1
 
 
 def cmd_cache_init(args: argparse.Namespace) -> int:

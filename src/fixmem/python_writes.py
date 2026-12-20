@@ -224,11 +224,20 @@ class _EnoughFindings(Exception):
 
 
 class _Visitor(ast.NodeVisitor):
-    def __init__(self, tree, record):
+    def __init__(self, tree, record, checkpoint):
         self.states: list[Bindings] = [{CWD: (".", False)}]
         self.record = record
+        self.checkpoint = checkpoint
+        self.nodes = 0
         self.guarded = 0
         self.last_store = _last_stores(tree)
+
+    def visit(self, node):
+        if self.checkpoint is not None:
+            self.nodes += 1
+            if self.nodes % 512 == 0:
+                self.checkpoint()
+        return super().visit(node)
 
     def _block(self, statements):
         for statement in statements:
@@ -430,10 +439,61 @@ class _Visitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def inspect(relative: str, text: str, record: Callable[[int, str, str, bool, bool], bool]) -> None:
+def inspect(relative: str, text: str, record: Callable[[int, str, str, bool, bool], bool],
+            *, checkpoint: Callable[[], None] | None = None) -> None:
     try:
         tree = ast.parse(text, filename=relative)
+        if checkpoint is not None:
+            checkpoint()
         _resolve_imports(tree)
-        _Visitor(tree, record).visit(tree)
+        _Visitor(tree, record, checkpoint).visit(tree)
     except _EnoughFindings:
         pass
+
+
+def _worker(output_limit: int, headroom: int) -> int:
+    """Read one UTF-8 source on stdin. The project is never imported or executed."""
+    import json
+    import os
+    import resource
+    import sys
+    import time
+
+    # The interpreter maps shared libraries before the first source byte is
+    # read. Limit subsequent address-space growth using its actual footprint.
+    # Reserve one quarter of the remaining budget for the parent and buffers.
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    with open("/proc/self/statm", "rb") as stream:
+        virtual, resident = map(int, stream.read().split()[:2])
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    allowance = headroom * 3 // 4 - resident * page_size
+    if allowance < 2 << 20:
+        return 80
+    ceiling = virtual * page_size + allowance
+    for existing in resource.getrlimit(resource.RLIMIT_AS):
+        if existing >= 0:
+            ceiling = min(ceiling, existing)
+    resource.setrlimit(resource.RLIMIT_AS, (ceiling, ceiling))
+
+    def send(*row):
+        nonlocal output_limit
+        encoded = json.dumps(row, separators=(",", ":")).encode("ascii") + b"\n"
+        output_limit -= len(encoded)
+        if output_limit < 0:
+            raise MemoryError
+        sys.stdout.buffer.write(encoded)
+        return True
+
+    try:
+        inspect("<source>", sys.stdin.buffer.read().decode("utf-8"), send)
+        send("done", time.process_time())
+    except MemoryError:
+        return 80
+    except (SyntaxError, RecursionError, ValueError, OverflowError):
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    raise SystemExit(_worker(int(sys.argv[1]), int(sys.argv[2])))

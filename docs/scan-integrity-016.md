@@ -565,3 +565,37 @@ Live discovery, analysis and disk-image checks now read files in batches
 of at most 512, with prunable child directories. Returned projects,
 findings, image references and caller-requested match lists still consume
 space proportional to their result counts.
+
+## Source analysis memory
+
+The Linux CPython 3.12.13 test used `audit --incremental --analyze` with
+one 260,017-byte Python source. A single comment or 65,000 copies of
+`a=1` followed by a newline occupied the first 260,000 bytes. Both sources
+ended in the same 17-byte write statement. Parsing the dense variant in
+the main process originally reached 187,700 KiB RSS under a requested
+64 MiB limit. Sampling only between files missed that peak.
+
+The revised test sampled the CLI and its descendants via `/proc` about
+once per millisecond and added their resident sizes, including shared pages.
+
+| Input | Requested MiB | Highest sampled KiB | Wall seconds | Result |
+| --- | ---: | ---: | ---: | --- |
+| Comment | 64 | 59,296 | 0.297 | One finding |
+| Assignments | 64 | 56,164 | 0.189 | Report stopped with `max-memory` |
+| Assignments, resumed | 384 | 203,876 | 1.131 | One finding, zero entries rescanned |
+
+Both dense runs used generation 2. The regression test in
+`tests/test_source_limits.py` checks completion, checkpoint phase,
+generation identity and the finding. It also checks that the write never
+happened. The timing and RSS samples describe one host. Sampling can miss
+short peaks and double-count shared pages.
+
+The parent uses source length and current RSS to decide whether to move
+parsing to a separate interpreter. On Linux the helper measures its initial
+address space after startup and caps subsequent growth with `RLIMIT_AS`
+before reading the source. It reserves a quarter of the available headroom
+for parent-side allocations, limits its output and reports CPU time on
+success. A timeout, exhausted budget or missing completion record stops
+the report. Small inputs and other languages continue to use cooperative
+checks in the main process. These mechanisms do not impose an aggregate
+kernel memory ceiling.

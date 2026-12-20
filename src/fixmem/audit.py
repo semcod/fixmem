@@ -455,6 +455,7 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
     return {
         "schema": SCHEMA,
         "root": str(root),
+        "complete": not analyze or analysis["complete"],
         "cacheFile": {
             "path": str(path), "exists": path.exists() or path.is_symlink(),
             "directoryConflict": not path.is_symlink() and path.is_dir(),
@@ -567,7 +568,8 @@ def audit_workspace(root: Path, *, max_depth: int = 4, recursive: bool = False,
     return {
         "schema": "fixmem.workspace-cache-audit/v1",
         "root": str(root),
-        "passed": all(item["semantic"]["passed"] for item in results) if results else True,
+        "complete": all(item["complete"] for item in results),
+        "passed": all(item["complete"] and item["semantic"]["passed"] for item in results),
         "projects": results,
         "projectCount": len(results),
         "summary": {

@@ -37,6 +37,7 @@ class ScanBudget:
         self.memory_mb = max_memory_mb
         self.cpu_start = time.process_time()
         self.cpu_limit = max_cpu_seconds
+        self.helper_cpu = 0.0
         self.io_start = storage_bytes() if max_io_bytes is not None else None
         self.io_limit = max_io_bytes
         self.io_used = None
@@ -49,7 +50,7 @@ class ScanBudget:
             return "max-files"
         if self.deadline is not None and time.monotonic() >= self.deadline:
             return "max-seconds"
-        if self.cpu_limit is not None and time.process_time() - self.cpu_start >= self.cpu_limit:
+        if self.cpu_limit is not None and time.process_time() - self.cpu_start + self.helper_cpu >= self.cpu_limit:
             return "max-cpu"
         if not boundary and self.until_sample > 0:
             self.until_sample -= 1
@@ -101,7 +102,7 @@ class ScanBudget:
         return remaining
 
     def usage(self) -> dict:
-        usage = {"cpuSeconds": round(time.process_time() - self.cpu_start, 9)}
+        usage = {"cpuSeconds": round(time.process_time() - self.cpu_start + self.helper_cpu, 9)}
         if self.io_limit is not None:
             current = storage_bytes()
             usage["storageIoBytes"] = (current - self.io_start

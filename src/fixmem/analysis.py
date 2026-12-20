@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import math
 import re
 import stat
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
 from . import audit, literals, profiles, python_writes, safety
+from .budget import BudgetExceeded, ScanBudget
 from .fileio import regular_header, walk_live
 from .inventory import Inventory
 
@@ -97,7 +102,53 @@ def _record(findings, relative, line, language, operation, literal):
         findings.append(item)
 
 
-def _analyze_python(relative: str, text: str, *, limit: int | None = None) -> list[dict[str, Any]]:
+def _limited_python(text, record, budget: ScanBudget, headroom: int):
+    """Contain transient AST allocations that sampled parent RSS cannot see."""
+    if not sys.platform.startswith("linux") or not sys.executable:
+        raise BudgetExceeded("memory-unavailable")
+    if headroom < 24 << 20:
+        raise BudgetExceeded("max-memory")
+    # Leave space for stdin and the bounded JSON stream in the parent.
+    output_limit = min(8 << 20, headroom // 32)
+    command = [sys.executable, "-I", "-S", python_writes.__file__, str(output_limit), str(headroom)]
+    timeout = None if budget.deadline is None else budget.deadline - time.monotonic()
+    reason = "max-seconds"
+    if budget.cpu_limit is not None:
+        remaining = budget.cpu_limit - (time.process_time() - budget.cpu_start + budget.helper_cpu)
+        if timeout is None or remaining < timeout:
+            timeout, reason = remaining, "max-cpu"
+    if timeout is not None and timeout <= 0:
+        raise BudgetExceeded(reason)
+    try:
+        result = subprocess.run(command, input=text.encode("utf-8"), stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise BudgetExceeded(reason) from error
+    if result.returncode == 2:
+        raise SyntaxError("cannot parse source")
+    if result.returncode == 80:
+        raise BudgetExceeded("max-memory")
+    if result.returncode:
+        raise BudgetExceeded("parser-limited-query-failed")
+    send = True
+    for line in io.BytesIO(result.stdout):
+        row = json.loads(line)
+        if row[0] == "done":
+            budget.helper_cpu += row[1]
+            budget.check_report()
+            return
+        if send:
+            send = record(*row)
+            budget.check_report(boundary=False)
+    raise BudgetExceeded("parser-limited-query-failed")
+
+
+class _AnalysisTimeout(Exception):
+    pass
+
+
+def _analyze_python(relative: str, text: str, *, limit: int | None = None,
+                    budget: ScanBudget | None = None, checkpoint=None) -> list[dict[str, Any]]:
     findings = []
 
     def record(line, operation, literal, uses_default, conditional):
@@ -111,7 +162,13 @@ def _analyze_python(relative: str, text: str, *, limit: int | None = None) -> li
                 row.update(reviewRequired=True, confidence="low")
         return limit is None or len(findings) < limit
 
-    python_writes.inspect(relative, text, record)
+    headroom = budget.helper_memory_bytes() if budget is not None else None
+    # Small, sparse files stay in process. Large or dense Python sources can
+    # use hundreds of bytes of parser workspace per character.
+    if headroom is not None and len(text) * 2048 > headroom:
+        _limited_python(text, record, budget, headroom)
+    else:
+        python_writes.inspect(relative, text, record, checkpoint=checkpoint)
     return findings
 
 
@@ -139,6 +196,15 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
     deadline = time.monotonic() + max_seconds if max_seconds is not None else None
+    budget = inventory.budget if inventory is not None else None
+
+    def checkpoint():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _AnalysisTimeout
+        if budget is not None:
+            budget.check_report()
+
+    check = checkpoint if budget is not None or deadline is not None else None
     findings: list[dict[str, Any]] = []
     errors: list[str] = []
     files_scanned = 0
@@ -185,8 +251,14 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
                 # Dropping malformed bytes can turn a different destination
                 # into an apparent literal match for a real project file.
                 text = raw.decode("utf-8-sig")
-                rows = (_analyze_python(relative, text, limit=room + 1) if language == "python"
+                rows = (_analyze_python(relative, text, limit=room + 1, budget=budget, checkpoint=check)
+                        if language == "python"
                         else _analyze_text(relative, text, language, limit=room + 1))
+                checkpoint()
+            except _AnalysisTimeout:
+                truncated = True
+                stopped_reason = "max-seconds"
+                break
             except (SyntaxError, RecursionError, ValueError, OverflowError) as error:
                 errors.append(f"cannot analyze {relative}: {type(error).__name__}")
                 continue
