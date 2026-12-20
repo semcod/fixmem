@@ -144,6 +144,18 @@ from confirmed creations, modifications and deletions. If either inventory
 is incomplete the diff is withheld. Scan limits include --max-files,
 --max-seconds and --max-memory-mb. The CLI returns the command's exit code.
 
+On Linux, `observe PATH --trace-writes --json -- COMMAND...` runs the
+requested command under system `strace` with `--kill-on-exit`. If unavailable
+the requested trace fails without a second, untraced attempt. A bounded
+pipe collects successful write-family calls with decoded file descriptors,
+including child writers. The `writerTrace` section reports task IDs, relative
+paths and bytes for project writes. Matching filesystem events include
+`writerPids`. The adapter omits write buffers and keeps at most 2,048
+path and task pairs or 256 KiB of path bytes. A limit, timeout or unusable
+trace marks the observation incomplete. Tracing can slow down the command.
+Memory-mapped stores, other processes, renames and zero-byte creations
+can lack attribution. An attributed write alone never proves recoverability.
+
 ### Checking who produced an unfamiliar output
 
 For a trusted project with a builder that writes `runtime/custom-index`,

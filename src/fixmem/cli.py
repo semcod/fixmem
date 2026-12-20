@@ -410,7 +410,7 @@ def cmd_optimize(args: argparse.Namespace, *, inventory: Inventory | None = None
     return 0 if report["targetAchieved"] and report["complete"] else 1
 
 
-def _observe_tokens(args: argparse.Namespace) -> tuple[Path, list[str], bool, int, float | None, float | None, float | None]:
+def _observe_tokens(args: argparse.Namespace) -> tuple[Path, list[str], bool, int, float | None, float | None, float | None, bool]:
     tokens = list(args.tokens)
     if "--" not in tokens:
         raise ValueError("usage: fixmem observe [OPTIONS] [PATH] -- COMMAND...")
@@ -421,6 +421,7 @@ def _observe_tokens(args: argparse.Namespace) -> tuple[Path, list[str], bool, in
         raise ValueError("observe requires a command after --")
     as_json = args.json
     max_files = observe.DEFAULT_MAX_FILES
+    trace_writes = args.trace_writes
     timeout = None
     max_seconds = getattr(args, "max_seconds", None)
     max_memory_mb = getattr(args, "max_memory_mb", None)
@@ -430,6 +431,8 @@ def _observe_tokens(args: argparse.Namespace) -> tuple[Path, list[str], bool, in
         token = options[index]
         if token == "--json":
             as_json = True
+        elif token == "--trace-writes":
+            trace_writes = True
         elif token in {"--max-files", "--timeout", "--max-seconds", "--max-memory-mb"}:
             if index + 1 >= len(options):
                 raise ValueError(f"{token} requires a value")
@@ -458,14 +461,14 @@ def _observe_tokens(args: argparse.Namespace) -> tuple[Path, list[str], bool, in
         else:
             raise ValueError(f"unexpected observe argument: {token}")
         index += 1
-    return Path(path_value), command, as_json, max_files, timeout, max_seconds, max_memory_mb
+    return Path(path_value), command, as_json, max_files, timeout, max_seconds, max_memory_mb, trace_writes
 
 
 def cmd_observe(args: argparse.Namespace) -> int:
-    path, command, as_json, max_files, timeout, max_seconds, max_memory_mb = _observe_tokens(args)
+    path, command, as_json, max_files, timeout, max_seconds, max_memory_mb, trace_writes = _observe_tokens(args)
     report = observe.run_observe(path, command, max_files=max_files, timeout=timeout,
                                  max_seconds=max_seconds, max_memory_mb=max_memory_mb,
-                                 command_stdout=2 if as_json else None)
+                                 trace_writes=trace_writes, command_stdout=2 if as_json else None)
     if as_json:
         _emit(report, as_json=True)
     else:
@@ -475,6 +478,8 @@ def cmd_observe(args: argparse.Namespace) -> int:
             print(f"candidate {item['path']}: {item['disposition']}/{item['cleanup']} — {item['reason']}")
         for path_value in report["unknownCreated"]:
             print(f"unknown {path_value}")
+        for item in report.get("writerTrace", {}).get("writes", []):
+            print(f"writer pid={item['pid']} bytes={item['writtenBytes']} {item['path']}")
         if not report["complete"]:
             print(f"warning: incomplete observation ({report['stoppedReason']})")
     if report["exitCode"] in (None, 0):
@@ -844,6 +849,8 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     observe_cmd.add_argument("--json", action="store_true")
     observe_cmd.add_argument("--max-seconds", type=float)
     observe_cmd.add_argument("--max-memory-mb", type=float)
+    observe_cmd.add_argument("--trace-writes", action="store_true",
+                             help="Attribute scoped write syscalls to PIDs using Linux strace")
     observe_cmd.add_argument("tokens", nargs=argparse.REMAINDER)
     observe_cmd.set_defaults(func=cmd_observe)
 

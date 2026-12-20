@@ -151,7 +151,8 @@ def classify_created(created: list[str], after: dict[str, Any], root: Path) -> l
 
 def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_MAX_FILES,
                 timeout: float | None = None, max_seconds: float | None = None,
-                max_memory_mb: float | None = None, command_stdout=None) -> dict[str, Any]:
+                max_memory_mb: float | None = None, command_stdout=None,
+                trace_writes: bool = False) -> dict[str, Any]:
     root = checked_path(root)
     if not command:
         raise ValueError("observe requires a command after --")
@@ -162,7 +163,9 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
     # Use a private database so observation cannot mutate a persistent
     # inventory, even when the command edits the watched project itself.
     from .watch import InventoryWatch
+    from .writer_trace import WriterTrace
 
+    trace = WriterTrace(root) if trace_writes else None
     limits = dict(max_files=max_files, max_seconds=max_seconds, max_memory_mb=max_memory_mb)
     with InventoryWatch(root, _private=True) as session:
         before = session.refresh(**limits)
@@ -171,9 +174,12 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
         error: str | None = None
         returncode: int | None = None
         try:
-            completed = subprocess.run(list(command), cwd=root, timeout=timeout, check=False,
-                                       stdout=command_stdout)
-            returncode = completed.returncode
+            if trace is not None:
+                returncode = trace.run(command, timeout=timeout, stdout=command_stdout)
+            else:
+                completed = subprocess.run(list(command), cwd=root, timeout=timeout, check=False,
+                                           stdout=command_stdout)
+                returncode = completed.returncode
         except subprocess.TimeoutExpired:
             timed_out = True
             returncode = 124
@@ -186,6 +192,8 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
 
     delta = after.get("changes") or {}
     reason = before["stoppedReason"] or after["stoppedReason"] or delta.get("stoppedReason")
+    if trace is not None:
+        reason = reason or trace.reason
     complete = before["complete"] and after["complete"] and not reason
     # Never infer creation or deletion from a missing half of the comparison.
     made = delta.get("created", {}) if complete else {}
@@ -194,7 +202,7 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
     modified = sorted(delta.get("modified", [])) if complete else []
     candidates = classify_created(created, made, root)
     recognized = {item["path"] for item in candidates}
-    truncated = before["truncated"] or after["truncated"] or bool(delta.get("stoppedReason"))
+    truncated = before["truncated"] or after["truncated"] or bool(delta.get("stoppedReason")) or reason == "trace-limit"
     return {
         "schema": "fixmem.observe/v1",
         "root": str(root),
@@ -213,6 +221,7 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
                   "stoppedReason": after["stoppedReason"]},
         "incremental": after["incremental"],
         "filesystemEvents": after["filesystemEvents"],
+        **({"writerTrace": trace.report(after["filesystemEvents"])} if trace is not None else {}),
         "watchFallback": after["watchFallback"],
         **correlation.observation_stamps(root, created, modified),
         "created": created,
