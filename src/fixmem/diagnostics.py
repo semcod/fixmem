@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import audit, cachefile, compose, correlation, profiles, provenance, safety, storage, storage_rules, xdg
+from .fileio import linked
 from .inventory import Inventory
 
 PROJECT_MARKERS = (
@@ -47,16 +48,16 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
                   evidence_reports: correlation.Reports = (),
                   profile_rules: profiles.Rules = ()) -> dict[str, Any]:
     path = Path(path).absolute()
-    if any(part.is_symlink() for part in reversed(path.parents)):
-        return {"schema": "fixmem.classification/v1", "path": str(path), "exists": None,
-                "kind": "symlink", "classification": "protected", "regenerable": False,
-                "cleanup": "never", "reason": "symlink-ancestor", "automatic_delete": False}
     try:
+        if any(linked(part.lstat()) for part in reversed(path.parents)):
+            return {"schema": "fixmem.classification/v1", "path": str(path), "exists": None,
+                    "kind": "symlink", "classification": "protected", "regenerable": False,
+                    "cleanup": "never", "reason": "symlink-ancestor", "automatic_delete": False}
         info = os.lstat(path)
     except OSError as error:
         return {"schema": "fixmem.classification/v1", "path": str(path), "exists": False,
                 "classification": "unknown", "regenerable": False, "reason": str(error)}
-    if stat.S_ISLNK(info.st_mode):
+    if linked(info):
         return {"schema": "fixmem.classification/v1", "path": str(path), "exists": True,
                 "kind": "symlink", "classification": "protected", "regenerable": False,
                 "reason": "Symlink target is never classified by link name"}
@@ -137,10 +138,11 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
     header = audit.regular_header(path, 32)
     kind = storage_rules.file_kind(path, header)
     age_days = max(0.0, (time.time_ns() - info.st_mtime_ns) / 86_400_000_000_000)
+    allocated = getattr(info, "st_blocks", 0) * 512
     row = {
-        "path": str(path), "kind": kind, "allocated_bytes": info.st_blocks * 512,
+        "path": str(path), "kind": kind, "allocated_bytes": allocated,
         "link_count": info.st_nlink, "process_visibility": "unverified",
-        "open_pids": [], "active_swap": False, "sparse": info.st_blocks * 512 < info.st_size,
+        "open_pids": [], "active_swap": False, "sparse": hasattr(info, "st_blocks") and allocated < info.st_size,
         "age_days": age_days,
     }
     decision = storage_rules.decide_file(row)
@@ -167,7 +169,7 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
         "reasons": decision["reasons"],
         "next_step": decision["next_step"],
         "automatic_delete": False,
-        "allocated_bytes": info.st_blocks * 512,
+        "allocated_bytes": allocated, "allocationKnown": hasattr(info, "st_blocks"),
         "logical_bytes": info.st_size,
     }
 

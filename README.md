@@ -3,7 +3,7 @@
 
 ## AI Cost Tracking
 
-![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.2.6-blue) ![Python](https://img.shields.io/badge/python-3.9+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
+![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.2.6-blue) ![Python](https://img.shields.io/badge/python-3.10+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
 ![AI Cost](https://img.shields.io/badge/AI%20Cost-$0.18-orange) ![Human Time](https://img.shields.io/badge/Human%20Time-2.8h-blue) ![Model](https://img.shields.io/badge/Model-openrouter%2Fqwen%2Fqwen3--coder--next-lightgrey)
 
 - 🤖 **LLM usage:** $0.1767 (21 commits)
@@ -302,7 +302,22 @@ A temporary run requires clear success evidence. Each top-level JSON file
 must be a readable regular file up to 1 MiB with valid, unambiguous JSON.
 A non-boolean result field, duplicate key or malformed report blocks cleanup.
 
-Limits: overlays outside the project are found only below folders given with `--image-root`, formats other than qcow2 are not followed, and files opened by other users' processes are visible only to root. On platforms without `/proc`, open-file visibility uses `lsof` when available and otherwise fails closed (blocking cleanup until `--allow-unverified-open-files`). Removal uses descriptor-based `O_NOFOLLOW` traversal where available and a portable fallback otherwise. Path-only checks cannot prevent every concurrent replacement. Use that fallback only with exclusive access to the project. The plan lists such gaps it detects under `warnings`; if they affect open-file visibility, cleanup stays blocked unless `--allow-unverified-open-files` is given.
+Only known qcow2 backing relationships are followed. Use `--image-root`
+for overlays outside the project. Open-file visibility depends on the
+current process namespace and permissions. A restricted or unreadable
+`/proc`, an incomplete process list or a failed descriptor lookup can
+block cleanup. On systems without `/proc`, fixmem reads names from `lsof`.
+An unprivileged query, empty result or warning is treated as incomplete.
+`--allow-unverified-open-files` acknowledges visibility gaps. Paths known
+to be open still stay protected.
+
+Read-only matching and measurement have path-based fallbacks. Where the
+system does not expose allocated blocks, fixmem reports logical bytes and
+credits zero bytes toward a free-space goal. Declaration updates, indexing
+and protected receipts require the corresponding directory descriptors or
+file locks. Removal uses descriptor-based `O_NOFOLLOW` traversal where
+available. Path-only checks cannot prevent every concurrent replacement.
+Use that fallback only with exclusive access to the project.
 
 The receipt under `.fixmem/receipts/` is written before the first removal and completed at the end, so an interrupted run leaves the list of planned paths. If the receipt cannot be persisted, cleanup fails closed with `status: receipt-failed` unless the operator explicitly passes `--allow-unreceipted`; an optional `FIXMEM_EMERGENCY_DIR` provides a fallback journal on another filesystem. A receipt reports `status` (`finished`, `finished-unreceipted`, `completed-with-errors`, `interrupted`, `receipt-failed`, `receipt-update-failed`, `plan-mismatch`, `locked`) and `passed`; cleanup exits non-zero when any removal fails or a plan does not match.
 

@@ -12,7 +12,7 @@ from bisect import bisect_left
 from pathlib import Path
 from typing import Any
 
-from . import xdg
+from . import fileio, xdg
 from .fileio import open_regular, pinned_directory
 from .removal import CheckedTree, stamp
 
@@ -122,8 +122,7 @@ def _is_database(path: str, *, dir_fd: int | None = None) -> bool:
 def content_problem(path: Path, *, allow_databases: bool = False,
                     manifest: CheckedTree | None = None) -> str | None:
     """Check the actual nodes and optionally record exactly what was examined."""
-    use_fds = (os.scandir in os.supports_fd and os.open in os.supports_dir_fd
-               and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"))
+    use_fds = fileio.PINNED_READS
 
     def visit(folder: Path, relative: str, expected: os.stat_result, fd: int | None) -> str | None:
         if fd is None and (folder.resolve(strict=True) != folder or stamp(folder.lstat()) != stamp(expected)):
@@ -325,18 +324,36 @@ def _open_paths_lsof() -> tuple[set[str], int]:
         return set(), 1
     try:
         completed = subprocess.run(
-            [executable, "-w", "-F", "n", "-d", "cwd,fd"],
-            capture_output=True, text=True, timeout=15, check=False,
+            [executable, "-nP", "-F0n"],
+            capture_output=True, timeout=15, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return set(), 1
     result: set[str] = set()
-    for line in completed.stdout.splitlines():
-        if line.startswith("n") and len(line) > 1:
-            target = line[1:]
-            if target.startswith("/"):
-                result.add(os.path.realpath(target))
-    return result, 0 if completed.returncode == 0 else 1
+    for field in completed.stdout.split(b"\0"):
+        field = field.lstrip(b"\n")
+        if field.startswith(b"n/"):
+            result.add(os.path.realpath(os.fsdecode(field[1:])))
+    # A successful query may still expose only the current user's processes.
+    verified = (getattr(os, "geteuid", lambda: None)() == 0 and completed.returncode == 0
+                and not completed.stderr and bool(result))
+    return result, 0 if verified else 1
+
+
+def _restricted_proc() -> bool:
+    if PROC_PATH != Path("/proc"):
+        return False
+    try:
+        with (PROC_PATH / "self/mountinfo").open("rb") as stream:
+            for line in stream:
+                parts = line.split()
+                if len(parts) > 6 and parts[4] == b"/proc":
+                    options = parts[5].split(b",") + parts[-1].split(b",")
+                    return any(option.startswith(b"hidepid=") and option not in (b"hidepid=0", b"hidepid=off")
+                               for option in options)
+    except OSError:
+        pass
+    return True
 
 
 def open_paths() -> tuple[set[str], int]:
@@ -344,10 +361,12 @@ def open_paths() -> tuple[set[str], int]:
     if not PROC_PATH.is_dir():
         return _open_paths_lsof()
     result: set[str] = set()
-    hidden = 0
+    hidden = int(_restricted_proc())
     try:
         processes = [item for item in PROC_PATH.iterdir() if item.name.isdecimal()]
     except OSError:
+        return result, 1
+    if not processes:
         return result, 1
     for entry in processes:
         try:

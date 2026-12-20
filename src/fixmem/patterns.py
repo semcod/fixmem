@@ -8,7 +8,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Iterator
 
-from .fileio import pinned_directory
+from . import fileio
 from .inventory import Inventory
 
 
@@ -41,10 +41,19 @@ def _listing(directory: Path, inventory: Inventory | None):
         for kind in ("directory", "file", "symlink", "other"):
             for name in inventory.children(directory, kind):
                 yield name, kind == "directory", kind == "symlink"
-    else:
-        with pinned_directory(directory) as fd, os.scandir(fd) as entries:
+    elif fileio.PINNED_READS:
+        with fileio.pinned_directory(directory) as fd, os.scandir(fd) as entries:
             for entry in entries:
                 yield entry.name, entry.is_dir(follow_symlinks=False), entry.is_symlink()
+    else:
+        fileio.check_parents(directory)
+        if fileio.linked(directory.lstat()):
+            raise OSError(f"refusing linked directory: {directory}")
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                linked = fileio.linked(info)
+                yield entry.name, stat.S_ISDIR(info.st_mode) and not linked, linked
 
 
 def _literal(root: Path, parts: tuple[str, ...]):
@@ -52,10 +61,10 @@ def _literal(root: Path, parts: tuple[str, ...]):
     for i, part in enumerate(parts):
         path /= part
         try:
-            mode = path.lstat().st_mode
+            info = path.lstat()
         except (FileNotFoundError, NotADirectoryError):
             return None
-        if stat.S_ISLNK(mode):
+        if fileio.linked(info):
             # Preserve the diagnostic without inspecting the link's target.
             return i == len(parts) - 1, True
     return True, False

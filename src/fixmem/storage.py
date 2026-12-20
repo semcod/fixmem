@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import accounting, cachefile, compose, mounts, safety
-from .fileio import atomic_write, pinned_directory
+from .fileio import atomic_write, check_parents, linked, pinned_directory
 from .inventory import Inventory
 from .removal import CheckedTree, LinkUpdates, stamp
 
@@ -455,10 +455,10 @@ def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
     warnings: list[str] = []
     opened, hidden = process_snapshot if process_snapshot is not None else safety.open_paths()
     if hidden and not allow_hidden_processes:
-        warnings.append(f"open files of {hidden} processes of other users are not visible; cleanup is blocked")
+        warnings.append(f"open-file verification incomplete ({hidden} processes or visibility gaps), cleanup is blocked")
         warnings.append("open-files-unverified: install permissions or run as the owner to verify open files")
     elif hidden:
-        warnings.append(f"open files of {hidden} processes of other users are not visible; acknowledged by option")
+        warnings.append(f"acknowledged incomplete open-file verification ({hidden} processes or visibility gaps)")
     ordered = sorted(opened)
     git = git_index if git_index is not None else safety.GitIndex()
     images: safety.DiskImages | None = None
@@ -586,6 +586,7 @@ class _CleanupLock:
         self.root = root
         self._handle: int | None = None
         self._fallback_path: Path | None = None
+        self._fallback_identity: os.stat_result | None = None
 
     def acquire(self) -> str | None:
         try:
@@ -595,22 +596,23 @@ class _CleanupLock:
         if fcntl is None:
             path = self.root / ".fixmem" / "cleanup.lock"
             try:
-                if path.parent.is_symlink():
-                    return "cleanup-lock-error: linked .fixmem"
                 path.parent.mkdir(parents=True, exist_ok=True)
-                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                check_parents(path)
+                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
             except FileExistsError:
                 return "cleanup-lock-held"
             except OSError as error:
                 return f"cleanup-lock-error: {error}"
+            self._fallback_path, self._fallback_identity = path, os.fstat(handle)
             try:
-                os.write(handle, json.dumps({"pid": os.getpid()}).encode("utf-8"))
-            finally:
-                os.close(handle)
-            self._fallback_path = path
+                with os.fdopen(handle, "wb") as stream:
+                    stream.write(json.dumps({"pid": os.getpid()}).encode("utf-8"))
+            except OSError as error:
+                self.release()
+                return f"cleanup-lock-error: {error}"
             return None
         try:
-            handle = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            handle = os.open(self.root, _DIR_FLAGS)
         except OSError as error:
             return f"cleanup-lock-error: {error}"
         try:
@@ -625,12 +627,16 @@ class _CleanupLock:
         if self._handle is not None:
             os.close(self._handle)
             self._handle = None
-        if self._fallback_path is not None:
+        if self._fallback_path is not None and self._fallback_identity is not None:
             try:
-                self._fallback_path.unlink()
+                check_parents(self._fallback_path)
+                current = self._fallback_path.lstat()
+                if not linked(current) and os.path.samestat(self._fallback_identity, current):
+                    self._fallback_path.unlink()
             except OSError:
                 pass
             self._fallback_path = None
+            self._fallback_identity = None
 
 
 _DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)

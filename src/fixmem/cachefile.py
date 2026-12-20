@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
-from contextlib import contextmanager
 import os
 import stat
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable
 
 from . import patterns
-from .fileio import atomic_write, open_regular, pinned_directory
+from .fileio import atomic_write, linked, open_regular, pinned_directory
 from .inventory import Inventory
 
 SCHEMA = "wellmanifest.cache/v1"
@@ -206,12 +205,14 @@ class DeclarationDirectory(ValueError):
 
 def _check_file(path: Path) -> None:
     try:
-        mode = path.lstat().st_mode
+        info = path.lstat()
     except FileNotFoundError:
         return
-    if stat.S_ISDIR(mode):
+    if linked(info):
+        raise ValueError(f"refusing linked or special declaration: {path}")
+    if stat.S_ISDIR(info.st_mode):
         raise DeclarationDirectory(f"directory occupies declaration path: {path}")
-    if not stat.S_ISREG(mode):
+    if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"refusing linked or special declaration: {path}")
 
 
@@ -275,6 +276,10 @@ def default_entries(profile: str = "generic") -> list[dict[str, Any]]:
 @contextmanager
 def declaration_lock(root: Path):
     """Lock the stable directory inode across read, merge and atomic replacement."""
+    try:
+        import fcntl
+    except ImportError as error:
+        raise ValueError("declaration updates require advisory file locks") from error
     with pinned_directory(root.absolute(), create=True) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -321,10 +326,11 @@ def add_entry(root: Path, entry: dict[str, Any], *, project: str | None = None) 
 
 def kinds_match(path: Path, entries: Iterable[dict[str, Any]]) -> bool:
     try:
-        mode = path.lstat().st_mode
+        info = path.lstat()
+        mode = info.st_mode
     except OSError:
         return False
-    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+    if linked(info) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
         return False
     kind = "directory" if stat.S_ISDIR(mode) else "file"
     return all(entry["kind"] in {"any", kind} for entry in entries)

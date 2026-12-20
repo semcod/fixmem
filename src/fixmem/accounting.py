@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import mounts
+from . import fileio, mounts
 from .fileio import pinned_directory
 from .inventory import Inventory
 
@@ -72,7 +72,30 @@ Row = tuple[str, int, int, int, int, int]
 
 
 def _row(path: str, info: os.stat_result) -> Row:
-    return path, info.st_size, info.st_blocks * 512, info.st_nlink, info.st_dev, info.st_ino
+    return path, info.st_size, getattr(info, "st_blocks", 0) * 512, info.st_nlink, info.st_dev, info.st_ino
+
+
+def _portable_files(path: Path) -> Iterator[Row]:
+    """Best-effort reporting on systems with no descriptor-relative traversal."""
+    fileio.check_parents(path)
+    info = path.lstat()
+    if fileio.linked(info):
+        return
+    if stat.S_ISREG(info.st_mode):
+        yield _row(str(path), info)
+    elif stat.S_ISDIR(info.st_mode):
+        with os.scandir(path) as entries:
+            for entry in entries:
+                child = Path(entry.path)
+                metadata = child.lstat()
+                if fileio.linked(metadata):
+                    continue
+                if stat.S_ISDIR(metadata.st_mode):
+                    yield from _portable_files(child)
+                elif stat.S_ISREG(metadata.st_mode):
+                    yield _row(str(child), metadata)
+        if not os.path.samestat(info, path.lstat()):
+            raise OSError(f"directory changed during measurement: {path}")
 
 
 def live_files(path: Path) -> Iterator[Row]:
@@ -92,6 +115,9 @@ def live_files(path: Path) -> Iterator[Row]:
 
     if not path.name:
         raise ValueError("use a project-relative measurement path")
+    if not fileio.PINNED_READS:
+        yield from _portable_files(path)
+        return
     with pinned_directory(path.parent) as parent:
         info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
         if stat.S_ISDIR(info.st_mode):

@@ -186,7 +186,10 @@ def _binding(report: dict[str, Any]) -> tuple[Path, Path, int]:
 @contextmanager
 def open_snapshot(report: dict[str, Any], requested: list[Path]) -> Iterator[Inventory]:
     """Reuse a closed index from the CLI without creating SQLite sidecars."""
-    import fcntl
+    try:
+        import fcntl
+    except ImportError as error:
+        raise ValueError("inventory snapshots require advisory file locks") from error
 
     path, root, _ = _binding(report)
     if not isinstance(report.get("databaseId"), str):

@@ -1,23 +1,49 @@
 """Bounded local reads for discovery and diagnostics."""
 
-from contextlib import contextmanager
 import os
 import secrets
 import stat
+from contextlib import contextmanager
 from pathlib import Path
+
+PINNED_READS = (
+    hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.scandir in os.supports_fd
+    and all(function in os.supports_dir_fd for function in (os.open, os.stat))
+)
+
+
+def linked(info: os.stat_result) -> bool:
+    """Include junctions and other reparse points on path-only platforms."""
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def check_parents(path: Path) -> None:
+    for folder in reversed(path.absolute().parents):
+        if linked(folder.lstat()):
+            raise OSError(f"linked parent directory: {folder}")
 
 
 @contextmanager
 def open_regular(path: Path, *, dir_fd=None):
     """Reject links, devices and changes between inspection and opening."""
+    if dir_fd is None and not PINNED_READS:
+        check_parents(path)
     before = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
-    if not stat.S_ISREG(before.st_mode):
+    if linked(before) or not stat.S_ISREG(before.st_mode):
         raise OSError(f"not a regular file: {path}")
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as stream:
         opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
+        if linked(opened) or not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
             raise OSError(f"file changed during open: {path}")
+        if dir_fd is None and not PINNED_READS:
+            check_parents(path)
+            current = path.lstat()
+            if linked(current) or not os.path.samestat(opened, current):
+                raise OSError(f"file changed during open: {path}")
         yield stream
 
 
@@ -33,6 +59,8 @@ def regular_header(path: Path, size: int) -> bytes:
 @contextmanager
 def pinned_directory(path, parent=None, *, create=False):
     """Pin each component, without resolving links."""
+    if not PINNED_READS:
+        raise ValueError("this operation requires no-follow directory descriptors")
     if parent is None:
         path = Path(path).absolute()
     elif path.is_absolute():
