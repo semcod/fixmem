@@ -301,8 +301,8 @@ def explain_path(path: Path, *, inventory: Inventory | None = None,
         if not matching:
             if relative != "." and safety.is_protected_path(relative):
                 blocked.append("protected-path")
-            if xdg.is_durable_path(target):
-                blocked.append("xdg-durable")
+            if reason := xdg.retention_reason(target):
+                blocked.append(reason)
             if relative != "." and safety.GitIndex().tracks(target):
                 blocked.append("git-tracked")
             content = safety.content_problem(target)

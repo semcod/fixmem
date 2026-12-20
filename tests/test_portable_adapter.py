@@ -29,7 +29,7 @@ class PortableAdapterTests(unittest.TestCase):
     def declare(self, *entries):
         (self.root / ".cache").write_text(json.dumps({
             "schema": "wellmanifest.cache/v1", "entries": list(entries),
-        }) + "\n")
+        }) + "\n", encoding="utf-8", newline="\n")
 
     def rule(self, pattern):
         return {
@@ -44,7 +44,8 @@ class PortableAdapterTests(unittest.TestCase):
         out = self.root / "out"
         (out / "nested").mkdir(parents=True)
         (out / "nested" / "file").write_text("x")
-        (out / "link").symlink_to(outside, target_is_directory=True)
+        if os.name != "nt":
+            (out / "link").symlink_to(outside, target_is_directory=True)
         self.declare(self.rule("out"))
         with mock.patch.object(storage, "_HAS_DIR_FD", False):
             receipt = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=storage.cleanup_plan(self.root)["planId"])
@@ -52,6 +53,35 @@ class PortableAdapterTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "cleanup-backend-unsupported")
         self.assertEqual((out / "nested/file").read_text(), "x")
         self.assertTrue((outside / "keep").exists())
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows junctions")
+    def test_junction_to_external_directory_stays_protected(self):
+        import _winapi
+
+        with tempfile.TemporaryDirectory() as external:
+            target = Path(external).resolve()
+            canary = target / "outside.txt"
+            canary.write_bytes(b"untouched")
+            junction = self.root / "out"
+            try:
+                _winapi.CreateJunction(str(target), str(junction))
+            except OSError as error:
+                if getattr(error, "winerror", None) in (1, 50):
+                    self.skipTest("junction creation unsupported on this filesystem")
+                raise
+            try:
+                self.assertTrue(fileio.linked(junction.lstat()))
+                self.declare(self.rule("out"))
+                for path in (junction, junction / canary.name):
+                    self.assertEqual(diagnostics.classify_path(path)["classification"], "protected")
+                plan = storage.cleanup_plan(self.root)
+                self.assertFalse(plan["applySupported"])
+                self.assertEqual(plan["candidates"], [])
+                receipt = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=plan["planId"])
+                self.assertEqual(receipt["status"], "cleanup-backend-unsupported")
+                self.assertEqual(canary.read_bytes(), b"untouched")
+            finally:
+                junction.rmdir()
 
     def test_portable_removal_rejects_symlink_swap(self):
         outside = self.root / "outside"

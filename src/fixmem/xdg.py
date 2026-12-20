@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 from typing import Any, Mapping
+
+from .fileio import linked
 
 POLICIES: dict[str, dict[str, Any]] = {
     "cache": {
@@ -33,29 +36,48 @@ POLICIES: dict[str, dict[str, Any]] = {
 def roots(env: Mapping[str, str] | None = None) -> dict[str, Path]:
     """Resolve XDG roots with the defaults from the XDG Base Directory spec."""
     values = os.environ if env is None else env
-    home = Path(values.get("HOME") or Path.home()).expanduser().resolve()
+    try:
+        home = Path(values.get("HOME") or Path.home()).expanduser()
+        if not home.is_absolute():
+            raise ValueError("relative home directory")
+        home = home.resolve()
 
-    def root(variable: str, default: Path) -> Path:
-        raw = values.get(variable)
-        return (Path(raw).expanduser() if raw else default).resolve()
+        def root(variable: str, default: Path) -> Path:
+            raw = values.get(variable)
+            return (Path(raw) if raw and Path(raw).is_absolute() else default).resolve()
 
-    return {
-        "cache": root("XDG_CACHE_HOME", home / ".cache"),
-        "state": root("XDG_STATE_HOME", home / ".local" / "state"),
-        "data": root("XDG_DATA_HOME", home / ".local" / "share"),
-        "config": root("XDG_CONFIG_HOME", home / ".config"),
-    }
+        return {
+            "cache": root("XDG_CACHE_HOME", home / ".cache"),
+            "state": root("XDG_STATE_HOME", home / ".local" / "state"),
+            "data": root("XDG_DATA_HOME", home / ".local" / "share"),
+            "config": root("XDG_CONFIG_HOME", home / ".config"),
+        }
+    except (RuntimeError, OSError, ValueError) as error:
+        raise ValueError("cannot determine XDG roots") from error
+
+
+def _protected(reason: str) -> dict[str, Any]:
+    return {"xdgKind": "protected", "reason": reason, "cleanup": "never", "regenerable": False,
+            "classification": "protected", "disposition": "protected", "automatic_delete": False}
 
 
 def classify_path(path: Path, env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
-    target = Path(path).resolve()
+    try:
+        target = Path(path).resolve()
+        locations = roots(env)
+    except (RuntimeError, OSError, ValueError):
+        return _protected("xdg-unverified")
     selected: tuple[str, Path, Path] | None = None
-    for kind, root in roots(env).items():
+    for kind, root in locations.items():
+        if kind != "cache" and root != target and root.is_relative_to(target):
+            return _protected("contains-xdg-durable")
         try:
             relative = target.relative_to(root)
         except ValueError:
             continue
-        if selected is None or len(root.parts) >= len(selected[1].parts):
+        # A cache override cannot weaken the retention of a durable ancestor.
+        if (selected is None or selected[0] == "cache"
+                or (kind != "cache" and len(root.parts) >= len(selected[1].parts))):
             selected = (kind, root, relative)
     if selected is None:
         return None
@@ -72,12 +94,20 @@ def classify_path(path: Path, env: Mapping[str, str] | None = None) -> dict[str,
 
 
 def is_durable_path(path: Path, env: Mapping[str, str] | None = None) -> bool:
+    return retention_reason(path, env) is not None
+
+
+def retention_reason(path: Path, env: Mapping[str, str] | None = None) -> str | None:
     info = classify_path(path, env)
-    return bool(info and info["xdgKind"] in {"state", "data", "config"})
+    if not info or info["xdgKind"] == "cache":
+        return None
+    return info["reason"] if info["xdgKind"] == "protected" else "xdg-durable"
 
 
 def cache_entries(env: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
-    root = roots(env)["cache"]
+    locations = roots(env)
+    root = locations["cache"]
+    retained = [value for name, value in locations.items() if name != "cache"]
     if not root.is_dir():
         return []
     entries: list[dict[str, Any]] = []
@@ -87,8 +117,11 @@ def cache_entries(env: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
         return entries
     for child in children:
         try:
-            is_dir = child.is_dir() and not child.is_symlink()
-            is_file = child.is_file() and not child.is_symlink()
+            info = child.lstat()
+            if linked(info) or any(child.is_relative_to(r) or r.is_relative_to(child) for r in retained):
+                continue
+            is_dir = stat.S_ISDIR(info.st_mode)
+            is_file = stat.S_ISREG(info.st_mode)
         except OSError:
             continue
         if not (is_dir or is_file):

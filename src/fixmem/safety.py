@@ -512,8 +512,8 @@ def check_candidate(path: Path, relative: str, entry: dict[str, Any], *, git: Gi
     """Return why a path must stay. ``opened`` must be sorted."""
     if is_protected_path(relative):
         return "protected-path"
-    if xdg.is_durable_path(path):
-        return "xdg-durable"
+    if reason := xdg.retention_reason(path):
+        return reason
     if git.tracks(path):
         return "git-tracked"
     if _covered(str(path), opened):

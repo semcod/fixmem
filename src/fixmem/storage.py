@@ -15,7 +15,7 @@ from contextlib import ExitStack, closing, nullcontext
 from pathlib import Path
 from typing import Any
 
-from . import accounting, cachefile, compose, mounts, patterns, safety
+from . import accounting, cachefile, compose, mounts, patterns, safety, xdg
 from .fileio import atomic_write, check_parents, checked_path, directory_entries, linked, pinned_directory
 from .inventory import Inventory
 from .receipts import CleanupReceipt, free_bytes
@@ -798,6 +798,9 @@ def _remove(root: Path, item: dict[str, Any], updates: LinkUpdates | None = None
                     return problem
             if not _HAS_DIR_FD:
                 return "cleanup-backend-unsupported"
+            # A state/config/data alias can move without changing the target tree.
+            if reason := xdg.retention_reason(path):
+                return reason
             return _remove_fd(root, relative, current, manifest)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
         return str(error) or "unreadable-content"

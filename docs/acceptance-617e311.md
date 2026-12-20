@@ -55,6 +55,25 @@ implied. The operator should quiesce other writers.
 | FM-213 | Partial | `test_reconcile_acceptance` and `test_declaration_policy` preserve an existing directory and report CACHE-DIRECTORY-CONFLICT. The live `wellmanifest/cache/spec/CACHE.md` only specifies root `.cache`. A second location needs upstream agreement. |
 | FM-214 | Pass | `test_writer_trace` and `test_watch` exercise an actual forked child writing and deleting a transient file. The PID matches the recorded child. Missing strace, timeout, record limits, external paths, credential paths and the default without tracing are covered. Linux write syscalls only. |
 
+### Additional portable safety checks
+
+The Windows build of CPython 3.13.17 ran under Wine 10.0 in a private Linux
+namespace. A 14-call smoke run covered status, diagnosis, planning, refusal
+of unsupported apply, index, bench and repro. Both canaries survived.
+The existing E2E test exposed a fixture using platform-dependent line
+endings and a crash when the profile directory was absent. The declaration
+fixture now uses the required LF format. With an unavailable home fixmem
+protects paths and reports `xdg-unverified`. The workflow and two portable
+checks passed. The junction case skipped with Windows error 50 in Wine.
+Native Windows junction behavior and macOS remain unverified.
+
+`test_xdg` caught three durable roots that could be consumed by a declared
+ancestor, a nested cache override and an external state symlink redirected
+after the receipt was prepared. The reviewed plans were refused in the
+changed environment. The late check also kept the target in the controlled
+redirect case. There is still a time window between checking external
+aliases and individual filesystem operations.
+
 ## P1. Resource and performance checks
 
 ### Measured single-directory inventory

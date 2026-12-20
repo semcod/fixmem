@@ -14,11 +14,14 @@ ROOT = Path(__file__).resolve().parent.parent
 class CliWorkflowTests(unittest.TestCase):
     def run_cli(self, *arguments, env=None):
         environment = {"PYTHONPATH": str(ROOT / "src")}
+        if os.name == "nt":
+            environment.update({key: os.environ[key] for key in ("SystemRoot", "TEMP", "TMP")
+                                if key in os.environ})
         if env:
             environment.update(env)
         result = subprocess.run(
             [sys.executable, "-m", "fixmem", *arguments],
-            capture_output=True, text=True, check=False, env=environment,
+            capture_output=True, text=True, check=False, env=environment, timeout=90,
         )
         return result
 
@@ -139,7 +142,7 @@ class CliWorkflowTests(unittest.TestCase):
                     {"pattern": "build", "kind": "directory", "disposition": "generated",
                      "cleanup": "manual", "reason": "build output"},
                 ],
-            }) + "\n")
+            }) + "\n", encoding="utf-8", newline="\n")
 
             validated = self.run_cli("cache", "validate", str(project), "--json")
             self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
@@ -159,6 +162,31 @@ class CliWorkflowTests(unittest.TestCase):
             applied = self.run_cli("clean", str(workspace), "--apply", "--yes",
                                    "--expect-plan", dry_payload["planId"],
                                    "--allow-unverified-open-files", "--json")
+            if os.name == "nt":
+                self.assertFalse(dry_payload["projects"][0]["applySupported"])
+                self.assertEqual(applied.returncode, 1, applied.stdout + applied.stderr)
+                refusal = json.loads(applied.stdout)
+                self.assertEqual(refusal["status"], "cleanup-backend-unsupported")
+                self.assertEqual(refusal["removed"], 0)
+                for args in (("index", str(project)), ("bench", str(project)),
+                             ("repro", str(project), "--remove", ".pytest_cache",
+                              "--", sys.executable, "-c", "open('launched','w').close()")):
+                    check = self.run_cli("--jsonl", *args)
+                    self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+                    self.assertEqual(json.loads(check.stdout)["schema"], "fixmem.error/v1")
+                for args in (("status", "--pressure", str(project)), ("cache", "coverage", str(project)),
+                             ("audit", str(project)), ("explain", str(cache)), ("classify", str(cache)),
+                             ("optimize", str(project), "--target-free", "1"), ("integrations",)):
+                    check = self.run_cli("--jsonl", *args)
+                    self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+                    self.assertIn("schema", json.loads(check.stdout))
+                self.assertEqual((cache / "state").read_bytes(), b"state")
+                self.assertEqual((job / "result.json").read_text(), '{"passed": true}')
+                self.assertEqual((build / "artifact").read_text(), "keep")
+                self.assertEqual((project / "src/keep.py").read_text(), "x = 1\n")
+                self.assertFalse((project / "launched").exists())
+                self.assertFalse((project / ".fixmem").exists())
+                return
             self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
             applied_payload = json.loads(applied.stdout)
             self.assertTrue(applied_payload["passed"])

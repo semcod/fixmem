@@ -510,7 +510,14 @@ selection or substitutes other files. The receipts record the reviewed ID
 and actual operations. A later I/O failure can leave partial results.
 
 
-`fixmem xdg --json` resolves `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME` and `XDG_CONFIG_HOME` (with spec defaults) and lists cache entries as reviewable generated data; XDG state, data and config paths are reported as durable/protected and cleanup blocks them with `xdg-durable`. `fixmem discover PATH --recursive` lists project roots without requiring `.cache`; add `--include-nested` to include projects inside a monorepo or repository. Directories containing a valid `CACHEDIR.TAG` signature are reported as `source: cachedir-tag` cache candidates, require review before `.cache` is written, and are classified as `generated` / `cleanup: manual`. CLI commands recognize projects without `.cache` from standard repository manifests, while a directory that only groups nested projects is treated as a workspace. `--depth` counts the root as depth 0 and is exact.
+`fixmem xdg --json` resolves XDG roots and lists reviewable cache entries.
+State, data and configuration roots take precedence over nested caches.
+Cleanup blocks both paths within a durable root (`xdg-durable`) and
+directories containing one (`contains-xdg-durable`). An unresolved home
+or root blocks removal with `xdg-unverified`. Fixmem checks the roots again
+before removal in case an alias moved after the plan was reviewed.
+
+`fixmem discover PATH --recursive` lists project roots without requiring `.cache`; add `--include-nested` to include projects inside a monorepo or repository. Directories containing a valid `CACHEDIR.TAG` signature are reported as `source: cachedir-tag` cache candidates, require review before `.cache` is written, and are classified as `generated` / `cleanup: manual`. CLI commands recognize projects without `.cache` from standard repository manifests, while a directory that only groups nested projects is treated as a workspace. `--depth` counts the root as depth 0 and is exact.
 
 Audit lists actual matches, unmatched patterns and examples of overlapping
 rules in `declarationChecks`, `unmatchedPatterns` and `declarationIssues`.
