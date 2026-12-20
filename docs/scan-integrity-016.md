@@ -183,3 +183,29 @@ measured including checkpoint work. The next 1 MiB I/O budget processed
 29,098 entries. Before bounding the SQLite cache the same 1 MiB test
 measured 5,193,728 bytes. Python 3.10, 3.12 and 3.13 each passed 158 tests
 and 11 subtests for this change.
+
+## Transactional recovery and portable cleanup
+
+Schema v6 stages a scan separately. A failed directory retains its error
+until a successful retry. An interrupted reset leaves every published row
+unchanged. A fresh generation discards older staging for that root. Upgrades
+discard older pending queues because they lack separate staging. Inventory
+reports still reject superseded generations. The writer holds a nonblocking
+file lock across directory commits. Linux pins the database directory through
+/proc/self/fd during setup. Use a trusted database directory. SQLite opens
+sidecars by name and path checks cannot prevent every concurrent replacement.
+
+A Linux test with 1000 directories and one million distinct empty files
+completed both scans under a 64 MiB sampled RSS budget. Peak process RSS
+was 27216 KiB. The initial scan took 22.954 seconds. The second reused
+metadata for 1001000 entries and took 65.297 seconds. The SQLite file
+reached 546160640 bytes. Other tests ran concurrently. These measurements
+include publication and show its cost. Staging and replacing rows adds
+write traffic even on an unchanged tree. The final transaction can exceed
+cooperative limits. Further work should reduce that cost.
+
+Linux tests force the portable fallback and replace a nested directory with
+a link while listing its children. The fallback rejects changed identities,
+reparse points and special files. It leaves concurrent additions for a new
+plan. Path-only checks still have a race between validation and deletion.
+Native macOS and Windows validation remains open.

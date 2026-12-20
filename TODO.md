@@ -61,7 +61,9 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
       and configuration. Correlate analysis with discovery, observe and repro.
 - [ ] Detect conflicting or redundant declarations and a .cache directory
       occupying the declaration path.
-- [ ] FM-301 repeat the million-entry benchmark after generation changes.
+- [x] FM-104–107 persist directory errors, stage generations and lock the database.
+- [x] FM-301 repeat the million-entry benchmark after generation changes.
+- [ ] Reduce publication writes and bound the final transaction.
       Check mount-specific planning and incremental filesystem events.
 - [ ] FM-401 negotiate versions with installed adapters and run distribution
       and offline E2E checks across Linux, macOS and Windows.

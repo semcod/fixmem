@@ -5,10 +5,10 @@ from __future__ import annotations
 import os
 import secrets
 import stat
-from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
 
+from .fileio import pinned_directory
 from .isolation import worker
 from .regeneration import fingerprint
 
@@ -29,36 +29,9 @@ def _safe_relative(value: str) -> PurePosixPath:
     return path
 
 
-@contextmanager
-def _directory(path, parent=None, *, create=False):
-    """Pin each component, including the project and any export ancestors."""
-    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
-    fd = os.open("/", flags) if parent is None else os.dup(parent)
-    try:
-        for part in path.parts:
-            if part == "/":
-                continue
-            if part == "..":
-                raise ValueError("parent traversal in sandbox path")
-            if create:
-                try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
-            try:
-                child = os.open(part, flags, dir_fd=fd)
-            except NotADirectoryError as exc:
-                raise ValueError(f"linked or invalid sandbox directory: {part}") from exc
-            os.close(fd)
-            fd = child
-        yield fd
-    finally:
-        os.close(fd)
-
-
 def _digest(fd, path):
     try:
-        with _directory(path.parent, fd) as parent:
+        with pinned_directory(path.parent, fd) as parent:
             return fingerprint(Path(path.name), dir_fd=parent)
     except FileNotFoundError:
         return None
@@ -77,7 +50,7 @@ def _copy(source, destination, omit, remaining, prefix=PurePosixPath()):
             info = entry.stat(follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
                 os.mkdir(name, 0o700, dir_fd=destination)
-                with _directory(Path(name), source) as src, _directory(Path(name), destination) as dst:
+                with pinned_directory(Path(name), source) as src, pinned_directory(Path(name), destination) as dst:
                     _copy(src, dst, omit, remaining, path)
             elif stat.S_ISREG(info.st_mode):
                 if info.st_size > remaining[0]:
@@ -112,9 +85,9 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
         raise ValueError("parent traversal in sandbox root")
     sandbox = None
     with worker(command, 60 if timeout is None else timeout) as (work, executable, run):
-        with _directory(root) as project:
+        with pinned_directory(root) as project:
             try:
-                with _directory(base):
+                with pinned_directory(base):
                     pass
             except FileNotFoundError:
                 pass
@@ -128,10 +101,10 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
             except (ValueError, OSError):
                 outputs.append(None)
         if keep_sandbox:
-            with _directory(base, create=True) as parent:
+            with pinned_directory(base, create=True) as parent:
                 name = "repro-" + secrets.token_hex(12)
                 os.mkdir(name, 0o700, dir_fd=parent)
-                with _directory(Path(name), parent) as export:
+                with pinned_directory(Path(name), parent) as export:
                     _copy(work, export, set(), [max_copy_bytes, max_entries])
                 sandbox = str(base / name)
     passed = result["exitCode"] == 0 and all(originals) and originals == outputs

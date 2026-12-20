@@ -10,7 +10,7 @@ from typing import Any, Iterator
 
 from .budget import BudgetExceeded, ScanBudget
 
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
 
 
 class StaleListing(ValueError):
@@ -131,11 +131,11 @@ def open_inventory(report: dict[str, Any], *, budget: ScanBudget | None = None) 
     path = Path(report["database"]).absolute()
     root = Path(report["root"])
     generation = report["generation"]
-    if path.resolve(strict=True) != path or not path.is_file():
+    if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
         raise ValueError("unsafe inventory path")
     for suffix in ("-wal", "-shm", "-journal"):
         sidecar = Path(str(path) + suffix)
-        if sidecar.is_symlink() or (sidecar.exists() and not sidecar.is_file()):
+        if sidecar.is_symlink() or (sidecar.exists() and (not sidecar.is_file() or sidecar.stat().st_nlink != 1)):
             raise ValueError("unsafe inventory sidecar")
     db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
     try:

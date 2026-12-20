@@ -160,3 +160,54 @@ class IntegrityTests(unittest.TestCase):
         self.assertIsNotNone(observe._candidate(relative, "file", self.root))
         self.assertTrue(audit.discover_cache_candidates(self.root))
         self.assertFalse(audit.discover_cache_candidates(self.root, include_hidden=False))
+
+    def test_reset_preserves_entire_generation_and_error_until_retry(self):
+        (self.root / "child").mkdir()
+        data = self.root / "file"
+        data.write_text("before")
+        first = index.build_index(self.root)
+
+        def rows():
+            db = sqlite3.connect(first["database"])
+            try:
+                return db.execute("SELECT * FROM entries ORDER BY path").fetchall()
+            finally:
+                db.close()
+
+        published = rows()
+        data.write_text("after")
+        scandir = os.scandir
+
+        def denied(path):
+            if path == self.root / "child":
+                raise PermissionError("child unavailable")
+            return scandir(path)
+
+        with patch("os.scandir", denied):
+            stopped = index.build_index(self.root, reset=True)
+        self.assertEqual(stopped["errors"], ["child unavailable"])
+        self.assertEqual(rows(), published)
+        paused = index.build_index(self.root, resume=True, max_seconds=0)
+        self.assertEqual(paused["errors"], stopped["errors"])
+        self.assertFalse(paused["complete"])
+        self.assertEqual(rows(), published)
+        final = index.build_index(self.root, resume=True)
+        self.assertTrue(final["complete"])
+        self.assertFalse(final["errors"])
+        self.assertNotEqual(rows(), published)
+        self.assertEqual({row[8] for row in rows()}, {final["generation"]})
+
+    def test_exclusive_index_writer_and_unsafe_aliases(self):
+        db = self.root / index.INDEX_RELATIVE_PATH
+        with index._writer(db):
+            with self.assertRaisesRegex(ValueError, "writer already active"):
+                index.build_index(self.root, reset=True)
+        self.assertTrue(index.build_index(self.root)["complete"])
+        os.link(db, self.root / "alias")
+        with self.assertRaises(ValueError):
+            index.build_index(self.root)
+        other = self.root / "second"
+        other.mkdir()
+        (other / "index.lock").symlink_to(db)
+        with self.assertRaises(ValueError):
+            index.build_index(self.root, db_path=other / "index")

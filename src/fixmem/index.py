@@ -2,39 +2,86 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import sqlite3
 import stat
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from . import observe
 from .budget import ScanBudget
+from .fileio import pinned_directory
 from .inventory import SCHEMA_VERSION, directory_stamp
 
 DEFAULT_MAX_FILES = observe.DEFAULT_MAX_FILES
 INDEX_RELATIVE_PATH = Path(".fixmem") / "index.sqlite3"
 
 
+@contextmanager
+def _writer(path: Path):
+    """Keep a single writer across SQLite checkpoint commits and report updates."""
+    if ".." in path.parts:
+        raise ValueError("parent traversal in index path")
+    with pinned_directory(path.parent, create=True) as parent:
+        # Keep parent resolution fixed across lock and SQLite setup on Linux.
+        anchor = Path(f"/proc/self/fd/{parent}")
+        base = anchor if anchor.is_dir() else path.parent
+        with _locked_database(base / path.name) as connection:
+            yield connection
+
+
+@contextmanager
+def _locked_database(path: Path):
+    lock = path.with_name(path.name + ".lock")
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as error:
+        raise ValueError(f"unsafe index lock: {lock}") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"unsafe index lock: {lock}")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("index writer already active") from error
+        connection = _connect(path)
+        try:
+            yield connection
+        finally:
+            connection.close()
+    finally:
+        os.close(fd)
+
+
 def _connect(path: Path) -> sqlite3.Connection:
-    for parent in reversed(path.parents):
-        if parent.is_symlink():
-            raise ValueError(f"symlink in index directory: {parent}")
-    path.parent.mkdir(parents=True, exist_ok=True)
     ignore = path.parent / ".gitignore"
     for item in (ignore, path, *(Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal"))):
         try:
-            mode = item.lstat().st_mode
+            info = item.lstat()
         except FileNotFoundError:
             continue
-        if not stat.S_ISREG(mode):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError(f"unsafe index file: {item}")
     if not ignore.exists():
         with ignore.open("x", encoding="utf-8") as stream:
             stream.write("*\n")
     connection = sqlite3.connect(str(path), timeout=30)
+    try:
+        connection.execute("PRAGMA trusted_schema=OFF")
+        _initialize(connection)
+        return connection
+    except BaseException:
+        connection.close()
+        raise
+
+
+def _initialize(connection: sqlite3.Connection) -> None:
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute("PRAGMA synchronous=NORMAL")
     connection.execute(
@@ -55,6 +102,10 @@ def _connect(path: Path) -> sqlite3.Connection:
     connection.execute("BEGIN IMMEDIATE")
     if "stamp" not in {row[1] for row in connection.execute("PRAGMA table_info(pending)")}:
         connection.execute("ALTER TABLE pending ADD COLUMN stamp TEXT")
+    if "error" not in {row[1] for row in connection.execute("PRAGMA table_info(pending)")}:
+        connection.execute("ALTER TABLE pending ADD COLUMN error TEXT")
+        # In-place checkpoints from older versions lack staged rows.
+        connection.execute("DELETE FROM pending")
     columns = {row[1] for row in connection.execute("PRAGMA table_info(entries)")}
     if "generation" not in columns:
         connection.execute(
@@ -72,13 +123,14 @@ def _connect(path: Path) -> sqlite3.Connection:
                 connection.execute(f"ALTER TABLE entries ADD COLUMN {name} INTEGER")
         # A pre-v4 queue cannot attest metadata for already visited directories.
         connection.execute("DELETE FROM pending")
+    connection.execute("CREATE TABLE IF NOT EXISTS staged AS SELECT * FROM entries WHERE 0")
+    connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS staged_paths ON staged(root,path)")
     connection.execute(
         "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value!=excluded.value",
         (SCHEMA_VERSION,),
     )
     connection.commit()
-    return connection
 
 
 def _next_generation(connection: sqlite3.Connection, root: str) -> int:
@@ -131,7 +183,7 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
                 break
             # scandir order is not stable. Never skip by ordinal on resume.
             if stamp is not None and connection.execute(
-                "SELECT 1 FROM entries WHERE root=? AND path=? AND generation=?", (*key, generation)
+                "SELECT 1 FROM staged WHERE root=? AND path=? AND generation=?", (*key, generation)
             ).fetchone():
                 stopped = None
                 continue
@@ -153,24 +205,21 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
             signature = (kind, info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino,
                          info.st_blocks, info.st_ctime_ns, info.st_nlink, mounts.get(entry.path, mount_id))
             old = None if reset else connection.execute(
-                "SELECT kind,size,mtime_ns,dev,ino,blocks,ctime_ns,nlink,mount_id,parent "
+                "SELECT kind,size,mtime_ns,dev,ino,blocks,ctime_ns,nlink,mount_id,updated_at "
                 "FROM entries WHERE root=? AND path=?", key
             ).fetchone()
             if old is not None and old[:-1] == signature:
                 reused += 1
-                if old[-1] is None:  # Upgrade a v4 row during its first complete traversal.
-                    connection.execute("UPDATE entries SET parent=? WHERE root=? AND path=?", (relative, *key))
-                connection.execute("UPDATE entries SET generation=? WHERE root=? AND path=?", (generation, *key))
+                updated = old[-1]
             else:
-                if old is None:
-                    added += 1
-                else:
-                    changed += 1
-                connection.execute(
-                    "INSERT OR REPLACE INTO entries "
-                    "(root,path,kind,size,mtime_ns,dev,ino,blocks,ctime_ns,nlink,mount_id,updated_at,generation,parent) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (*key, *signature, now, generation, relative)
-                )
+                added += int(old is None)
+                changed += int(old is not None)
+                updated = now
+            connection.execute(
+                "INSERT INTO staged "
+                "(root,path,kind,size,mtime_ns,dev,ino,blocks,ctime_ns,nlink,mount_id,updated_at,generation,parent) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (*key, *signature, updated, generation, relative)
+            )
     if directory_stamp(current) != initial:
         raise OSError(f"directory changed during scan: {current}")
     return added, changed, reused, stopped, initial
@@ -188,7 +237,9 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int | Non
 def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = None,
                      reset: bool = False, resume: bool = False,
                      resume_report: bool = False) -> dict[str, Any]:
-    root = Path(root).resolve()
+    root = Path(root).absolute()
+    if root.resolve() != root:
+        raise ValueError("linked or noncanonical index root")
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
     if reset and resume:
@@ -196,8 +247,7 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
     database = Path(db_path).expanduser().absolute() if db_path else root / INDEX_RELATIVE_PATH
     started = time.time()
     mounts = _mount_ids()
-    connection = _connect(database)
-    try:
+    with _writer(database) as connection:
         # Bound dirty pages still waiting for the WAL when a scan stops.
         if budget.io_limit is not None:
             cache_kib = min(2048, max(32, budget.io_limit // (16 * 1024)))
@@ -248,10 +298,10 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
             generation = _next_generation(connection, str(root))
             connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (stamp_key, root_stamp))
             connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (reset_key, str(int(reset))))
+            connection.execute("DELETE FROM staged WHERE root=?", key)
             connection.execute("DELETE FROM pending WHERE root=?", key)
             connection.execute("INSERT INTO pending(root,path) VALUES (?, '')", key)
         added = changed = reused = removed = scanned = 0
-        errors: list[str] = []
         stopped_reason = None
         directories = 0
         while row := connection.execute(pending_sql, key).fetchone():
@@ -266,7 +316,7 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
             except OSError as error:
                 connection.execute("ROLLBACK TO directory")
                 connection.execute("RELEASE directory")
-                errors.append(str(error))
+                connection.execute("UPDATE pending SET error=? WHERE id=?", (str(error)[:2048], row[0]))
                 stopped_reason = "unreadable"
                 break
             added += new
@@ -281,7 +331,8 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
             connection.execute("RELEASE directory")
             directories += 1
             # Keep durable progress even if the process exits between budget stops.
-            if directories == 1 or directories % 128 == 0:
+            if (directories == 1 or directories % 128 == 0) and connection.execute(
+                    pending_sql, key).fetchone():
                 connection.commit()
                 connection.execute("BEGIN IMMEDIATE")
                 latest = connection.execute(
@@ -290,20 +341,29 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
                 if int(latest[0]) != generation:
                     raise ValueError("index scan superseded by a newer generation")
         pending = connection.execute("SELECT COUNT(*) FROM pending WHERE root=?", key).fetchone()[0]
-        truncated = stopped_reason is not None and not errors
+        errors = [item[0] for item in connection.execute(
+            "SELECT error FROM pending WHERE root=? AND error IS NOT NULL", key
+        )]
+        truncated = stopped_reason is not None and stopped_reason != "unreadable"
         complete = not pending and not errors and not truncated
         if complete and not report_only:
-            deleted = connection.execute(
-                "DELETE FROM entries WHERE root=? AND generation!=?", (*key, generation)
-            )
-            removed = 0 if reset else deleted.rowcount
+            # Publish only after every directory has succeeded. Readers see
+            # either the previous snapshot or the entire new generation.
+            if not reset:
+                removed = connection.execute(
+                    "SELECT count(*) FROM entries e WHERE root=? AND NOT EXISTS "
+                    "(SELECT 1 FROM staged s WHERE s.root=e.root AND s.path=e.path)", key
+                ).fetchone()[0]
+            connection.execute("DELETE FROM entries WHERE root=?", key)
+            connection.execute("INSERT INTO entries SELECT * FROM staged WHERE root=?", key)
+            connection.execute("DELETE FROM staged WHERE root=?", key)
             connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)",
                                (f"complete:{root}", str(generation)))
         total = connection.execute("SELECT COUNT(*) FROM entries WHERE root=?", key).fetchone()[0]
+        if not complete and not total:
+            total = connection.execute("SELECT COUNT(*) FROM staged WHERE root=?", key).fetchone()[0]
         connection.commit()
-    finally:
-        connection.close()
-        budget.reserve_wal = False
+    budget.reserve_wal = False
     return {
         "schema": "fixmem.index/v1",
         "root": str(root),
@@ -332,8 +392,7 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
 
 def report_checkpoint(scan: dict[str, Any], *, pending: bool) -> None:
     """Never update a newer writer's checkpoint after a read-only audit."""
-    connection = _connect(Path(scan["database"]))
-    try:
+    with _writer(Path(scan["database"])) as connection:
         connection.execute("BEGIN IMMEDIATE")
         root = scan["root"]
         generation = str(scan["generation"])
@@ -346,18 +405,18 @@ def report_checkpoint(scan: dict[str, Any], *, pending: bool) -> None:
         else:
             connection.execute("DELETE FROM meta WHERE key=? AND value=?", (marker, generation))
         connection.commit()
-    finally:
-        connection.close()
 
 
 def benchmark(root: Path, *, max_files: int = DEFAULT_MAX_FILES,
               max_seconds: float | None = None) -> dict[str, Any]:
     """Measure cold and warm incremental index scans and clean up the benchmark DB."""
-    root = Path(root).resolve()
-    if not root.is_dir():
-        raise ValueError(f"not a directory: {root}")
-    database = root / ".fixmem" / f"bench-{os.getpid()}-{time.time_ns()}.sqlite3"
-    try:
+    root = Path(root).absolute()
+    state = root / ".fixmem"
+    if root.resolve() != root or not root.is_dir() or state.is_symlink():
+        raise ValueError(f"unsafe benchmark root: {root}")
+    state.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="bench-", dir=state) as folder:
+        database = Path(folder) / "index.sqlite3"
         started = time.perf_counter()
         cold = build_index(root, db_path=database, max_files=max_files, max_seconds=max_seconds)
         cold_seconds = time.perf_counter() - started
@@ -369,12 +428,6 @@ def benchmark(root: Path, *, max_files: int = DEFAULT_MAX_FILES,
             for suffix in ("", "-wal", "-shm")
             if Path(str(database) + suffix).exists()
         )
-    finally:
-        for suffix in ("", "-wal", "-shm"):
-            try:
-                Path(str(database) + suffix).unlink()
-            except OSError:
-                pass
     try:
         import resource
         peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024

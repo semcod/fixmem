@@ -625,37 +625,40 @@ _HAS_DIR_FD = (
 )
 
 
-def _empty_directory_portable(path: Path, device: int) -> str | None:
-    while True:
-        try:
-            with os.scandir(path) as iterator:
-                entries = sorted(iterator, key=lambda item: item.name)
-        except OSError as error:
-            return str(error)
-        if not entries:
-            return None
-        changed = False
-        for entry in entries:
-            try:
-                info = entry.stat(follow_symlinks=False)
-                if stat.S_ISLNK(info.st_mode):
-                    os.unlink(entry.path)
-                    changed = True
-                    continue
-                if info.st_dev != device:
-                    return "foreign-mount"
-                if stat.S_ISDIR(info.st_mode):
-                    problem = _empty_directory_portable(Path(entry.path), device)
-                    if problem:
-                        return problem
-                    os.rmdir(entry.path)
-                else:
-                    os.unlink(entry.path)
-                changed = True
-            except OSError as error:
-                return str(error)
-        if not changed:
+def _portable_identity(path: Path, expected: os.stat_result) -> bool:
+    # Path-only systems cannot make this check atomic with the next operation.
+    current = path.lstat()
+    return (path.parent.resolve() == path.parent and os.path.samestat(current, expected)
+            and stat.S_IFMT(current.st_mode) == stat.S_IFMT(expected.st_mode)
+            and not getattr(current, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _empty_directory_portable(path: Path, expected: os.stat_result) -> str | None:
+    if not _portable_identity(path, expected):
+        return "directory-changed"
+    with os.scandir(path) as iterator:
+        entries = sorted(iterator, key=lambda item: item.name)
+    # A new entry must cause rmdir to fail, never an unplanned second sweep.
+    for entry in entries:
+        if not _portable_identity(path, expected):
             return "directory-changed"
+        child = Path(entry.path)
+        info = entry.stat(follow_symlinks=False)
+        if info.st_dev != expected.st_dev:
+            return "foreign-mount"
+        if stat.S_ISDIR(info.st_mode):
+            problem = _empty_directory_portable(child, info)
+            if problem:
+                return problem
+        elif not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+            return "special-file"
+        if not _portable_identity(path, expected) or not _portable_identity(child, info):
+            return "directory-changed"
+        if stat.S_ISDIR(info.st_mode):
+            os.rmdir(child)
+        else:
+            os.unlink(child)
+    return None
 
 
 def _remove_portable(root: Path, item: dict[str, Any]) -> str | None:
@@ -683,11 +686,15 @@ def _remove_portable(root: Path, item: dict[str, Any]) -> str | None:
         if stat.S_ISDIR(current.st_mode):
             if current.st_dev != os.lstat(path.parent).st_dev:
                 return "foreign-mount"
-            problem = _empty_directory_portable(path, current.st_dev)
+            problem = _empty_directory_portable(path, current)
             if problem:
                 return problem
+            if not _portable_identity(path, current):
+                return "directory-changed"
             os.rmdir(path)
         else:
+            if not _portable_identity(path, current):
+                return "path changed after plan"
             os.unlink(path)
     except OSError as error:
         return str(error)

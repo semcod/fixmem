@@ -65,7 +65,7 @@ class IncrementalAuditTests(unittest.TestCase):
         before = index.build_index(self.root)
         partial = index.build_index(self.root, max_files=4)
         with closing(sqlite3.connect(before["database"])) as db:
-            path = db.execute("SELECT path FROM entries WHERE generation=? LIMIT 1",
+            path = db.execute("SELECT path FROM staged WHERE generation=? LIMIT 1",
                               (partial["generation"],)).fetchone()[0]
         (self.root / path).unlink()
         (self.root / "replacement").touch()

@@ -508,7 +508,7 @@ def cmd_repro(args: argparse.Namespace) -> int:
         _emit(report, as_json=True)
     else:
         print(f"command exit: {report['exitCode']}; passed={report['passed']}")
-        print(f"single-path content verified: {report['contentVerified']}")
+        print(f"content verified: {report['contentVerified']}")
         for item in report["regenerated"]:
             print(f"  {item['path']}: {'regenerated' if item['regenerated'] else 'missing'}")
         if report["sandboxPath"]:

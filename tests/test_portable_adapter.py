@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -64,6 +65,29 @@ class PortableAdapterTests(unittest.TestCase):
             error = storage._remove(self.root, item)
         self.assertIn(error, {"symlink", "path changed after plan"})
         self.assertTrue((outside / "keep").exists())
+
+    def test_portable_parent_swapped_during_listing(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("safe")
+        nested = self.root / "out" / "nested"
+        nested.mkdir(parents=True)
+        (nested / "keep").write_text("local")
+        self.declare(self.rule("out"))
+        item = storage.cleanup_plan(self.root)["candidates"][0]
+        scan = os.scandir
+
+        def swap(path):
+            if path == nested:
+                nested.rename(self.root / "saved")
+                nested.symlink_to(outside, target_is_directory=True)
+            return scan(path)
+
+        with mock.patch.object(storage, "_HAS_DIR_FD", False), \
+                mock.patch.object(safety, "content_problem", return_value=None), \
+                mock.patch.object(os, "scandir", swap):
+            self.assertEqual(storage._remove(self.root, item), "directory-changed")
+        self.assertEqual((outside / "keep").read_text(), "safe")
 
     def test_lock_falls_back_when_fcntl_is_unavailable(self):
         (self.root / "out").mkdir()
