@@ -41,7 +41,8 @@ class CleanupGuardTests(unittest.TestCase):
             json.dumps({"schema": "wellmanifest.cache/v1", "entries": list(entries)}) + "\n")
 
     def apply(self, **options):
-        receipt = storage.apply_cleanup(self.root, confirmed=True, **options)
+        expected = storage.cleanup_plan(self.root, **options)["planId"]
+        receipt = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=expected, **options)
         return [item["path"] for item in receipt["removed"]], {
             item["path"]: item["reason"] for item in receipt["skipped"]}
 
@@ -172,7 +173,7 @@ class CleanupGuardTests(unittest.TestCase):
         (self.root / "out").mkdir()
         self.declare(rule("out"))
         with mock.patch.object(storage, "_write_receipt", side_effect=OSError(28, "No space left")):
-            receipt = storage.apply_cleanup(self.root, confirmed=True)
+            receipt = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=storage.cleanup_plan(self.root)["planId"])
         self.assertFalse(receipt["passed"])
         self.assertEqual(receipt["status"], "receipt-failed")
         self.assertTrue((self.root / "out").exists())
@@ -181,7 +182,8 @@ class CleanupGuardTests(unittest.TestCase):
         (self.root / "out").mkdir()
         self.declare(rule("out"))
         with mock.patch.object(storage, "_write_receipt", side_effect=OSError(28, "No space left")):
-            receipt = storage.apply_cleanup(self.root, confirmed=True, allow_unreceipted=True)
+            receipt = storage.apply_cleanup(self.root, confirmed=True, allow_unreceipted=True,
+                                            expected_plan_id=storage.cleanup_plan(self.root)["planId"])
         self.assertTrue(receipt["passed"])
         self.assertEqual(receipt["status"], "finished-unreceipted")
         self.assertFalse(receipt["receiptWritten"])
@@ -201,7 +203,7 @@ class CleanupGuardTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"FIXMEM_EMERGENCY_DIR": str(emergency)}), \
                 mock.patch.object(storage, "_write_receipt", side_effect=write):
-            receipt = storage.apply_cleanup(self.root, confirmed=True)
+            receipt = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=storage.cleanup_plan(self.root)["planId"])
         self.assertTrue(receipt["passed"])
         self.assertTrue(receipt["receiptWritten"])
         self.assertEqual(receipt["status"], "finished")
@@ -214,11 +216,11 @@ class CleanupGuardTests(unittest.TestCase):
         self.declare(rule("out"))
         other = storage._CleanupLock(self.root)
         self.assertIsNone(other.acquire())
-        blocked = storage.apply_cleanup(self.root, confirmed=True)
+        blocked = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=storage.cleanup_plan(self.root)["planId"])
         self.assertEqual((blocked["status"], blocked["passed"]), ("locked", False))
         self.assertTrue((self.root / "out").exists())
         other.release()
-        self.assertTrue(storage.apply_cleanup(self.root, confirmed=True)["passed"])
+        self.assertTrue(storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=storage.cleanup_plan(self.root)["planId"])["passed"])
 
     def test_killed_run_does_not_leave_the_project_locked(self):
         (self.root / "out").mkdir()
@@ -228,7 +230,7 @@ class CleanupGuardTests(unittest.TestCase):
         ended = subprocess.run([sys.executable, "-c", code, str(self.root)], check=False,
                                env={"PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(ended.returncode, 9)
-        self.assertEqual(storage.apply_cleanup(self.root, confirmed=True)["status"], "finished")
+        self.assertEqual(storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=storage.cleanup_plan(self.root)["planId"])["status"], "finished")
 
     def test_full_disk_can_be_cleaned_in_emergency_mode(self):
         (self.root / "out").mkdir()
@@ -236,7 +238,8 @@ class CleanupGuardTests(unittest.TestCase):
         full = OSError(28, "No space left")
         with mock.patch.object(Path, "mkdir", side_effect=full), mock.patch.object(os, "write", side_effect=full), \
                 mock.patch.object(Path, "write_text", side_effect=full):
-            receipt = storage.apply_cleanup(self.root, confirmed=True, allow_unreceipted=True)
+            receipt = storage.apply_cleanup(self.root, confirmed=True, allow_unreceipted=True,
+                                            expected_plan_id=storage.cleanup_plan(self.root)["planId"])
         self.assertEqual(receipt["status"], "finished-unreceipted")
         self.assertFalse((self.root / "out").exists())
 

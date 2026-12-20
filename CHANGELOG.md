@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Safety changes
+- Clean requires the reviewed plan ID for every apply, including Python callers. Regenerate old previews. Project identity, declaration bytes and policy are now bound to the plan.
+- Workspace cleanup locks all projects and prepares receipts before execution. A bounded progress record identifies the last attempted path after interruption.
+- Refuse removal without descriptor support, across nested mounts or after moving a checked directory. Empty reproduced outputs can no longer qualify as verified regeneration.
+
 ### Added
 - Python analysis follows local path constants and verifies the writer and settings digests before reusing a finding.
 - Opt in to verified offline regeneration with `optimize --require-offline-repro`. Preserve inputs and recheck measured dependencies, tool identity and output before acting on a saved selection.

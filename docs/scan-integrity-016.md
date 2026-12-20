@@ -1,6 +1,9 @@
 # Scan integrity validation
 
-## Current results for ticket 016
+See [the follow-up acceptance report](acceptance-617e311.md) for the
+checklist supplied after these measurements.
+
+## Earlier results for ticket 016
 
 The local candidate on 20 December 2026 is `77f463a`, based on upstream
 `617e311`. The package remains at 0.2.6. This report describes local tests.

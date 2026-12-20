@@ -30,13 +30,12 @@ fixmem cache list [PATH]
 fixmem cache validate [PATH]
 fixmem cache match [PATH] --json
 fixmem clean [PATH] --dry-run
-fixmem clean [PATH] --apply --yes
-fixmem clean [PATH] --apply --yes --include-manual  # also remove reviewed cleanup=manual entries
-fixmem clean [PATH] --apply --yes --expect-plan PLAN_ID  # require reviewed dry-run plan
-fixmem clean [PATH] --apply --yes --allow-unreceipted    # explicit emergency mode when no receipt can be written
+fixmem clean [PATH] --apply --yes --expect-plan PLAN_ID
+fixmem clean [PATH] --apply --yes --expect-plan PLAN_ID --include-manual  # use the same flag in preview
+fixmem clean [PATH] --apply --yes --expect-plan PLAN_ID --allow-unreceipted  # explicit emergency mode
 fixmem clean [PATH] --dry-run --image-root ~/vms     # also look there for disk images that use a base from PATH
 fixmem clean ~/github --dry-run              # discover all projects with .cache
-fixmem clean ~/github --apply --yes          # clean all matched temporary/generated paths
+fixmem clean ~/github --apply --yes --expect-plan WORKSPACE_PLAN_ID
 fixmem scan ~/github --json                  # workspace scan
 fixmem audit [PATH] --json                   # find undeclared cache/build paths
 fixmem audit [PATH] --write                  # merge safe discovered entries into .cache
@@ -433,7 +432,10 @@ the default policy at inspection time. It does not grant permission, predict
 future state or replace the full project plan. Unrestricted patterns such
 as `?*`, `**/*?` and `*/*` block planning as well as `*` and `**/*`.
 
-`fixmem clean` is a dry-run by default and `--dry-run`/`--apply` are mutually exclusive. `--apply` requires `--yes` and resolves only paths matched by `.cache` entries with `temporary` or `generated` disposition. A path stays, with the reason listed under `skipped`, when:
+`fixmem clean` defaults to a dry run. Choose one of `--dry-run` and `--apply`.
+Applying a plan requires both `--yes` and `--expect-plan PLAN_ID`. Only paths
+declared `temporary` or `generated` can qualify. The `skipped` list gives
+the reason for each retained path.
 
 - `manual-review`: the entry says `cleanup: manual`; add `--include-manual` after reviewing the dry run;
 - `success-unverified`, `run-failed`: a `temporary` entry with `after-success` needs a JSON file directly in the folder with `passed`, `ok` or `success` set to `true`, and none set to `false`;
@@ -443,8 +445,12 @@ as `?*`, `**/*?` and `*/*` block planning as well as `*` and `**/*`.
 - `git-tracked`, `nested-repository`, `protected-path`, `foreign-mount`, `symlink`, `unsafe-path`, `open-by-process`, `unreadable-content`;
 - `contains-skipped-path`: something inside it has to stay.
 
-Pass the dry-run `planId` to `--apply --expect-plan PLAN_ID` to reject a
-changed plan before removal. The ID covers the checked names and metadata
+Review the dry-run JSON and pass its `planId` to the apply command. Callers
+of `apply_cleanup` and `apply_workspace_cleanup` must also supply
+`expected_plan_id` alongside `confirmed=True`. A missing or stale ID returns
+`plan-mismatch`. Recreate previews made before this update. The ID covers
+the project identity, exact declaration bytes, manual selection, image roots,
+open-file acknowledgement, workspace depth and the checked names and metadata
 throughout each candidate tree, including inode, file kind, link count,
 size, mtime and ctime. It does not hash file contents. The final validation
 uses a temporary SQLite table with a small page cache. Unreadable metadata
@@ -477,7 +483,20 @@ on the same device. Keep other writers out of the selected trees while
 applying a plan. Rechecking directory identities reduces the window for
 concurrent replacements and cannot eliminate every filesystem race.
 
-The receipt under `.fixmem/receipts/` is written before the first removal and completed at the end, so an interrupted run leaves the list of planned paths. If the receipt cannot be persisted, cleanup fails closed with `status: receipt-failed` unless the operator explicitly passes `--allow-unreceipted`; an optional `FIXMEM_EMERGENCY_DIR` provides a fallback journal on another filesystem. A receipt reports `status` (`finished`, `finished-unreceipted`, `completed-with-errors`, `interrupted`, `receipt-failed`, `receipt-update-failed`, `plan-mismatch`, `locked`) and `passed`; cleanup exits non-zero when any removal fails or a plan does not match.
+Workspace and optimizer applies acquire all selected project locks and write
+initial receipts under `.fixmem/receipts/` before the first removal. Set
+`FIXMEM_EMERGENCY_DIR` to use a fallback location. A failed receipt or
+progress write stops execution unless the operator explicitly chooses
+`--allow-unreceipted`. An interrupted run cannot roll back prior removals.
+
+For a `started` receipt, inspect its `progressFile`. Check the `approvalId`
+and `planId`, then take the first `completedCount` names from `planned` as
+completed. A non-null `activePath` may have been partly or fully removed.
+Inspect it before planning again. A final receipt lists `removed` and `failed`.
+`freed_owned_allocated_bytes` estimates blocks owned by the removed entries.
+`observedFreeDeltaBytes` is the signed filesystem change between the two
+free-space samples, or null when unavailable. Concurrent activity and shared
+extents can change the result. Avoid summing overlapping measurements.
 
 An exclusive lock on the project folder (`flock`) prevents concurrent `fixmem clean --apply` runs. It needs no disk space and ends with the process, so a full disk or a killed run never leaves the project locked. On hosts with descriptor support, removal walks parent components with `O_NOFOLLOW` directory descriptors, deletes entries relative to those descriptors and rechecks identities, mount boundaries and protected content before removing the checked entries.
 

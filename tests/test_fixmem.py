@@ -80,7 +80,7 @@ class FixmemTests(unittest.TestCase):
             self.assertTrue((root / "work" / "mini-pc-lab-demo").exists())
             with self.assertRaises(ValueError):
                 storage.apply_cleanup(root, confirmed=False)
-            receipt = storage.apply_cleanup(root, confirmed=True)
+            receipt = storage.apply_cleanup(root, confirmed=True, expected_plan_id=plan["planId"])
             self.assertTrue(receipt["removed"])
             self.assertFalse((root / "work" / "mini-pc-lab-demo").exists())
             self.assertTrue((root / "keep.txt").exists())
@@ -136,7 +136,7 @@ class FixmemTests(unittest.TestCase):
             self.assertTrue((workspace / "org" / "one" / "work" / "job-1").exists())
             with self.assertRaises(ValueError):
                 storage.apply_workspace_cleanup(workspace, confirmed=False)
-            receipt = storage.apply_workspace_cleanup(workspace, confirmed=True)
+            receipt = storage.apply_workspace_cleanup(workspace, confirmed=True, expected_plan_id=plan["planId"])
             self.assertEqual(receipt["projectCount"], 3)
             self.assertGreater(receipt["removed"], 0)
             for name in ("org/one", "org/two", "other/three"):
@@ -168,7 +168,8 @@ class FixmemTests(unittest.TestCase):
             self.assertTrue(json.loads(dry.stdout)["dry_run"])
             self.assertTrue((project / "work" / "job").exists())
             applied = subprocess.run(
-                [sys.executable, "-m", "fixmem", "clean", str(workspace), "--apply", "--yes", "--json", "--allow-unverified-open-files"],
+                [sys.executable, "-m", "fixmem", "clean", str(workspace), "--apply", "--yes", "--json",
+                 "--allow-unverified-open-files", "--expect-plan", json.loads(dry.stdout)["planId"]],
                 capture_output=True, text=True, check=False, env=env,
             )
             self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
@@ -263,7 +264,7 @@ class FixmemTests(unittest.TestCase):
             reasons = {item["path"]: item["reason"] for item in plan["skipped"]}
             self.assertEqual(reasons["tracked-cache"], "git-tracked")
             self.assertEqual(reasons["nested"], "nested-repository")
-            receipt = storage.apply_cleanup(root, confirmed=True)
+            receipt = storage.apply_cleanup(root, confirmed=True, expected_plan_id=plan["planId"])
             self.assertEqual(receipt["removed"], [])
             self.assertTrue((root / "tracked-cache" / "keep.txt").exists())
             self.assertTrue((root / "nested" / "x").exists())

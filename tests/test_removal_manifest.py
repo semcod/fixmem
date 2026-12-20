@@ -159,7 +159,7 @@ class RemovalManifestTests(unittest.TestCase):
             {"pattern": name, "kind": "directory", "disposition": "generated",
              "cleanup": "after-success", "reason": "disposable example"} for name in ("other", "out")
         ], merge=True)
-        receipt = storage.apply_cleanup(self.root, confirmed=True)
+        receipt = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=storage.cleanup_plan(self.root)["planId"])
         self.assertTrue(receipt["passed"], receipt.get("failed"))
         self.assertEqual(len(receipt["removed"]), 2)
         self.assertEqual(outside.read_bytes(), b"before")

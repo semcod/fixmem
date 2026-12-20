@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -225,11 +226,12 @@ def _unique_fields(pairs):
     return result
 
 
-def _read_document(path: Path) -> dict[str, Any]:
+def _read_document(path: Path) -> tuple[dict[str, Any], str]:
     _check_file(path)
     try:
         with open_regular(path) as stream:
-            raw = stream.read().decode("utf-8")
+            data = stream.read()
+            raw = data.decode("utf-8")
     except FileNotFoundError as error:
         raise ValueError(f"missing regular .cache file: {path}") from error
     if raw.startswith("\ufeff"):
@@ -237,18 +239,23 @@ def _read_document(path: Path) -> dict[str, Any]:
     if "\r" in raw:
         raise ValueError("only LF line endings are canonical in .cache")
     try:
-        return json.loads(raw, object_pairs_hook=_unique_fields)
+        return json.loads(raw, object_pairs_hook=_unique_fields), hashlib.sha256(data).hexdigest()
     except RecursionError as error:
         raise ValueError("declaration nesting exceeds parser limits") from error
 
 
 def load_cache(root: Path) -> dict[str, Any]:
+    return load_snapshot(root)[0]
+
+
+def load_snapshot(root: Path) -> tuple[dict[str, Any], str]:
+    """Return a validated declaration and the digest of the bytes actually parsed."""
     path = checked_path(root) / ".cache"
-    document = _read_document(path)
+    document, digest = _read_document(path)
     findings = validate_document(document, str(path))
     if findings:
         raise ValueError("; ".join(f"{item['code']} {item['path']}: {item['message']}" for item in findings))
-    return document
+    return document, digest
 
 
 def validate_path(path: Path) -> dict[str, Any]:
@@ -256,7 +263,7 @@ def validate_path(path: Path) -> dict[str, Any]:
     try:
         path = checked_path(path, allow_missing=True)
         target = path / ".cache" if path.name != ".cache" and path.is_dir() else path
-        document = _read_document(target)
+        document, _ = _read_document(target)
         findings = validate_document(document, str(target))
     except DeclarationDirectory as error:
         return {"passed": False, "file": str(target),

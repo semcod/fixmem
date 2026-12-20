@@ -33,8 +33,9 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         self.assertTrue(plan["passed"])
 
     def test_workspace_apply_takes_one_process_snapshot(self):
+        expected = storage.cleanup_workspace_plan(self.root, process_snapshot=(set(), 0))["planId"]
         with mock.patch.object(safety, "open_paths", return_value=(set(), 0)) as opened:
-            receipt = storage.apply_workspace_cleanup(self.root, confirmed=True)
+            receipt = storage.apply_workspace_cleanup(self.root, confirmed=True, expected_plan_id=expected)
         self.assertEqual(opened.call_count, 1)
         self.assertTrue(receipt["passed"])
         self.assertEqual(receipt["removed"], 3)

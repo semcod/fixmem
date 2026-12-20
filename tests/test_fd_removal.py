@@ -37,7 +37,7 @@ class FdRemovalTests(unittest.TestCase):
             "pattern": "out", "kind": "directory", "disposition": "generated",
             "cleanup": "after-success", "reason": "test",
         })
-        receipt = storage.apply_cleanup(self.root, confirmed=True)
+        receipt = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=storage.cleanup_plan(self.root)["planId"])
         self.assertTrue(receipt["passed"])
         self.assertFalse(out.exists())
         self.assertEqual((outside / "keep.txt").read_text(), "keep")

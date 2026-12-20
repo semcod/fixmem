@@ -47,7 +47,7 @@ class PortableAdapterTests(unittest.TestCase):
         (out / "link").symlink_to(outside, target_is_directory=True)
         self.declare(self.rule("out"))
         with mock.patch.object(storage, "_HAS_DIR_FD", False):
-            receipt = storage.apply_cleanup(self.root, confirmed=True)
+            receipt = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=storage.cleanup_plan(self.root)["planId"])
         self.assertFalse(receipt["passed"], receipt)
         self.assertEqual(receipt["status"], "cleanup-backend-unsupported")
         self.assertEqual((out / "nested/file").read_text(), "x")
@@ -98,7 +98,7 @@ class PortableAdapterTests(unittest.TestCase):
         (self.root / "out").mkdir()
         self.declare(self.rule("out"))
         with mock.patch.dict(sys.modules, {"fcntl": None}):
-            receipt = storage.apply_cleanup(self.root, confirmed=True)
+            receipt = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=storage.cleanup_plan(self.root)["planId"])
         self.assertTrue(receipt["passed"], receipt)
         self.assertFalse((self.root / "out").exists())
         self.assertFalse((self.root / ".fixmem" / "cleanup.lock").exists())

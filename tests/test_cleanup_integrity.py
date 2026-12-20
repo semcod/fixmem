@@ -42,7 +42,7 @@ class CleanupIntegrityTests(unittest.TestCase):
         self.declare(rule("out"))
         with mock.patch.object(safety, "open_paths", return_value=(set(), 2)):
             plan = storage.cleanup_plan(self.root)
-            receipt = storage.apply_cleanup(self.root, confirmed=True)
+            receipt = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=plan["planId"])
         self.assertEqual(plan["candidates"], [])
         self.assertEqual(plan["skipped"][0]["reason"], "open-files-unverified")
         self.assertIn("2 processes", plan["warnings"][0])
@@ -72,6 +72,7 @@ class CleanupIntegrityTests(unittest.TestCase):
     def test_content_is_revalidated_immediately_before_removal(self):
         (self.root / "out").mkdir()
         self.declare(rule("out"))
+        plan = storage.cleanup_plan(self.root)
         calls = []
 
         def problem(path, *, allow_databases=False, manifest=None):
@@ -80,7 +81,7 @@ class CleanupIntegrityTests(unittest.TestCase):
 
         with mock.patch.object(safety, "open_paths", return_value=(set(), 0)), \
                 mock.patch.object(safety, "content_problem", side_effect=problem):
-            receipt = storage.apply_cleanup(self.root, confirmed=True)
+            receipt = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=plan["planId"])
         self.assertFalse(receipt["passed"])
         self.assertEqual(receipt["status"], "completed-with-errors")
         self.assertEqual(receipt["failed"][0]["error"], "database-file")

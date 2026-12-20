@@ -69,6 +69,15 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(sample["passed"], sample["stderr"])
         return sample
 
+    def test_selection_rejects_an_edited_declaration_with_identical_candidates(self):
+        self.project()
+        report = self.plan()
+        declaration = self.root / ".cache"
+        declaration.write_text(declaration.read_text() + "\n")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            selection.reviewed_cleanup(self.root, report)
+        self.assertTrue((self.root / ".pytest_cache").is_dir())
+
     def test_measured_selection_binds_live_inputs_without_retaining_argv_or_output(self):
         sample = self.measured()
         plan = self.plan(repro_reports=[sample, sample])
@@ -169,7 +178,9 @@ class SelectionTests(unittest.TestCase):
         self.space.reset_mock()
         with patch.object(optimize, "select_candidates", side_effect=AssertionError):
             applied = self.invoke(*args, "--apply", "--yes", "--expect-plan", report["planId"])
-        self.assertFalse(self.space.called)
+        # The approved choice stands. Only the receipt samples actual free space.
+        self.assertEqual(self.space.call_count, 2)
+        self.assertEqual(applied["projects"][0]["observedFreeDeltaBytes"], 0)
         self.assertTrue(applied["passed"])
         self.assertEqual(applied["removed"], 1)
         self.assertEqual(applied["planId"], report["planId"])

@@ -676,8 +676,8 @@ def cmd_clean(args: argparse.Namespace) -> int:
     if workspace:
         options["max_depth"] = args.depth
     if args.apply:
-        if not args.yes:
-            return _failure(args, "refusing --apply without --yes", 2)
+        if not args.yes or not args.expect_plan:
+            return _failure(args, "refusing --apply without --yes and --expect-plan PLAN_ID", 2)
         apply = storage.apply_workspace_cleanup if workspace else storage.apply_cleanup
         payload = apply(root, confirmed=True, expected_plan_id=args.expect_plan,
                         allow_unreceipted=args.allow_unreceipted, **options)
@@ -842,7 +842,7 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     clean.add_argument("--optimization-plan", type=Path, metavar="FILE",
                        help="Check only this optimization selection. Apply also needs --yes and --expect-plan")
     clean.add_argument("--expect-plan", metavar="PLAN_ID",
-                       help="Require the current planId to match this dry-run plan before applying")
+                       help="Required for --apply. Supply the reviewed dry-run planId")
     clean.add_argument("--allow-unverified-open-files", dest="allow_hidden_processes",
                        action="store_true",
                        help="Acknowledge that open files of other users cannot be verified")

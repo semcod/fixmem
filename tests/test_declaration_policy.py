@@ -144,6 +144,7 @@ class DeclarationPolicyTests(unittest.TestCase):
 
     def test_receipt_paths_reject_linked_state_before_removing_any_file(self):
         cachefile.write_cache(self.root, [rule("runtime")])
+        expected = storage.cleanup_plan(self.root, process_snapshot=(set(), 0))["planId"]
         outside = self.root / "elsewhere"
         outside.mkdir()
         state = self.root / ".fixmem"
@@ -151,7 +152,8 @@ class DeclarationPolicyTests(unittest.TestCase):
             link.parent.mkdir(exist_ok=True)
             link.symlink_to(outside, target_is_directory=True)
             with patch.dict(os.environ, {"FIXMEM_EMERGENCY_DIR": ""}):
-                receipt = storage.apply_cleanup(self.root, confirmed=True, process_snapshot=(set(), 0))
+                receipt = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=expected,
+                                                 process_snapshot=(set(), 0))
             self.assertEqual(receipt["status"], "receipt-failed")
             self.assertTrue(self.data.is_file())
             self.assertEqual(list(outside.iterdir()), [])
@@ -161,8 +163,10 @@ class DeclarationPolicyTests(unittest.TestCase):
 
     def test_same_process_keeps_separate_receipts_for_each_apply(self):
         cachefile.write_cache(self.root, [])
+        expected = storage.cleanup_plan(self.root, process_snapshot=(set(), 0))["planId"]
         with patch.object(storage.time, "strftime", return_value="fixed"):
-            receipts = [storage.apply_cleanup(self.root, confirmed=True, process_snapshot=(set(), 0))
+            receipts = [storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=expected,
+                                                 process_snapshot=(set(), 0))
                         for _ in range(2)]
         self.assertNotEqual(receipts[0]["receipt"], receipts[1]["receipt"])
         self.assertTrue(all(Path(r["receipt"]).exists() for r in receipts))

@@ -83,7 +83,9 @@ def _validate(root: Path, grouped: dict[Path, list[Record]], report: Record,
             # Only live cleanup rows can reach the remover. Cached inventory
             # generation, cost annotations and extra input fields carry no authority.
             fields = {key: requested.get(key) for key in item}
-            if (storage._plan_hash(fields) != storage._plan_hash(item)
+            if (requested.get("declarationSha256") != plan["declarationSha256"]
+                    or requested.get("projectIdentity") != plan["projectIdentity"]
+                    or storage._plan_hash(fields) != storage._plan_hash(item)
                     or requested["reclaimBytes"] != item["owned_allocated_bytes"]
                     or item["observation"]["dev"] != filesystem["device"]
                     or mounts.identity(project / item["path"], table) != filesystem["mountId"]):
@@ -125,14 +127,12 @@ def reviewed_cleanup(root: Path, report: Record, *, apply: bool = False, confirm
                                    "warnings": plan["warnings"]} for project, plan in plans.items()]
             return result
         result["status"] = "finished"
-        for project, plan in plans.items():
-            receipt = storage._apply_locked_plan(project, plan, confirmed=confirmed,
-                                                  expected_plan_id=expected_plan_id,
-                                                  allow_unreceipted=allow_unreceipted)
+        receipts = storage._apply_locked_group(list(plans.values()), approval_id=report["planId"],
+                                               allow_unreceipted=allow_unreceipted)
+        for receipt in receipts:
             result["projects"].append(receipt)
             result["removed"] += len(receipt["removed"])
             result["freed_owned_allocated_bytes"] += receipt["freed_owned_allocated_bytes"]
             if not receipt["passed"]:
                 result.update(passed=False, status="failed")
-                break
     return result

@@ -124,6 +124,8 @@ def _candidates(root: Path, *, max_depth: int, include_manual: bool, allow_hidde
             candidates[absolute] = {
                 **item,
                 "projectRoot": str(project),
+                "projectIdentity": plan.get("projectIdentity"),
+                "declarationSha256": plan.get("declarationSha256"),
                 "absolutePath": absolute,
                 "reclaimBytes": int(item.get("owned_allocated_bytes", 0)),
                 **cost,

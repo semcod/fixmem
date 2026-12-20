@@ -5,20 +5,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import secrets
 import shutil
 import sqlite3
 import stat
 import sys
 import time
 from collections.abc import Sequence
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from pathlib import Path
 from typing import Any
 
 from . import accounting, cachefile, compose, mounts, patterns, safety
 from .fileio import atomic_write, check_parents, checked_path, directory_entries, linked, pinned_directory
 from .inventory import Inventory
+from .receipts import CleanupReceipt, free_bytes
 from .removal import CheckedTree, LinkUpdates, stamp
 
 
@@ -244,6 +244,7 @@ def cleanup_workspace_plan(root: Path, *, max_depth: int = 4, include_manual: bo
     }
     payload["planId"] = _plan_hash({
         "root": str(root),
+        "maxDepth": max_depth,
         "projects": [{"root": item.get("root"), "planId": item.get("planId")} for item in results],
     })
     return payload
@@ -258,59 +259,39 @@ def apply_workspace_cleanup(root: Path, *, confirmed: bool = False, max_depth: i
     root = checked_path(root)
     if not confirmed:
         raise ValueError("apply requires explicit confirmation (--yes)")
-    snapshot = safety.open_paths()
-    git = safety.GitIndex()
-    plan = cleanup_workspace_plan(root, max_depth=max_depth, include_manual=include_manual,
-                                  image_roots=image_roots,
-                                  allow_hidden_processes=allow_hidden_processes,
-                                  process_snapshot=snapshot, git_index=git)
     recorded_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    if expected_plan_id is not None and plan.get("planId") != expected_plan_id:
-        return {
-            "schema": "fixmem.workspace-cleanup-receipt/v1",
-            "recordedAt": recorded_at,
-            "root": str(root),
-            "dry_run": False,
-            "status": "plan-mismatch",
-            "passed": False,
-            "error": "cleanup plan changed: expected planId does not match the current plan",
-            "expectedPlanId": expected_plan_id,
-            "actualPlanId": plan.get("planId"),
-            "projects": [],
-            "projectCount": 0,
-            "removed": 0,
-            "failed": 0,
-            "freed_owned_allocated_bytes": 0,
-        }
-    if not plan["passed"] or any(not item.get("planId") for item in plan["projects"]):
-        return {
-            "schema": "fixmem.workspace-cleanup-receipt/v1", "recordedAt": recorded_at,
-            "root": str(root), "dry_run": False, "status": "incomplete-plan", "passed": False,
-            "error": "workspace plan incomplete, no removals attempted",
-            "projects": plan["projects"], "projectCount": plan["projectCount"],
-            "removed": 0, "failed": 0, "freed_owned_allocated_bytes": 0,
-        }
-    receipts = []
-    for project_plan in plan.get("projects", []):
-        project = Path(project_plan["root"])
-        try:
-            receipts.append(apply_cleanup(
-                project, confirmed=True, include_manual=include_manual, image_roots=image_roots,
-                expected_plan_id=project_plan.get("planId"),
-                allow_hidden_processes=allow_hidden_processes,
-                allow_unreceipted=allow_unreceipted,
-                process_snapshot=snapshot, git_index=git,
-            ))
-        except (OSError, ValueError) as error:
-            receipts.append({
-                "schema": "fixmem.cleanup-receipt/v1", "root": str(project),
-                "dry_run": False, "status": "failed", "passed": False,
-                "removed": [], "failed": [{"error": str(error)}],
-                "freed_owned_allocated_bytes": 0,
-            })
+
+    def blocked(status, error, **details):
+        return {"schema": "fixmem.workspace-cleanup-receipt/v1", "recordedAt": recorded_at,
+                "root": str(root), "dry_run": False, "status": status, "passed": False,
+                "error": error, "projects": [], "projectCount": 0, "removed": 0, "failed": 0,
+                "freed_owned_allocated_bytes": 0, **details}
+
+    projects = sorted(discover_projects(root, max_depth=max_depth))
+    with ExitStack() as locks:
+        for project in projects:
+            lock = _CleanupLock(project)
+            error = lock.acquire()
+            if error:
+                status = error if error == "cleanup-backend-unsupported" else "locked"
+                return blocked(status, f"{error}: {project}")
+            locks.callback(lock.release)
+        plan = cleanup_workspace_plan(root, max_depth=max_depth, include_manual=include_manual,
+                                      image_roots=image_roots, allow_hidden_processes=allow_hidden_processes)
+        if sorted(Path(item["root"]) for item in plan["projects"]) != projects:
+            return blocked("plan-mismatch", "workspace membership changed during locking")
+        if not plan["passed"] or any(not item.get("planId") for item in plan["projects"]):
+            return blocked("incomplete-plan", "workspace plan incomplete, no removals attempted",
+                           projects=plan["projects"], projectCount=plan["projectCount"])
+        if plan["planId"] != expected_plan_id:
+            return blocked("plan-mismatch", "reviewed workspace planId required and must match",
+                           expectedPlanId=expected_plan_id, actualPlanId=plan["planId"])
+        receipts = _apply_locked_group(plan["projects"], allow_unreceipted=allow_unreceipted,
+                                       approval_id=plan["planId"])
     payload = {
         "schema": "fixmem.workspace-cleanup-receipt/v1",
         "recordedAt": recorded_at,
+        "planId": plan["planId"],
         "root": str(root),
         "dry_run": False,
         "projects": receipts,
@@ -423,7 +404,10 @@ def _finish_plans(plans, inventory):
         # of which inventory supplied their measurements.
         rows = [{key: value for key, value in item.items() if key != "inventoryGeneration"}
                 for item in plan["candidates"]]
-        plan["planId"] = _plan_hash({"root": plan["root"], "candidates": rows})
+        plan["planId"] = _plan_hash({
+            "root": plan["root"], "policy": plan["policy"], "candidates": rows,
+            "declarationSha256": plan["declarationSha256"], "projectIdentity": plan["projectIdentity"],
+        })
     return totals
 
 
@@ -493,12 +477,13 @@ def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
               image_roots: Sequence[Path], process_snapshot: tuple[set[str], int] | None,
               git_index: safety.GitIndex | None) -> dict[str, Any]:
     root = checked_path(root)
+    project = root.lstat()
     extra = [Path(item).resolve() for item in image_roots]
     for item in extra:
         if not item.is_dir():
             raise ValueError(f"image root is not a directory: {item}")
     try:
-        document = cachefile.load_cache(root)
+        document, declaration = cachefile.load_snapshot(root)
         if any(patterns.unrestricted(entry["pattern"]) for entry in document["entries"]):
             raise ValueError("unsafe root wildcard in declaration")
         matches: dict[str, list[dict[str, Any]]] = {}
@@ -565,6 +550,10 @@ def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
         "root": str(root),
         "passed": True,
         "applySupported": _HAS_DIR_FD,
+        "declarationSha256": declaration,
+        "projectIdentity": [project.st_dev, project.st_ino],
+        "policy": {"includeManual": include_manual, "allowUnverifiedOpenFiles": allow_hidden_processes,
+                   "imageRoots": sorted(set(map(str, extra)))},
         "candidates": kept,
         "skipped": skipped,
         "warnings": warnings,
@@ -848,7 +837,7 @@ def _apply_locked_plan(root: Path, plan: dict[str, Any], *, confirmed: bool,
         return plan
     now = time.gmtime()
     recorded_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", now)
-    if expected_plan_id is not None and plan.get("planId") != expected_plan_id:
+    if not expected_plan_id or plan.get("planId") != expected_plan_id:
         return {
             "schema": "fixmem.cleanup-receipt/v1",
             "recordedAt": recorded_at,
@@ -866,75 +855,82 @@ def _apply_locked_plan(root: Path, plan: dict[str, Any], *, confirmed: bool,
             "warnings": plan["warnings"],
             "freed_owned_allocated_bytes": 0,
         }
-    receipt: dict[str, Any] = {
-        "schema": "fixmem.cleanup-receipt/v1",
-        "recordedAt": recorded_at,
-        "root": str(root),
-        "planId": plan.get("planId"),
-        "dry_run": False,
-        "status": "started",
-        "passed": False,
-        "receiptWritten": False,
-        "planned": [item["path"] for item in plan["candidates"]],
-        "removed": [],
-        "failed": [],
-        "skipped": plan["skipped"],
-        "warnings": plan["warnings"],
-        "freed_owned_allocated_bytes": 0,
-    }
-    path = root / ".fixmem" / "receipts" / f"{time.strftime('%Y%m%dT%H%M%SZ', now)}-{os.getpid()}-{secrets.token_hex(8)}.json"
-    candidates = [path]
-    fallback = os.environ.get("FIXMEM_EMERGENCY_DIR")
-    if fallback:
-        candidates.append(Path(fallback).expanduser().absolute() / f"{root.name}-{path.name}")
+    return _apply_locked_group([plan], approval_id=expected_plan_id,
+                               allow_unreceipted=allow_unreceipted)[0]
 
-    def record() -> OSError | None:
-        last_error: OSError | None = None
-        for candidate in sorted(candidates, key=lambda p: str(p) != receipt.get("receipt")):
-            if any(candidate.is_relative_to(root / name) for name in receipt["planned"]):
-                last_error = OSError("receipt would be inside a cleanup target")
-                continue
-            try:
-                _write_receipt(candidate, receipt)
-                receipt["receipt"] = str(candidate)
-                receipt["receiptWritten"] = True
-                return None
-            except OSError as error:
-                last_error = error
-        receipt["receiptWritten"] = False
-        receipt["warnings"].append(f"receipt not written: {last_error}")
-        return last_error
 
-    initial_error = record()
-    if initial_error is not None and not allow_unreceipted:
-        receipt["status"] = "receipt-failed"
-        receipt["passed"] = False
-        receipt["failed"].append({"path": str(path), "error": f"receipt not written: {initial_error}"})
-        return receipt
+def _declaration_stamp(root: Path, identity: list[int]) -> bytes:
+    with pinned_directory(root) as project:
+        info = os.fstat(project)
+        if [info.st_dev, info.st_ino] != identity:
+            raise ValueError("project changed after approval")
+        return stamp(os.stat(".cache", dir_fd=project, follow_symlinks=False))
+
+
+def _apply_locked_group(plans: list[dict[str, Any]], *, approval_id: str,
+                        allow_unreceipted: bool) -> list[dict[str, Any]]:
+    """All locks and approvals are checked by the caller before any removal."""
+    targets = {Path(plan["root"]) / item["path"] for plan in plans for item in plan["candidates"]}
+    records = [CleanupReceipt(plan, approval_id, targets, _write_receipt) for plan in plans]
+    prepared = []
+    revisions = []
     try:
+        for record in records:
+            error = record.record()
+            if error is not None and not allow_unreceipted:
+                record.data.update(status="receipt-failed", passed=False)
+                record.data["failed"].append({"path": str(record.paths[0]), "error": f"receipt not written: {error}"})
+                break
+            prepared.append(record)
+        else:
+            # Editors outside fixmem need not respect our advisory locks.
+            for record, plan in zip(records, plans):
+                try:
+                    revision = _declaration_stamp(record.root, plan["projectIdentity"])
+                    if (cachefile.load_snapshot(record.root)[1] != record.data["declarationSha256"]
+                            or _declaration_stamp(record.root, plan["projectIdentity"]) != revision):
+                        raise ValueError("declaration changed after preflight")
+                    revisions.append(revision)
+                except (OSError, ValueError) as error:
+                    record.data["failed"].append({"path": ".cache", "error": str(error)})
+                    record.finish("plan-mismatch", allow_unreceipted=allow_unreceipted)
+                    break
+            else:
+                for plan, record, revision in zip(plans, records, revisions):
+                    _execute_plan(plan, record, revision, allow_unreceipted=allow_unreceipted)
+                    if not record.data["passed"]:
+                        break
+    finally:
+        for record in prepared:
+            if record.data["status"] == "started":
+                record.finish("aborted", allow_unreceipted=allow_unreceipted)
+    return [record.data for record in records if record.data["status"] != "started"]
+
+
+def _execute_plan(plan: dict[str, Any], record: CleanupReceipt, revision: bytes,
+                  *, allow_unreceipted: bool) -> None:
+    receipt = record.data
+    status = "interrupted"
+    try:
+        receipt["observedFreeBeforeBytes"] = free_bytes(record.root)
         with closing(LinkUpdates()) as updates:
             for item in plan["candidates"]:
-                error = _remove(root, item, updates)
+                if not record.begin(item["path"], allow_unreceipted=allow_unreceipted):
+                    break
+                try:
+                    if _declaration_stamp(record.root, plan["projectIdentity"]) != revision:
+                        raise ValueError("declaration changed during cleanup")
+                except (OSError, ValueError) as error:
+                    receipt["activePath"] = None
+                    receipt["failed"].append({"path": item["path"], "error": str(error)})
+                    break
+                error = _remove(record.root, item, updates)
                 if error:
                     receipt["failed"].append({"path": item["path"], "error": error})
-                else:
-                    receipt["removed"].append({**item, "removed": True})
-                    receipt["freed_owned_allocated_bytes"] += item["owned_allocated_bytes"]
-        receipt["status"] = "completed-with-errors" if receipt["failed"] else "finished"
-        receipt["passed"] = not receipt["failed"]
+                    break
+                receipt["removed"].append({**item, "removed": True})
+                receipt["activePath"] = None
+                receipt["freed_owned_allocated_bytes"] += item["owned_allocated_bytes"]
+        status = "completed-with-errors" if receipt["failed"] else "finished"
     finally:
-        if receipt["status"] not in {"finished", "completed-with-errors"}:
-            receipt["status"] = "interrupted"
-            receipt["passed"] = False
-        update_error = record()
-        if not receipt["receiptWritten"]:
-            if allow_unreceipted and update_error is not None:
-                if receipt["status"] == "finished":
-                    receipt["status"] = "finished-unreceipted"
-                    receipt["passed"] = True
-                elif receipt["status"] == "completed-with-errors":
-                    receipt["passed"] = False
-            elif update_error is not None:
-                receipt["status"] = "receipt-update-failed"
-                receipt["passed"] = False
-    return receipt
+        record.finish(status, allow_unreceipted=allow_unreceipted)

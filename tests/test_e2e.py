@@ -65,6 +65,7 @@ class CliWorkflowTests(unittest.TestCase):
             self.assertEqual(dry_payload["projects"][0]["projectRoot"], str(project))
 
             applied = self.run_cli("clean", str(workspace), "--apply", "--yes",
+                                   "--expect-plan", dry_payload["planId"],
                                    "--allow-unverified-open-files", "--json")
             self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
             applied_payload = json.loads(applied.stdout)
