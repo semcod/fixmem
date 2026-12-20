@@ -5,12 +5,13 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+import sys
 import time
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import index_store, observe, profiles
+from . import fileio, index_store, observe, profiles
 from .budget import ScanBudget
 from .fileio import checked_path, pinned_directory
 from .index_state import check_sidecars, regular_state as _regular_state
@@ -32,7 +33,7 @@ def _writer(path: Path):
     with pinned_directory(path.parent, create=True) as parent:
         # Keep parent resolution fixed across lock and SQLite setup on Linux.
         anchor = Path(f"/proc/self/fd/{parent}")
-        base = anchor if anchor.is_dir() else path.parent
+        base = anchor if sys.platform == "linux" and anchor.is_dir() else path.parent
         with _locked_database(base / path.name, manage_ignore=path.parent.name == ".fixmem") as connection:
             yield connection
 
@@ -121,10 +122,10 @@ def _next_generation(connection: sqlite3.Connection, root: str) -> int:
 
 
 def _kind(info: os.stat_result) -> str:
+    if fileio.linked(info):
+        return "symlink"
     if stat.S_ISDIR(info.st_mode):
         return "directory"
-    if stat.S_ISLNK(info.st_mode):
-        return "symlink"
     if stat.S_ISREG(info.st_mode):
         return "file"
     return "other"
@@ -132,7 +133,7 @@ def _kind(info: os.stat_result) -> str:
 
 def _signature(info: os.stat_result, mount_id: int | None) -> tuple:
     return (_kind(info), info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino,
-            info.st_blocks, info.st_ctime_ns, info.st_nlink, mount_id)
+            getattr(info, "st_blocks", None), info.st_ctime_ns, info.st_nlink, mount_id)
 
 
 def signature(info: os.stat_result, path: Path, mounts: dict[str, int]) -> tuple:
@@ -172,10 +173,8 @@ def _read_error(error: Exception, directory: str) -> str:
 
 @contextmanager
 def _directory_entries(path: Path):
-    with pinned_directory(path) as fd:
-        opened = directory_signature(os.fstat(fd))
-        with os.scandir(fd) as entries:
-            yield opened, entries
+    with fileio.listing(path) as (info, entries):
+        yield directory_signature(info), entries
 
 
 def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
@@ -206,7 +205,7 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
                 continue
             if stopped:
                 break
-            info = entry.stat(follow_symlinks=False)
+            info = fileio.entry_metadata(entry)
             if budget.remaining is not None:
                 budget.remaining -= 1
             details = _signature(info, mounts.get(prefix + entry.name, mount_id))

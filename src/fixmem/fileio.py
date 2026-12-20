@@ -14,6 +14,9 @@ PINNED_READS = (
     hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.scandir in os.supports_fd
     and all(function in os.supports_dir_fd for function in (os.open, os.stat))
 )
+PINNED_REMOVAL = PINNED_READS and all(
+    function in os.supports_dir_fd for function in (os.mkdir, os.unlink, os.rmdir)
+)
 
 
 def linked(info: os.stat_result) -> bool:
@@ -172,6 +175,32 @@ def pinned_directory(path, parent=None, *, create=False):
         yield fd
     finally:
         os.close(fd)
+
+
+@contextmanager
+def listing(directory: Path):
+    """Open a read-only listing, returning the identity used to start the scan."""
+    if PINNED_READS:
+        with pinned_directory(directory) as fd, os.scandir(fd) as entries:
+            yield os.fstat(fd), entries
+    else:
+        # A private scan can recheck names before and after a listing. This
+        # fallback is never an anchor for creating, moving or removing data.
+        try:
+            path = checked_path(directory)
+        except ValueError as error:
+            raise OSError(str(error)) from error
+        info = path.lstat()
+        if linked(info) or not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError(str(path))
+        with os.scandir(path) as entries:
+            yield info, entries
+        try:
+            current = checked_path(path).lstat()
+        except ValueError as error:
+            raise OSError(str(error)) from error
+        if linked(current) or not os.path.samestat(info, current):
+            raise OSError(f"directory changed during listing: {path}")
 
 
 def directory_entries(directory: Path) -> Generator[tuple[str, bool, bool], None, None]:

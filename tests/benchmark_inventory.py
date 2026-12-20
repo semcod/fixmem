@@ -6,7 +6,6 @@ import argparse
 import json
 import math
 import os
-import resource
 import sys
 import tempfile
 import time
@@ -17,7 +16,15 @@ from fixmem import (
     InventoryWatch, accounting, analyze_project, audit_project, benchmark_index, build_inventory_index, discover_projects,
     open_inventory, write_cache,
 )
+from fixmem.benchmark import peak_rss_bytes, require_backend
 from fixmem.budget import ScanBudget, storage_bytes
+
+
+def peak_kibibytes() -> int:
+    peak = peak_rss_bytes()
+    if peak is None:
+        raise RuntimeError("peak resident memory is unavailable on this system")
+    return (peak + 1023) // 1024
 
 
 def record(label, scan, **kwargs):
@@ -25,14 +32,13 @@ def record(label, scan, **kwargs):
     initial = storage_bytes()
     report = scan(**kwargs)
     io = storage_bytes()
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     row = {name: report.get(name) for name in (
         "complete", "stoppedReason", "scanned", "added", "removed", "changed",
         "reused", "rootEntries", "incremental", "watchFallback", "generation",
     )}
     row.update(phase=label, elapsed=round(time.monotonic() - started, 6),
                cpu=report["resources"]["cpuSeconds"],
-               peakKiB=peak // 1024 if sys.platform == "darwin" else peak,
+               peakKiB=peak_kibibytes(),
                databaseBytes=Path(report["database"]).stat().st_size,
                ioBytes=io - initial if initial is not None and io is not None else None)
     print(json.dumps(row, sort_keys=True), flush=True)
@@ -48,8 +54,7 @@ def measure_usage(root: Path, directories: int, expected: int, report: dict, mem
         for label, inventory in (("indexed-usage", indexed), ("live-usage", None)):
             start = time.monotonic()
             figures = accounting.measure({root: paths}, inventory=inventory)
-            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            peak_kib = peak // 1024 if sys.platform == "darwin" else peak
+            peak_kib = peak_kibibytes()
             print(json.dumps({"phase": label, "elapsed": round(time.monotonic() - start, 6),
                               "peakKiB": peak_kib, **figures.total.report()}, sort_keys=True), flush=True)
             if (figures.total.files != expected or figures.total.logical_bytes != 10
@@ -63,8 +68,7 @@ def measure_audit(root: Path, expected: int, report: dict, memory_mib: int) -> N
     with open_inventory(report, budget=budget) as inventory:
         summary = audit_project(root, inventory=inventory)
     elapsed = time.monotonic() - started
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    peak_kib = peak // 1024 if sys.platform == "darwin" else peak
+    peak_kib = peak_kibibytes()
     check, = summary["declarationChecks"]
     print(json.dumps({"phase": "indexed-audit", "elapsed": round(elapsed, 6), "peakKiB": peak_kib,
                       "matches": check["matches"], "invalid": check["invalidCount"],
@@ -78,8 +82,7 @@ def measure_audit(root: Path, expected: int, report: dict, memory_mib: int) -> N
     ):
         started = time.monotonic()
         passed = call()
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        peak_kib = peak // 1024 if sys.platform == "darwin" else peak
+        peak_kib = peak_kibibytes()
         print(json.dumps({"phase": label, "elapsed": round(time.monotonic() - started, 6),
                           "peakKiB": peak_kib, "passed": passed}, sort_keys=True), flush=True)
         if not passed or peak_kib > memory_mib * 1024:
@@ -191,6 +194,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.files < 2 or args.width < 2 or args.memory_mib < 1:
         parser.error("need at least two files, width two and a positive memory limit")
+    try:
+        require_backend()
+        peak_kibibytes()
+    except (ValueError, RuntimeError) as error:
+        parser.error(str(error))
+    if args.require_events and sys.platform != "linux":
+        parser.error("--require-events needs Linux inotify")
     with tempfile.TemporaryDirectory(dir=args.directory.resolve(strict=True), prefix="fixmem-benchmark-") as folder:
         parent = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -201,8 +211,7 @@ if __name__ == "__main__":
                 _release_fixture(parent, args.files, args.width)
             finally:
                 os.close(parent)
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    peak_kib = peak // 1024 if sys.platform == "darwin" else peak
+    peak_kib = peak_kibibytes()
     print(json.dumps({"phase": "after-fixture", "peakKiB": peak_kib}, sort_keys=True), flush=True)
     if peak_kib > args.memory_mib * 1024:
         raise RuntimeError("benchmark exceeded the memory goal including teardown")

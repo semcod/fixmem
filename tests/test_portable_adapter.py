@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -15,7 +15,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from fixmem import audit, cachefile, diagnostics, fileio, index, observe, safety, storage  # noqa: E402
+from fixmem import InventoryWatch, audit, cachefile, diagnostics, fileio, index, observe, safety, storage  # noqa: E402
 
 
 class PortableAdapterTests(unittest.TestCase):
@@ -82,14 +82,68 @@ class PortableAdapterTests(unittest.TestCase):
                 return info
             return SimpleNamespace(st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
                                    **{key: getattr(info, key) for key in
-                                      ("st_mode", "st_size", "st_ino", "st_mtime_ns", "st_dev")})
+                                      ("st_mode", "st_size", "st_ino", "st_mtime_ns", "st_dev", "st_ctime_ns",
+                                       "st_nlink")})
 
-        with mock.patch.object(fileio, "entry_metadata", side_effect=reparse):
+        with mock.patch.object(fileio, "entry_metadata", side_effect=reparse), \
+                mock.patch.object(fileio, "PINNED_READS", False):
             entries, truncated, errors = observe.snapshot(self.root)
+            with InventoryWatch(self.root, _private=True) as session:
+                report = session.refresh()
+                self.assertTrue(report["complete"], report)
+                self.assertEqual(list(session.temporary.execute("SELECT path,kind FROM entries")),
+                                 [(alias.name, "symlink")])
         self.assertFalse(errors or truncated)
         self.assertEqual(list(entries), [alias.name])
         self.assertEqual(entries[alias.name]["kind"], "symlink")
         self.assertEqual(observe.classify_created(list(entries), entries, self.root), [])
+
+    def test_private_observation_works_without_permission_to_write_an_index(self):
+        output = self.root / "build"
+        output.mkdir()
+        (output / "keep").write_bytes(b"untouched")
+        with mock.patch.object(fileio, "PINNED_READS", False):
+            with self.assertRaisesRegex(ValueError, "directory descriptors"):
+                index.build_index(self.root)
+            with InventoryWatch(self.root, _private=True) as session:
+                before = session.refresh()
+                (output / "new").write_bytes(b"abc")
+                after = session.refresh(capture_changes=True)
+                self.assertTrue(before["complete"] and after["complete"], (before, after))
+                self.assertIsNone(after["database"])
+                self.assertEqual(after["changes"]["created"], {"build/new": "file"})
+                self.assertFalse(after["incremental"])
+                paused = session.refresh(max_files=1, capture_changes=True)
+                self.assertFalse(paused["complete"])
+                self.assertEqual(paused["stoppedReason"], "max-files")
+                self.assertIsNone(paused.get("changes"))
+                self.assertEqual(paused["rootEntries"], after["rootEntries"])
+            self.assertFalse((self.root / ".fixmem").exists())
+            self.assertEqual((output / "keep").read_bytes(), b"untouched")
+
+    def test_path_only_observer_rejects_directory_replacement_during_listing(self):
+        child = self.root / "child"
+        child.mkdir()
+        (child / "old").touch()
+        original = os.scandir
+
+        @contextmanager
+        def move(path):
+            with original(path) as entries:
+                yield entries
+            # Windows may lock the directory until the iterator closes.
+            if path == child:
+                child.rename(self.root / "original")
+                child.mkdir()
+                (child / "private").write_bytes(b"untouched")
+
+        with mock.patch.object(fileio, "PINNED_READS", False), \
+                mock.patch.object(os, "scandir", side_effect=move):
+            rows, _, errors = observe.snapshot(self.root)
+        self.assertTrue(errors)
+        self.assertNotIn("child/private", rows)
+        self.assertTrue((self.root / "original/old").exists())
+        self.assertEqual((child / "private").read_bytes(), b"untouched")
 
     def test_path_only_cleanup_cannot_safely_remove_a_tree(self):
         outside = self.root / "outside"

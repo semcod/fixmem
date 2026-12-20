@@ -7,26 +7,17 @@ import os
 import stat
 import subprocess
 import time
-from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Sequence
 
 from . import audit, command_budget, correlation, fileio, profiles, safety
 from .budget import checkpoint
 from .fileio import checked_path
+from .memory import resident_bytes as rss_bytes
 from .patterns import suggestion
 
 OBSERVE_SKIP = {".git", ".hg", ".svn", ".fixmem", ".subactor", ".worktrees"}
 DEFAULT_MAX_FILES = 200_000
-
-
-def rss_bytes() -> int:
-    """Return current resident set size in bytes when the OS exposes it."""
-    try:
-        pages = int(Path("/proc/self/statm").read_text(encoding="ascii").split()[1])
-        return pages * os.sysconf("SC_PAGE_SIZE")
-    except (OSError, ValueError, IndexError):
-        return 0
 
 
 def budget_stop(*, max_files: int | None = None, count: int = 0,
@@ -36,8 +27,12 @@ def budget_stop(*, max_files: int | None = None, count: int = 0,
         return "max-files"
     if deadline is not None and time.monotonic() >= deadline:
         return "max-seconds"
-    if max_memory_mb is not None and rss_bytes() > max_memory_mb * 1024 * 1024:
-        return "max-memory"
+    if max_memory_mb is not None:
+        rss = rss_bytes()
+        if rss <= 0:
+            return "memory-unavailable"
+        if rss >= max_memory_mb * 1024 * 1024:
+            return "max-memory"
     return None
 
 
@@ -58,51 +53,43 @@ def snapshot_detail(root: Path, *, max_files: int | None = DEFAULT_MAX_FILES,
         if stopped_reason:
             break
         current, expected = stack.pop()
-        with ExitStack() as opened:
-            try:
-                if fileio.PINNED_READS:
-                    directory = opened.enter_context(fileio.pinned_directory(current))
-                    actual = os.fstat(directory)
-                else:
-                    directory = checked_path(current)
-                    actual = directory.lstat()
+        try:
+            with fileio.listing(current) as (actual, iterator):
                 if fileio.linked(actual) or not os.path.samestat(expected, actual):
                     raise OSError(f"directory changed during snapshot: {current}")
-                iterator = opened.enter_context(os.scandir(directory))
-            except (OSError, ValueError) as error:
-                errors.append(str(error))
-                continue
-            for entry in iterator:
-                stopped_reason = budget_stop(max_files=max_files, count=len(entries),
-                                             deadline=deadline, max_memory_mb=max_memory_mb)
-                if stopped_reason:
-                    break
-                path = current / entry.name
-                relative = path.relative_to(root).as_posix()
-                try:
-                    info = fileio.entry_metadata(entry)
-                except OSError as error:
-                    errors.append(str(error))
-                    continue
-                if fileio.linked(info):
-                    kind = "symlink"
-                elif stat.S_ISDIR(info.st_mode):
-                    if entry.name in OBSERVE_SKIP:
+                for entry in iterator:
+                    stopped_reason = budget_stop(max_files=max_files, count=len(entries),
+                                                 deadline=deadline, max_memory_mb=max_memory_mb)
+                    if stopped_reason:
+                        break
+                    path = current / entry.name
+                    relative = path.relative_to(root).as_posix()
+                    try:
+                        info = fileio.entry_metadata(entry)
+                    except OSError as error:
+                        errors.append(str(error))
                         continue
-                    kind = "directory"
-                elif stat.S_ISREG(info.st_mode):
-                    kind = "file"
-                else:
-                    kind = "other"
-                entries[relative] = {
-                    "kind": kind,
-                    "size": info.st_size,
-                    "mtimeNs": info.st_mtime_ns,
-                    "ino": info.st_ino,
-                    "dev": info.st_dev,
-                }
-                if kind == "directory":
-                    stack.append((path, info))
+                    if fileio.linked(info):
+                        kind = "symlink"
+                    elif stat.S_ISDIR(info.st_mode):
+                        if entry.name in OBSERVE_SKIP:
+                            continue
+                        kind = "directory"
+                    elif stat.S_ISREG(info.st_mode):
+                        kind = "file"
+                    else:
+                        kind = "other"
+                    entries[relative] = {
+                        "kind": kind,
+                        "size": info.st_size,
+                        "mtimeNs": info.st_mtime_ns,
+                        "ino": info.st_ino,
+                        "dev": info.st_dev,
+                    }
+                    if kind == "directory":
+                        stack.append((path, info))
+        except (OSError, ValueError) as error:
+            errors.append(str(error))
     return entries, stopped_reason is not None, errors, stopped_reason
 
 

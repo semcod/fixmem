@@ -12,34 +12,22 @@ import sys
 import time
 from pathlib import Path
 
+from . import fileio
 from .budget import ScanBudget, storage_bytes
 from .fileio import checked_path, pinned_directory
+from .memory import normalize_peak as normalize_peak, peak_rss_bytes
 
 
-def normalize_peak(value: int, system: str) -> int | None:
-    if value <= 0:
-        return None
-    if system == "darwin":
-        return value
-    if system.startswith(("linux", "freebsd")):
-        return value * 1024
-    return None
-
-
-def peak_rss_bytes() -> int | None:
-    """On Linux use the high-water mark since exec, independent of the launcher."""
-    if sys.platform == "linux":
-        try:
-            for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
-                if line.startswith("VmHWM:"):
-                    return normalize_peak(int(line.split()[1]), sys.platform)
-        except (OSError, ValueError, IndexError):
-            pass
+def require_backend() -> None:
+    """Reject unsupported benchmark writes before any state is created."""
+    if not fileio.PINNED_READS or not fileio.PINNED_REMOVAL:
+        raise ValueError("benchmark requires no-follow directory descriptors and descriptor-relative removal")
     try:
-        import resource
-        return normalize_peak(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, sys.platform)
-    except (ImportError, OSError):
-        return None
+        from fcntl import flock
+    except ImportError as error:
+        raise ValueError("benchmark requires advisory file locks") from error
+    if not callable(flock):
+        raise ValueError("benchmark requires advisory file locks")
 
 
 def worker() -> None:
@@ -117,6 +105,7 @@ def _release(state: int, name: str, directory: int) -> None:
 
 def measure(root: Path, **limits) -> dict:
     ScanBudget(**limits)  # Reject invalid budgets before allocating state.
+    require_backend()
     root = checked_path(root)
     if not root.is_dir():
         raise ValueError(f"unsafe benchmark root: {root}")

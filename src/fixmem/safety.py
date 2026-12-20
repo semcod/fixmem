@@ -9,6 +9,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import time
 from bisect import bisect_left
 from functools import cached_property
@@ -498,7 +499,7 @@ def _restricted_proc() -> bool:
 
 def open_paths() -> tuple[set[str], int]:
     """Return paths held by processes and the number of processes not visible to us."""
-    if not PROC_PATH.is_dir():
+    if sys.platform != "linux" or not PROC_PATH.is_dir():
         return _open_paths_lsof()
     result: set[str] = set()
     hidden = int(_restricted_proc())

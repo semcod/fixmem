@@ -42,6 +42,8 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Allow private observation to compare full listings without enabling persistent index writes on path-only systems. Measure the Windows working set and use a conservative peak for macOS scan budgets.
+- Refuse unsupported benchmark writes before creating a fixture. The opt-in driver uses the same RSS units as the worker processes.
 - Read Windows file identities with a direct metadata lookup so a regular child stays on the correct volume. Treat reparse points as links in snapshots.
 - Protect open names escaped by `lsof` and report ambiguous results as incomplete. Anchor the fallback cleanup lock to the checked directory.
 - Exclude paths below bind mounts, recheck moved parent directories and refuse removal on systems with only path-based operations.

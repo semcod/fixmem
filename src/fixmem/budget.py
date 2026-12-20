@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -43,6 +44,8 @@ def checkpoint() -> None:
 
 def storage_bytes() -> int | None:
     """Linux process storage accounting, excluding cached reads and character I/O."""
+    if sys.platform != "linux":
+        return None
     try:
         counters = dict(line.split(": ", 1) for line in
                         Path("/proc/self/io").read_text(encoding="ascii").splitlines())

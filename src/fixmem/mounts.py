@@ -11,6 +11,8 @@ from pathlib import Path
 def snapshot() -> dict[str, int]:
     """Linux mount namespace snapshot, including bind mounts on the same device."""
     result = {}
+    if sys.platform != "linux":
+        return result
     try:
         with open("/proc/self/mountinfo", "rb") as stream:
             for line in stream:

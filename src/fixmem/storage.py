@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import accounting, cachefile, compose, mounts, patterns, safety, xdg
-from .fileio import atomic_write, checked_path, directory_entries, linked, pinned_directory
+from .fileio import PINNED_REMOVAL, atomic_write, checked_path, directory_entries, linked, pinned_directory
 from .inventory import Inventory
 from .receipts import CleanupReceipt, free_bytes
 from .removal import CheckedTree, LinkUpdates, stamp
@@ -728,12 +728,7 @@ def _empty_directory_fd(descriptor: int, manifest: CheckedTree, relative: str = 
     return None
 
 
-_HAS_DIR_FD = (
-    hasattr(os, "supports_dir_fd")
-    and all(function in os.supports_dir_fd for function in (os.open, os.stat, os.unlink, os.rmdir))
-    and os.scandir in os.supports_fd
-    and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
-)
+_HAS_DIR_FD = PINNED_REMOVAL
 
 
 def _remove_fd(root: Path, relative: str, current: os.stat_result, manifest: CheckedTree) -> str | None:

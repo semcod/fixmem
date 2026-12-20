@@ -109,6 +109,10 @@ in bytes, and available I/O counters. A cold stop suppresses the warm run.
 Successful completion requires a stable inventory, valid measurements and
 confirmed removal of the private directory. If cleanup fails, inspect
 `remainingDirectory` and `cleanupError`. No project cleanup plan is run.
+Both `bench` and the opt-in inventory benchmark check for directory
+descriptors, descriptor-relative removal and advisory locks before
+creating files. A system without these capabilities cannot measure
+the shared database safely and returns an error.
 
 `fixmem analyze PATH --json` reports source locations for filesystem operations.
 It reads Python ASTs, including assignments, pathlib expressions, simple
@@ -169,6 +173,13 @@ from confirmed creations, modifications and deletions. If either inventory
 is incomplete the diff is withheld. Per-scan limits include `--max-files`,
 `--max-seconds` and `--max-memory-mb`. These can stop a snapshot while
 still running the trusted command and returning its exit code.
+
+Private observation can compare two full listings on systems without
+inotify or directory descriptors. It rechecks directory identities and
+does not follow reparse points. It does not enable persistent indexing
+or removal on those systems. The scan memory limit uses current RSS on
+Linux, the process working set on Windows and a conservative peak on
+macOS. An unavailable measurement stops a limited scan.
 
 Use `--operation-timeout 30s` on `observe` or `repro` to include setup,
 execution, scans, verification and optional export. The existing `--timeout`
@@ -619,8 +630,8 @@ to be open still stay protected.
 Read-only matching and measurement have path-based fallbacks. On Windows,
 fixmem reads file identities directly and excludes directory reparse points
 from traversal. If allocated block counts are unavailable, fixmem reports
-logical bytes and
-credits zero bytes toward a free-space goal. Declaration updates, indexing
+logical bytes and credits zero bytes toward a free-space goal.
+Declaration updates, persistent indexing
 and protected receipts require the corresponding directory descriptors or
 file locks. Removal requires descriptor-relative traversal and deletion.
 Where these are unavailable the plan reports `applySupported: false`

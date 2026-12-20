@@ -11,8 +11,9 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, Iterator
 
+from . import fileio
 from .budget import BudgetExceeded, ScanBudget, report_limits
-from .fileio import PINNED_READS, checked_path, open_regular, pinned_directory
+from .fileio import checked_path, open_regular, pinned_directory
 from .index_state import check_sidecars, regular_state
 
 SCHEMA_VERSION = "7"
@@ -29,15 +30,18 @@ def directory_signature(info: os.stat_result) -> str:
 def directory_stamp(path: Path) -> str:
     # lstat alone follows aliases in earlier components. This also runs
     # before resuming a checkpoint supplied on disk.
-    if PINNED_READS:
+    if fileio.PINNED_READS:
         try:
             with pinned_directory(path) as folder:
                 info = os.fstat(folder)
         except ValueError as error:
             raise NotADirectoryError(str(path)) from error
     else:
-        info = checked_path(path).lstat()
-    if not stat.S_ISDIR(info.st_mode):
+        try:
+            info = checked_path(path).lstat()
+        except ValueError as error:
+            raise NotADirectoryError(str(path)) from error
+    if fileio.linked(info) or not stat.S_ISDIR(info.st_mode):
         raise NotADirectoryError(str(path))
     return directory_signature(info)
 
