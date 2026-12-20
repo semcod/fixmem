@@ -8,7 +8,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import audit, cachefile, compose, correlation, profiles, provenance, safety, storage, storage_rules, xdg
+from . import (
+    accounting, audit, cachefile, compose, correlation, patterns, profiles, provenance, safety, storage,
+    storage_rules, xdg,
+)
 from .fileio import checked_path, linked
 from .inventory import Inventory
 
@@ -174,6 +177,51 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
     }
 
 
+def _explain_rules(root: Path, relative: str, document: dict[str, Any] | None, inventory: Inventory | None,
+                   blocked: list[str], *, regular: bool) -> tuple[list[dict[str, Any]], str, str]:
+    """Keep actual target hits and policy decisions, never a project-sized match list."""
+    if document is None:
+        return [], "none", "unverified"
+    entries = document["entries"]
+    names = [entry["pattern"] for entry in entries]
+    if any(patterns.unrestricted(name) for name in names):
+        blocked.append("unsafe-root-wildcard")
+    matching = []
+    full = False
+    partial = any(patterns.has_literal_parent(name, relative) for name in names)
+    visibility = "unverified"
+    checks = None
+    if regular and relative != "." and any(patterns.matches(name, relative) for name in names):
+        opened, hidden = safety.open_paths()
+        visibility = "incomplete" if hidden else "complete"
+        if hidden:
+            blocked.append("open-files-unverified")
+        checks = storage.CandidateChecks(root, opened)
+    skipped_child = False
+    for name, exists, is_link, numbers in patterns.grouped(root, names, inventory, focus=relative):
+        rules = [entries[number] for number in sorted(numbers)]
+        valid = []
+        if exists and not is_link:
+            valid = [entry for entry in rules if cachefile.kinds_match(root / name, [entry])]
+        if name == relative:
+            matching = valid
+            full |= bool(valid)
+            if checks is not None:
+                reason, _ = checks.check(name, rules)
+                if reason:
+                    blocked.append(reason)
+        elif relative.startswith(name + "/"):
+            full |= bool(valid)
+        elif relative == "." or name.startswith(relative + "/"):
+            partial |= bool(valid)
+            if checks is not None and not skipped_child:
+                reason, _ = checks.check(name, rules)
+                skipped_child = bool(reason)
+    if skipped_child:
+        blocked.append("contains-skipped-path")
+    return matching, "full" if full else "partial" if partial else "none", visibility
+
+
 def explain_path(path: Path, *, inventory: Inventory | None = None,
                  evidence_reports: correlation.Reports = (),
                  profile_rules: profiles.Rules = ()) -> dict[str, Any]:
@@ -185,9 +233,12 @@ def explain_path(path: Path, *, inventory: Inventory | None = None,
                 "projectRoot": None, "relativePath": None, "cacheFile": None, "declared": False,
                 "matchingEntries": [], "coverage": "none", "discovered": [],
                 "classification": classification,
-                "safety": {"blocked": True, "reasons": ["symlink-ancestor"]},
+                "safety": {"blocked": True, "reasons": ["symlink-ancestor"], "processVisibility": "unverified"},
                 "usage": None, "removableByClean": False, "read_only": True}
-    root = find_project_root(target.parent if target.is_symlink() else target,
+    is_link = classification.get("kind") == "symlink"
+    regular = bool(classification.get("exists")) and not is_link and classification.get("kind") != "special"
+    target = Path(os.path.normpath(target))
+    root = find_project_root(target.parent if is_link else target,
                              boundary=inventory.root if inventory else None)
     if target == root:
         relative = "."
@@ -200,56 +251,41 @@ def explain_path(path: Path, *, inventory: Inventory | None = None,
     cache_file = root / ".cache"
     validation = cachefile.validate_path(root)
     document = cachefile.load_cache(root) if validation["passed"] else None
-    matches = cachefile.match_entries(root, document, inventory=inventory) if document else []
-    matches = [item for item in matches if audit.valid_match(root, item)]
-    matching = [item["entry"] for item in matches if item["path"] == relative]
-    coverage = audit.declaration_coverage(
-        relative, {item["path"] for item in matches},
-        [entry["pattern"] for entry in document["entries"]] if document else [],
-    )
-    discovered = []
-    try:
-        for candidate in audit.discover_cache_candidates(root, inventory=inventory,
-                                                         evidence_reports=evidence_reports, profile_rules=profile_rules):
-            candidate_path = candidate["path"]
-            if (candidate_path == relative or relative.startswith(candidate_path.rstrip("/") + "/")
-                    or candidate_path.startswith(relative.rstrip("/") + "/")):
-                discovered.append(candidate)
-    except OSError:
-        pass
     blocked: list[str] = []
-    if target.is_symlink():
+    matching, coverage, visibility = _explain_rules(root, relative, document, inventory, blocked, regular=regular)
+    discovered = []
+    if is_link:
         blocked.append("symlink")
-    elif target.exists():
-        if relative != "." and safety.is_protected_path(relative):
-            blocked.append("protected-path")
-        if xdg.is_durable_path(target):
-            blocked.append("xdg-durable")
-        if relative != ".":
-            try:
-                if safety.GitIndex().tracks(target):
-                    blocked.append("git-tracked")
-            except OSError:
-                blocked.append("git-tracked-unknown")
-        if target.is_file() and safety._is_database(str(target)):
-            blocked.append("database-file")
+    elif regular:
         try:
-            content = safety.content_problem(target, allow_databases=False)
-            if content and content not in blocked:
-                blocked.append(content)
+            discovered = audit.discover_cache_candidates(
+                root, inventory=inventory, evidence_reports=evidence_reports,
+                profile_rules=profile_rules, focus=relative,
+            )
         except OSError:
-            blocked.append("unreadable-content")
-        try:
+            blocked.append("discovery-incomplete")
+        if not matching:
+            if relative != "." and safety.is_protected_path(relative):
+                blocked.append("protected-path")
+            if xdg.is_durable_path(target):
+                blocked.append("xdg-durable")
+            if relative != "." and safety.GitIndex().tracks(target):
+                blocked.append("git-tracked")
+            content = safety.content_problem(target)
+            if content:
+                blocked.append(content)
             disk = safety.DiskImages(root).problem(target)
             if disk:
                 blocked.append(disk)
-        except OSError:
-            blocked.append("disk-image-unverified")
     usage = None
-    if not target.is_symlink() and target.exists():
-        usage = inventory.measure(target) if inventory is not None else None
-        if usage is None:
-            usage = storage.measure_path(target)
+    if regular:
+        fields = accounting.Usage().report()
+        if fields.keys() <= classification.keys():
+            usage = {key: classification[key] for key in fields}
+        else:
+            usage = inventory.measure(target) if inventory is not None else None
+            if usage is None:
+                usage = storage.measure_path(target)
     if classification.get("reason") in {"compose-bind", "compose-unverified", "retained-declaration",
                                          "invalid-declaration"}:
         blocked.append(classification["reason"])
@@ -259,10 +295,6 @@ def explain_path(path: Path, *, inventory: Inventory | None = None,
         retention = cachefile.retention_reason(root, relative, include_manual=False)
         if retention:
             blocked.append(retention)
-        if any(item["path"].startswith(relative + "/") and
-               (item["entry"]["disposition"] not in {"generated", "temporary"} or
-                item["entry"]["cleanup"] == "manual") for item in matches):
-            blocked.append("contains-skipped-path")
     declared = bool(matching)
     return {
         "schema": "fixmem.path-explanation/v1",
@@ -276,11 +308,10 @@ def explain_path(path: Path, *, inventory: Inventory | None = None,
         "coverage": coverage,
         "discovered": discovered,
         "classification": classification,
-        "safety": {"blocked": bool(blocked), "reasons": sorted(set(blocked))},
+        "safety": {"blocked": bool(blocked), "reasons": sorted(set(blocked)),
+                   "processVisibility": visibility},
         "usage": usage,
-        "removableByClean": declared and not blocked and bool(matching) and all(
-            entry["disposition"] in {"temporary", "generated"} for entry in matching
-        ),
+        "removableByClean": declared and not blocked and visibility == "complete",
         "read_only": True,
     }
 

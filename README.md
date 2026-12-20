@@ -353,6 +353,13 @@ When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projec
 
 `classify`, `explain`, `cache coverage` and `cache verify` are read-only diagnostics; they never delete or modify project data.
 
+`explain` checks matching rules on the target, its ancestors and its subtree.
+`safety.processVisibility` distinguishes a complete or incomplete live process
+check from an unverified path. `removableByClean` refers to eligibility under
+the default policy at inspection time. It does not grant permission, predict
+future state or replace the full project plan. Unrestricted patterns such
+as `?*`, `**/*?` and `*/*` block planning as well as `*` and `**/*`.
+
 `fixmem clean` is a dry-run by default and `--dry-run`/`--apply` are mutually exclusive. `--apply` requires `--yes` and resolves only paths matched by `.cache` entries with `temporary` or `generated` disposition. A path stays, with the reason listed under `skipped`, when:
 
 - `manual-review`: the entry says `cleanup: manual`; add `--include-manual` after reviewing the dry run;

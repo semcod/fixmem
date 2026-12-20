@@ -11,7 +11,7 @@ from typing import Any
 
 from . import accounting, cachefile, compose, correlation, profiles, provenance, safety, storage
 from .fileio import checked_path, linked as is_linked, regular_header, walk_live
-from .patterns import grouped, has_literal_parent, matches, suggestion
+from .patterns import grouped, has_literal_parent, matches, related as related_path, suggestion, unrestricted
 from .inventory import Inventory
 from .profiles import KNOWN_DIRS as KNOWN_DIRS, KNOWN_FILES as KNOWN_FILES, SPECIAL_PATHS as SPECIAL_PATHS
 
@@ -53,16 +53,42 @@ def _configured(relative: str, kind: str) -> dict[str, Any]:
 def discover_cache_candidates(root: Path, *, include_hidden: bool = True,
                               inventory: Inventory | None = None,
                               evidence_reports: correlation.Reports = (),
-                              profile_rules: profiles.Rules = ()) -> list[dict[str, Any]]:
+                              profile_rules: profiles.Rules = (), focus: str | None = None) -> list[dict[str, Any]]:
     """Walk a project and attach current evidence without approving removal."""
     root = Path(root).resolve()
     related = correlation.correlate(root, evidence_reports, inventory=inventory)
-    return _discover(root, include_hidden, inventory, related, profile_rules)
+    return _discover(root, include_hidden, inventory, related, profile_rules, focus=focus)
+
+
+def _discovery_tree(root: Path, inventory: Inventory | None, focus: str | None):
+    """Offer the path to one target for pruning, then enumerate its subtree."""
+    current = root
+    if focus is not None:
+        target = Path(focus)
+        if target.is_absolute() or ".." in target.parts:
+            raise ValueError("focus must stay inside the project")
+        for name in target.parts:
+            path = current / name
+            try:
+                info = path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                return
+            if is_linked(info):
+                return
+            if not stat.S_ISDIR(info.st_mode):
+                yield current, [], [name]
+                return
+            descend = [name]
+            yield current, descend, []
+            if not descend:
+                return
+            current = path
+    yield from inventory.walk(current) if inventory is not None else walk_live(current)
 
 
 def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
               related: correlation.Correlation, profile_rules: profiles.Rules,
-              nested_roots: frozenset[Path] = frozenset()) -> list[dict[str, Any]]:
+              nested_roots: frozenset[Path] = frozenset(), *, focus: str | None = None) -> list[dict[str, Any]]:
     hints = provenance.producers(root)
     candidates: list[dict[str, Any]] = []
     ancestors = {parent.as_posix() for name in related.paths for parent in Path(name).parents}
@@ -91,7 +117,7 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
             return False
         return True
 
-    tree = inventory.walk(root) if inventory is not None else walk_live(root)
+    tree = _discovery_tree(root, inventory, focus)
     for current, dirs, files in tree:
         current_path = Path(current)
         parent = current_path.relative_to(root).as_posix()
@@ -129,6 +155,8 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
             continue
         unique[item["path"]] = item
     for name in sorted(related.paths):
+        if focus != "." and not related_path(name, focus):
+            continue
         if name in unique or any(p.as_posix() in boundaries for p in (Path(name), *Path(name).parents)):
             continue
         if not include_hidden and any(part.startswith(".") for part in Path(name).parts):
@@ -177,10 +205,10 @@ def dangerous_rules(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         pattern = entry.get("pattern", "")
         reason = risky_exact.get(pattern)
         if reason is None:
-            if pattern.endswith("/*") and pattern.count("/") == 1 and pattern != "**/*":
+            if unrestricted(pattern):
+                reason = "Unrestricted wildcard can match source, secrets and protected data"
+            elif pattern.endswith("/*") and pattern.count("/") == 1:
                 reason = "Top-level wildcard treats every child as disposable"
-            elif pattern in {"**/*", "**"}:
-                reason = "Recursive wildcard treats all descendants as disposable"
         if reason:
             findings.append({
                 "pattern": pattern,
@@ -227,13 +255,10 @@ def review_reason(candidate: dict[str, Any]) -> str | None:
 
 def valid_match(root: Path, match: dict[str, Any]) -> bool:
     path = root / match["path"]
-    kind = match["entry"]["kind"]
     try:
-        if match["is_symlink"] or path.resolve(strict=True) != path:
-            return False
-        return ((kind in {"directory", "any"} and path.is_dir()) or
-                (kind in {"file", "any"} and path.is_file()))
-    except (OSError, RuntimeError):
+        return (not match["is_symlink"] and checked_path(path) == path
+                and cachefile.kinds_match(path, [match["entry"]]))
+    except (OSError, ValueError):
         return False
 
 

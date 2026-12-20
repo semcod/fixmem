@@ -24,6 +24,7 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Explain individual paths with the same live policy checks as cleanup, including open files, verified run results and skipped descendants. Refuse equivalent unrestricted wildcard spellings.
 - Escape literal filenames in audit, reconcile and observe suggestions. Keep unrepresentable names out of generated declarations.
 - Stream live discovery, source analysis, disk-image enumeration and declaration validation on wide directories.
 - Recheck original output contents after reproduction and bind evidence to command arguments and the executable identity.

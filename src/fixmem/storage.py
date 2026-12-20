@@ -11,11 +11,11 @@ import sqlite3
 import stat
 import time
 from collections.abc import Sequence
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Any
 
-from . import accounting, cachefile, compose, mounts, safety
+from . import accounting, cachefile, compose, mounts, patterns, safety
 from .fileio import atomic_write, check_parents, checked_path, directory_entries, linked, pinned_directory
 from .inventory import Inventory
 from .removal import CheckedTree, LinkUpdates, stamp
@@ -426,6 +426,58 @@ def _finish_plans(plans, inventory):
     return totals
 
 
+class CandidateChecks:
+    """Live per-project checks shared by cleanup plans and path explanations."""
+
+    def __init__(self, root: Path, opened: set[str], *, git: safety.GitIndex | None = None,
+                 image_roots: Sequence[Path] = ()):
+        self.root = root
+        self.opened = sorted(opened)
+        self.git = git if git is not None else safety.GitIndex()
+        self.image_roots = image_roots
+        self.images: safety.DiskImages | None = None
+        self.volumes = compose.inspect(root)
+        self.mount_points = sorted(mounts.snapshot())
+
+    def check(self, relative: str, entries: list[dict[str, Any]], *, include_manual: bool = False,
+              record: bool = False) -> tuple[str | None, dict[str, Any] | None]:
+        entry = _strictest(entries)
+        if entry["disposition"] not in {"temporary", "generated"}:
+            return f"disposition={entry['disposition']}", None
+        path = _safe_relative(self.root, relative)
+        if path is None:
+            return "unsafe-path", None
+        if path.is_symlink():
+            return "symlink", None
+        if not cachefile.kinds_match(path, entries):
+            return "kind-mismatch", None
+        if any(os.path.lexists(self.root / parent / ".cache") for parent in Path(relative).parents if parent.parts):
+            return "nested-declaration", None
+        if safety._covered(str(path), self.mount_points):
+            return "foreign-mount", None
+        try:
+            before = path.lstat()
+            with (closing(CheckedTree()) if record else nullcontext()) as manifest:
+                reason = self.volumes.reason(path) or safety.check_candidate(
+                    path, relative, entry, git=self.git, opened=self.opened, manifest=manifest
+                )
+                digest = manifest.digest() if manifest is not None and reason is None else None
+            if reason is None and not safety.is_tool_cache(path, entry["disposition"]):
+                if self.images is None:
+                    self.images = safety.DiskImages(self.root, *self.image_roots)
+                reason = self.images.problem(path)
+            if reason:
+                return reason, None
+            if entry["cleanup"] != "after-success" and not include_manual:
+                return "manual-review", None
+            info = os.lstat(path)
+            if stamp(info) != stamp(before) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                return "path-changed", None
+            return None, _observation(info, digest) if digest is not None else None
+        except (OSError, sqlite3.Error):
+            return "unreadable-content", None
+
+
 def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
               image_roots: Sequence[Path], process_snapshot: tuple[set[str], int] | None,
               git_index: safety.GitIndex | None) -> dict[str, Any]:
@@ -436,7 +488,7 @@ def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
             raise ValueError(f"image root is not a directory: {item}")
     try:
         document = cachefile.load_cache(root)
-        if any(entry["pattern"] in {"*", "**", "**/*"} for entry in document["entries"]):
+        if any(patterns.unrestricted(entry["pattern"]) for entry in document["entries"]):
             raise ValueError("unsafe root wildcard in declaration")
         matches: dict[str, list[dict[str, Any]]] = {}
         for match in cachefile.match_entries(root, document):
@@ -453,13 +505,9 @@ def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
         warnings.append("open-files-unverified: install permissions or run as the owner to verify open files")
     elif hidden:
         warnings.append(f"acknowledged incomplete open-file verification ({hidden} processes or visibility gaps)")
-    ordered = sorted(opened)
-    git = git_index if git_index is not None else safety.GitIndex()
-    images: safety.DiskImages | None = None
-    volumes = compose.inspect(root)
-    mount_points = sorted(mounts.snapshot())
-    if volumes.unresolved:
-        warnings.append("Compose mount verification failed for " + ", ".join(volumes.unresolved))
+    checks = CandidateChecks(root, opened, git=git_index, image_roots=extra)
+    if checks.volumes.unresolved:
+        warnings.append("Compose mount verification failed for " + ", ".join(checks.volumes.unresolved))
     barriers = cachefile.retained_paths(matches, include_manual=include_manual)
     for relative, entries in matches.items():
         entry = _strictest(entries)
@@ -472,49 +520,9 @@ def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
         if hidden and not allow_hidden_processes:
             skipped.append({"path": relative, "reason": "open-files-unverified"})
             continue
-        path = _safe_relative(root, relative)
-        if path is None:
-            skipped.append({"path": relative, "reason": "unsafe-path"})
-            continue
-        if path.is_symlink():
-            skipped.append({"path": relative, "reason": "symlink"})
-            continue
-        if not cachefile.kinds_match(path, entries):
-            skipped.append({"path": relative, "reason": "kind-mismatch"})
-            continue
-        if any(os.path.lexists(root / parent / ".cache") for parent in Path(relative).parents if parent.parts):
-            skipped.append({"path": relative, "reason": "nested-declaration"})
-            continue
-        if safety._covered(str(path), mount_points):
-            skipped.append({"path": relative, "reason": "foreign-mount"})
-            continue
-        try:
-            before = path.lstat()
-            with closing(CheckedTree()) as manifest:
-                reason = volumes.reason(path) or safety.check_candidate(
-                    path, relative, entry, git=git, opened=ordered, manifest=manifest
-                )
-                tree_digest = manifest.digest() if reason is None else None
-        except (OSError, sqlite3.Error):
-            skipped.append({"path": relative, "reason": "unreadable-content"})
-            continue
-        if reason is None and not safety.is_tool_cache(path, entry["disposition"]):
-            images = images or safety.DiskImages(root, *extra)
-            reason = images.problem(path)
+        reason, observation = checks.check(relative, entries, include_manual=include_manual, record=True)
         if reason:
             skipped.append({"path": relative, "reason": reason})
-            continue
-        if entry["cleanup"] != "after-success" and not include_manual:
-            skipped.append({"path": relative, "reason": "manual-review"})
-            continue
-        try:
-            info = os.lstat(path)
-            if stamp(info) != stamp(before) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
-                skipped.append({"path": relative, "reason": "path-changed"})
-                continue
-            observation = _observation(info, tree_digest)
-        except OSError:
-            skipped.append({"path": relative, "reason": "unreadable-content"})
             continue
         candidates.append({
             "path": relative,
@@ -524,6 +532,7 @@ def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
             "reason": entry["reason"],
             "observation": observation,
         })
+    images = checks.images
     if images and images.unreadable:
         warnings.append(f"{len(images.unreadable)} unreadable paths may hold disk images, first: {images.unreadable[0]}")
     # Removing a folder would also remove every path inside it that has to stay.

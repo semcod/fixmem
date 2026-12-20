@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import stat
 from fnmatch import fnmatchcase
 from glob import escape
 from pathlib import Path
@@ -24,6 +25,11 @@ def suggestion(relative: str, *, children: bool = False) -> str | None:
 def has_literal_parent(pattern: str, parent: str) -> bool:
     """A missing explicit descendant can still narrow a proposed parent rule."""
     return pattern.startswith(escape(parent.rstrip("/")) + "/")
+
+
+def unrestricted(pattern: str) -> bool:
+    """Every component can match every nonempty name, e.g. **/?* or */*."""
+    return all(part in {"*", "**", "?*", "*?", "*?*"} for part in pattern.split("/"))
 
 
 def _expand(parts: tuple[str, ...], position: int = 0) -> Iterator[int]:
@@ -50,7 +56,20 @@ def matches(pattern: str, relative: str) -> bool:
     return len(parts) in positions
 
 
-def _listing(directory: Path, inventory: Inventory | None):
+def related(relative: str, focus: str | None) -> bool:
+    return (focus is None or relative == focus or relative.startswith(focus + "/")
+            or focus.startswith(relative + "/"))
+
+
+def _listing(directory: Path, inventory: Inventory | None, child: str | None):
+    if child is not None:
+        try:
+            info = (directory / child).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        is_link = fileio.linked(info)
+        yield child, stat.S_ISDIR(info.st_mode) and not is_link, is_link
+        return
     if inventory:
         for kind in ("directory", "file", "symlink", "other"):
             for name in inventory.children(directory, kind):
@@ -73,8 +92,12 @@ def _literal(root: Path, parts: tuple[str, ...]):
     return True, False
 
 
-def grouped(root: Path, patterns: list[str], inventory: Inventory | None = None):
+def grouped(root: Path, patterns: list[str], inventory: Inventory | None = None, *, focus: str | None = None):
     """Yield each matching path once, with all matching literal and glob rule numbers."""
+    if focus is not None and (Path(focus).is_absolute() or ".." in Path(focus).parts):
+        raise ValueError("focus must stay inside the project")
+    if focus == ".":
+        focus = None
     rules = [tuple(pattern.split("/")) for pattern in patterns]
     active: set[tuple[int, int]] = set()
     literals = {}
@@ -83,13 +106,16 @@ def grouped(root: Path, patterns: list[str], inventory: Inventory | None = None)
             continue
         if any(c in patterns[number] for c in "*?["):
             active.update((number, pos) for pos in _expand(parts) if pos < len(parts))
-        else:
+        elif related(patterns[number], focus):
             result = _literal(root, parts)
             if result is not None:
                 literals.setdefault(patterns[number], (*result, set()))[2].add(number)
 
     def visit(directory: Path, states: set[tuple[int, int]], prefix: str = ""):
-        for name, folder, linked in _listing(directory, inventory):
+        # On the way to the requested subtree only one name at each level
+        # can matter. Retain ancestor matches and never inspect a sibling.
+        child = focus[len(prefix):].split("/", 1)[0] if focus and focus.startswith(prefix) else None
+        for name, folder, linked in _listing(directory, inventory, child):
             if name in {".git", ".subactor", ".worktrees", ".fixmem", ".hg", ".svn"}:
                 continue
             matched = set()
