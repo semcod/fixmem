@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import ast
 import re
+import shlex
+import stat
 import time
 from pathlib import Path
 from typing import Any, Iterable
 
 from . import audit
+from .fileio import regular_header
 
 ANALYSIS_SKIP = {
     ".git", ".hg", ".svn", ".fixmem", ".worktrees", ".subactor", "node_modules",
@@ -25,10 +28,6 @@ WRITE_CALLS = {
     "open", "write_text", "write_bytes", "mkdir", "makedirs", "unlink",
     "remove", "rmtree", "rename", "replace", "touch", "truncate",
 }
-TEXT_WRITE_MARKERS = (
-    "writefile", "mkdir", "makedirs", "rmdir", "unlink", "remove(", "rmtree",
-    "rename", "touch", "truncate", "fs.promises", "shutil.", "open(",
-)
 SPECIAL_NAMES = {
     "work": {
         "disposition": "temporary", "cleanup": "manual",
@@ -78,11 +77,6 @@ def _safe_pattern(value: str, fallback: str) -> str:
     return normalized
 
 
-def _constant_strings(node: ast.AST) -> list[str]:
-    return [value.value for value in ast.walk(node)
-            if isinstance(value, ast.Constant) and isinstance(value.value, str)]
-
-
 def _call_name(node: ast.Call) -> str:
     if isinstance(node.func, ast.Name):
         return node.func.id
@@ -91,20 +85,10 @@ def _call_name(node: ast.Call) -> str:
     return ""
 
 
-def _open_is_write(node: ast.Call) -> bool:
-    mode = ""
-    if len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
-        mode = node.args[1].value
-    for keyword in node.keywords:
-        if keyword.arg == "mode" and isinstance(keyword.value, ast.Constant) and isinstance(keyword.value.value, str):
-            mode = keyword.value.value
-    return any(flag in mode for flag in "wax+")
-
-
 def _finding(relative: str, line: int, language: str, operation: str,
              literal: str, name: str) -> dict[str, Any]:
     info = _known_entry(name) or {
-        "disposition": "generated", "cleanup": "manual", "reason": "Known cache path name",
+        "disposition": "evidence", "cleanup": "never", "reason": "Unverified write destination",
     }
     review = (
         name in audit.REVIEW_DIR_NAMES or name.endswith(".egg-info")
@@ -130,43 +114,133 @@ def _finding(relative: str, line: int, language: str, operation: str,
     }
 
 
+def _record(findings, relative, line, language, operation, literal):
+    path = _safe_pattern(literal, "")
+    if (not path or path == "." or re.match(r"^[A-Za-z]:", path)
+            or any(c in path for c in "$*?[]{}\x00\n\r`")):
+        return
+    names = _names_in_literal(path)
+    for name in names or [Path(path).name]:
+        item = _finding(relative, line, language, operation, path, name)
+        if not names:
+            item.update(disposition="evidence", cleanup="never", confidence="low",
+                        kind="directory" if operation.startswith("mkdir") else "any",
+                        reviewRequired=True, reason="Source reference only, regeneration unknown")
+        findings.append(item)
+
+
+def _literal(node, bindings):
+    """Fold simple literal expressions without importing code or reading the environment."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value if len(node.value) <= 4096 else None
+    if isinstance(node, ast.Name):
+        return bindings.get(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
+        left, right = _literal(node.left, bindings), _literal(node.right, bindings)
+        if left is not None and right is not None and len(left) + len(right) < 4096:
+            return str(Path(left) / right) if isinstance(node.op, ast.Div) else left + right
+    if isinstance(node, ast.Call) and _call_name(node) in {"Path", "PurePath", "joinpath", "join"}:
+        args = node.args
+        if _call_name(node) == "joinpath" and isinstance(node.func, ast.Attribute):
+            args = [node.func.value, *args]
+        if _call_name(node) == "join" and ast.unparse(node.func) != "os.path.join":
+            return None
+        if len(args) > 128:
+            return None
+        parts = [_literal(arg, bindings) for arg in args]
+        if parts and all(parts) and sum(map(len, parts)) <= 4096:
+            return str(Path(*parts))
+    return None
+
+
+def _destination(node, bindings):
+    name = _call_name(node)
+    if name not in WRITE_CALLS:
+        return None
+    receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
+    path = _literal(receiver, bindings)
+    keywords = {kw.arg: kw.value for kw in node.keywords}
+    if name == "open":
+        offset = 0 if path is not None else 1
+        mode = keywords.get("mode", node.args[offset] if len(node.args) > offset else None)
+        if not any(flag in (_literal(mode, bindings) or "") for flag in "wax+"):
+            return None
+    if name in {"replace", "rename"}:
+        # str.replace and Path.replace have unrelated argument conventions.
+        if path is not None and len(node.args) > 1:
+            return None
+        offset = 0 if path is not None else 1
+        target = keywords.get("dst", keywords.get("target"))
+    elif path is not None:
+        return path
+    elif name in {"write_bytes", "write_text", "touch"}:
+        return None
+    else:
+        if receiver is not None and ast.unparse(receiver) not in {"os", "shutil", "io", "builtins"}:
+            return None
+        offset = 0
+        target = keywords.get("file", keywords.get("path", keywords.get("name")))
+    return _literal(node.args[offset] if len(node.args) > offset else target, bindings)
+
+
 def _analyze_python(relative: str, text: str) -> list[dict[str, Any]]:
-    try:
-        tree = ast.parse(text, filename=relative)
-    except SyntaxError:
-        return []
-    findings: list[dict[str, Any]] = []
+    findings = []
 
     class Visitor(ast.NodeVisitor):
-        def visit_Call(self, node: ast.Call) -> None:
-            name = _call_name(node)
-            if name in WRITE_CALLS and (name != "open" or _open_is_write(node)):
-                for literal in _constant_strings(node):
-                    for cache_name in _names_in_literal(literal):
-                        findings.append(_finding(relative, node.lineno, "python", name, literal, cache_name))
+        def __init__(self):
+            self.bindings = {}
+
+        def visit_Assign(self, node):
+            self.visit(node.value)
+            value = _literal(node.value, self.bindings)
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    self.bindings[target.id] = value
+
+        def visit_FunctionDef(self, node):
+            parent = self.bindings
+            self.bindings = {}
+            self.generic_visit(node)
+            self.bindings = parent
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+        visit_ClassDef = visit_FunctionDef
+
+        def visit_Call(self, node):
+            literal = _destination(node, self.bindings)
+            if literal:
+                _record(findings, relative, node.lineno, "python", _call_name(node), literal)
             self.generic_visit(node)
 
-    Visitor().visit(tree)
+    try:
+        Visitor().visit(ast.parse(text, filename=relative))
+    except (SyntaxError, RecursionError, ValueError):
+        return []
     return findings
 
 
+_JS_DESTINATION = re.compile(
+    r"""\b(mkdir|writeFile|appendFile|unlink|rmdir|rm|truncate)(?:Sync)?\s*\(\s*(['"])([^'"\\]+)\2\s*(?=[,)])"""
+)
+
+
 def _analyze_text(relative: str, text: str, language: str) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-    known_patterns = []
-    for name in (*audit.KNOWN_DIRS.keys(), *audit.KNOWN_FILES.keys(), *SPECIAL_NAMES.keys()):
-        known_patterns.append((name, re.compile(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])")))
+    findings = []
     for line_number, line in enumerate(text.splitlines(), 1):
-        lowered = line.casefold()
-        if not any(marker in lowered for marker in TEXT_WRITE_MARKERS):
-            continue
-        matched: set[str] = set()
-        for name, pattern in known_patterns:
-            if name in matched or pattern.search(line) is None:
+        if language == "shell":
+            try:
+                words = shlex.split(line, comments=True)
+            except ValueError:
                 continue
-            matched.add(name)
-            literal_match = re.search(r"['\"]([^'\"]*" + re.escape(name) + r"[^'\"]*)['\"]", line)
-            literal = literal_match.group(1) if literal_match else name
-            findings.append(_finding(relative, line_number, language, "text-write", literal, name))
+            if words and words[0] in {"mkdir", "touch", "rm", "rmdir"}:
+                for word in words[1:]:
+                    if word.startswith(("#", ";", "|", "&", ">")):
+                        break
+                    if not word.startswith("-"):
+                        _record(findings, relative, line_number, language, words[0], word)
+        elif not line.lstrip().startswith(("//", "/*", "*")):
+            for match in _JS_DESTINATION.finditer(line):
+                _record(findings, relative, line_number, language, match[1], match[3])
     return findings
 
 
@@ -215,9 +289,14 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
                     truncated = True
                     stopped_reason = "max-seconds"
                     break
-                if entry.stat().st_size > max_file_bytes:
+                info = entry.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size > max_file_bytes:
                     continue
-                text = entry.read_text(encoding="utf-8", errors="ignore")
+                raw = regular_header(entry, max_file_bytes + 1)
+                if len(raw) != info.st_size:
+                    errors.append(f"unreadable or changed source: {entry}")
+                    continue
+                text = raw.decode("utf-8", errors="ignore")
             except OSError as error:
                 errors.append(str(error))
                 continue
@@ -229,7 +308,7 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
                 findings.extend(_analyze_text(relative, text, language))
     unique: dict[tuple[Any, ...], dict[str, Any]] = {}
     for item in findings:
-        key = (item["evidence"]["file"], item["evidence"]["line"], item["name"], item["evidence"]["operation"])
+        key = (item["evidence"]["file"], item["evidence"]["line"], item["name"], item["path"], item["evidence"]["operation"])
         unique.setdefault(key, item)
     ordered = sorted(unique.values(), key=lambda row: (
         row["evidence"]["file"], row["evidence"]["line"], row["name"], row["evidence"]["operation"]))
@@ -237,14 +316,14 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
         "schema": "fixmem.analysis/v1",
         "root": str(root),
         "filesScanned": files_scanned,
-        "complete": not truncated,
+        "complete": not truncated and not errors,
         "truncated": truncated,
         "stoppedReason": stopped_reason,
         "errors": errors,
         "findings": ordered,
         "summary": {
             "findings": len(ordered),
-            "candidates": len({item["name"] for item in ordered}),
+            "candidates": len({item["name"] for item in ordered if item["cleanup"] != "never"}),
             "reviewRequired": sum(1 for item in ordered if item["reviewRequired"]),
         },
         "readOnly": True,

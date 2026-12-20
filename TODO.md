@@ -57,8 +57,10 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 - [ ] Verify aggregate cgroup limits and process-tree cleanup under load
       before considering untrusted commands. Review portable cleanup on
       each supported platform.
-- [ ] FM-206 resolve unknown output names, actual write arguments, variables
-      and configuration. Correlate analysis with discovery, observe and repro.
+- [x] FM-206 report unknown literal write destinations as evidence. Resolve
+      simple Python assignments and Path expressions.
+- [ ] Resolve configuration and dynamic paths and correlate source locations
+      with discovery, observe and repro.
 - [ ] Detect conflicting or redundant declarations and a .cache directory
       occupying the declaration path.
 - [x] FM-104–107 persist directory errors, stage generations and lock the database.

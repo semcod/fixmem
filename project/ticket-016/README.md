@@ -35,3 +35,6 @@ Audit of upstream 617e311. Stabilize the existing repro/optimizer evidence
 path and SQLite checkpoints (FM-101 through FM-107 and FM-305). Require
 unprivileged isolation and exact content equality for successful verification.
 Use only trusted temporary test commands. Track other requests in TODO.md.
+
+FM-206 classification follow-up. Extract literal write destinations and
+simple Python path expressions. Keep unfamiliar paths as evidence only.

@@ -67,7 +67,14 @@ By default `--write`/`reconcile --apply` adds only safe cache suggestions; revie
 
 `fixmem audit` walks a project (or every project under a workspace with `--recursive`, including projects without `.cache`) and reports known regenerable paths that are missing from `.cache`; `--write` merges safe suggestions into the file. `fixmem index PATH --json` maintains a persistent SQLite metadata index at `.fixmem/index.sqlite3` (ignored by `.fixmem/.gitignore`). Each scan stages rows separately, reuses unchanged timestamps and publishes the generation in one transaction. An interrupted scan or reset preserves the previous rows. Read errors persist until the directory succeeds on retry. One writer holds the database lock across checkpoints. `--max-files`, `--max-seconds` and `--max-memory-mb` stop a scan with a checkpoint and a `stoppedReason`; `--resume` continues from the saved pending directories and only removes unseen rows after a complete scan. `--reset` rebuilds the root entries, and the command exits non-zero when a scan is incomplete. `fixmem bench PATH --json` measures cold and warm index scans, throughput, peak RSS and removes its temporary benchmark database.
 
-`fixmem analyze PATH --json` statically scans Python AST and JS/TS/shell source lines (read-only) for write/mkdir/remove operations referencing known cache names such as `.pytest_cache`, `__pycache__`, `build`, `node_modules` or `work`. Findings include file/line evidence, suggested disposition/cleanup and a review requirement; no file is modified.
+`fixmem analyze PATH --json` reports source locations for filesystem operations.
+It reads Python ASTs, including simple assignments and pathlib expressions,
+and recognizes literal destinations in common JS/TS calls and shell commands.
+For example, `Path("runtime/custom-index").mkdir()` produces review-only
+evidence with `cleanup: never`. Unknown names do not count as cache candidates.
+Source references cannot prove that a command ran or that its output is
+reproducible. Branches, imports and dynamic expressions may give incomplete
+results. Analysis never executes the source or reads environment variables.
 
 `fixmem observe PATH -- COMMAND...` snapshots the tree before and after running a command (`--max-files`, `--max-seconds`, `--max-memory-mb` add scan budgets and `stoppedReason`) (skipping VCS internals) and reports created, modified and deleted paths. Newly created known cache directories/files and `CACHEDIR.TAG` markers become reviewable candidates; other new files stay in `unknownCreated` and are never treated as deletions. `--max-files` marks truncated snapshots as incomplete, and the command's exit code is returned.
 

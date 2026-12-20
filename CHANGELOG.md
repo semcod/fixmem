@@ -3,12 +3,12 @@
 ## [Unreleased]
 
 ### Added
-- `fixmem repro PATH --remove REL -- COMMAND...` verifies cache regeneration in an isolated sandbox copy without touching the original project
+- `fixmem repro PATH --remove REL -- COMMAND...` requires unprivileged Linux Bubblewrap isolation and compares all output contents
 - Read-only `fixmem integrations --json` report for sibling tools and capability boundaries; E2E CLI workflow tests
 - Stable Python API metadata (`API_VERSION`, `api_info()`) plus expanded `fixmem` exports; global `--jsonl` emits compact one-object-per-line JSON
 - `fixmem index` and `fixmem observe` accept `--max-seconds`/`--max-memory-mb` budgets and report `stoppedReason`; `fixmem bench PATH --json` measures cold/warm index scans and cleans up its temporary DB
-- Read-only `fixmem analyze PATH --json` statically finds write operations referencing known cache paths with file/line evidence
-- `fixmem index` supports `--max-seconds` budgets, persisted checkpoints and `--resume` without pruning previous rows until a complete scan
+- Read-only `fixmem analyze PATH --json` reports known cache names and unfamiliar write destinations with file and line evidence
+- `fixmem index` supports `--max-seconds` budgets, persisted read errors, a writer lock, atomic generation publication and `--resume` without pruning previous rows until a complete scan
 - `fixmem index PATH --json` maintains an incremental SQLite inventory index at `.fixmem/index.sqlite3` with reuse, changed/added/removed counters and truncation-safe updates
 - `fixmem observe PATH -- COMMAND...` records created/modified/deleted paths from a command and classifies newly created cache candidates without deleting anything
 - Read-only `fixmem optimize PATH --target-free 30GiB --strategy min-regeneration-cost --dry-run` plans a minimal-cost subset of cleanup candidates to reach a free-space target without deleting anything

@@ -209,3 +209,11 @@ a link while listing its children. The fallback rejects changed identities,
 reparse points and special files. It leaves concurrent additions for a new
 plan. Path-only checks still have a race between validation and deletion.
 Native macOS and Windows validation remains open.
+
+## Unknown write destinations
+
+A trusted Python fixture created runtime/custom-index and wrote a payload
+under it. Analysis reported the directory and file as two evidence records,
+both requiring review, with zero cleanup candidates. An explicit isolated
+reproduction of the directory matched the original bytes. This check used
+separate API calls. The analyzer never starts a reproduction command.
