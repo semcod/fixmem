@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import budget, cli, repro, watch
+from fixmem import budget, cli, command_budget, repro, watch
 
 
 class CommandBudgets(unittest.TestCase):
@@ -66,6 +66,22 @@ class CommandBudgets(unittest.TestCase):
         self.assertEqual(report["phase"], "snapshot-before")
         self.assertFalse(self.once.exists())
 
+    def test_deadline_during_setup_does_not_launch_a_command(self):
+        original = command_budget.phase
+        for name, stage in (("observe", "snapshot-before"), ("repro", "copy")):
+            def expire(phase, **options):
+                if phase == stage:
+                    budget.active_budget().deadline = time.monotonic()
+                original(phase, **options)
+
+            with self.subTest(name=name), patch.object(command_budget, "phase", side_effect=expire), \
+                    patch.object(command_budget, "started", side_effect=AssertionError):
+                report = self.run_job(name, "--operation-timeout", "10s")
+                self.check_stopped(report, "max-seconds", started=False)
+                self.assertEqual(report["phase"], stage)
+                self.assertFalse(self.once.exists())
+                self.assertFalse((self.root / ".fixmem").exists())
+
     def test_post_command_partial_reports_previous_exit_and_does_not_repeat(self):
         original = watch.InventoryWatch.refresh
 
@@ -84,20 +100,32 @@ class CommandBudgets(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "process groups")
     def test_deadline_terminates_the_owned_command_group(self):
-        script = self.job + (
-            "import os, time\n"
+        import fcntl
+
+        # Only the grandchild holds the lock. A timeout that kills just the
+        # direct child cannot pass by returning before a delayed file write.
+        script = (
+            "import fcntl, os, time\n"
             "if os.fork() == 0:\n"
-            "    time.sleep(1.0)\n"
-            "    Path('late').touch()\n"
-            "    os._exit(0)\n"
-            "time.sleep(2)\n"
+            "    marker = open('started', 'ab', buffering=0)\n"
+            "    fcntl.flock(marker, fcntl.LOCK_EX)\n"
+            "    marker.write(b'1')\n"
+            "time.sleep(15)\n"
         )
-        report = self.run_job("observe", "--operation-timeout", "0.5s", script=script)
+        report = self.run_job("observe", "--operation-timeout", "3s", script=script)
         self.check_stopped(report, "max-seconds", started=True)
         self.assertEqual(report["phase"], "command")
-        self.assertEqual(self.once.read_text(), "1")
-        time.sleep(0.7)
-        self.assertFalse((self.root / "late").exists())
+        with self.once.open("r+b") as marker:
+            self.assertEqual(marker.read(), b"1")
+            until = time.monotonic() + 2
+            while True:
+                try:
+                    fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= until:
+                        self.fail("the observed grandchild still holds its lock after timeout")
+                    time.sleep(0.01)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux child CPU and memory accounting")
     def test_command_cpu_and_memory_are_charged_to_the_operation(self):
@@ -117,14 +145,14 @@ class CommandBudgets(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("strace"), "Linux write trace")
     def test_silent_traced_command_does_not_hide_the_operation_deadline(self):
-        report = self.run_job("observe", "--trace-writes", "--operation-timeout=0.6s",
-                              script=self.job + "import time\ntime.sleep(2)\n")
+        report = self.run_job("observe", "--trace-writes", "--operation-timeout=3s",
+                              script=self.job + "import time\ntime.sleep(15)\n")
         self.check_stopped(report, "max-seconds", started=True)
         self.assertEqual(self.once.read_text(), "1")
 
     def test_repro_deadline_aborts_a_silent_isolated_command(self):
-        result = self.run_job("repro", "--operation-timeout", "0.6s",
-                              script=self.job + "import time\ntime.sleep(2)\n")
+        result = self.run_job("repro", "--operation-timeout", "3s",
+                              script=self.job + "import time\ntime.sleep(15)\n")
         self.check_stopped(result, "max-seconds", started=True)
         self.assertEqual(result["phase"], "command")
         self.assertFalse(self.once.exists())
