@@ -138,7 +138,7 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
     def walk(current: Path, depth: int) -> list[Path]:
         found: list[Path] = []
         has_cache = _has_cache(current)
-        is_git = _has(current, ".git")
+        is_git = safety.has_git_repository_marker(current)
         if has_cache:
             found.append(current)
             if not include_nested:
@@ -169,7 +169,7 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
         if not require_cache and not has_cache and not is_git and _is_project_directory(current):
             if include_nested:
                 found.insert(0, current)
-            elif not any(_has(item, ".git") or _has_cache(item) for item in found):
+            elif not any(safety.has_git_repository_marker(item) or _has_cache(item) for item in found):
                 return [current]
         return found
 

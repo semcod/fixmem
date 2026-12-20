@@ -42,9 +42,18 @@ def _git(root: Path, *arguments: str) -> bytes | None:
     return result.stdout if result.returncode == 0 else None
 
 
+def has_git_repository_marker(root: Path) -> bool:
+    marker = Path(root) / ".git"
+    if not os.path.lexists(marker):
+        return False
+    if marker.is_dir():
+        return os.path.lexists(marker / "HEAD")
+    return marker.is_file() or marker.is_symlink()
+
+
 def git_tracked_paths(root: Path) -> set[str] | None:
     """Return paths tracked by the repository at root; None means unknown."""
-    if not os.path.lexists(Path(root) / ".git"):
+    if not has_git_repository_marker(Path(root)):
         return set()
     raw = _git(root, "ls-files", "-z")
     if raw is None:
@@ -76,7 +85,7 @@ class GitIndex:
 
     def _repository(self, folder: Path) -> Path | None:
         if folder not in self._repositories:
-            if os.path.lexists(folder / ".git"):
+            if has_git_repository_marker(folder):
                 self._repositories[folder] = folder
             else:
                 self._repositories[folder] = None if folder == folder.parent else self._repository(folder.parent)

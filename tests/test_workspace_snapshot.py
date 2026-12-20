@@ -43,6 +43,7 @@ class WorkspaceSnapshotTests(unittest.TestCase):
 
     def test_workspace_plan_shares_git_index(self):
         (self.root / ".git").mkdir()
+        (self.root / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         with mock.patch.object(safety, "open_paths", return_value=(set(), 0)), \
                 mock.patch.object(safety, "git_tracked_paths", return_value=set()) as tracked:
             plan = storage.cleanup_workspace_plan(self.root)

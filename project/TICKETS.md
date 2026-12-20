@@ -25,3 +25,4 @@ Ticket storage is local file-based for the initial scaffold.
 | ticket-020 | application | IN_PROGRESS | Stable Python API and JSONL output |
 | ticket-021 | application | IN_PROGRESS | Ecosystem integration report and E2E workflow tests |
 | ticket-022 | application | IN_PROGRESS | Portable removal fallback and non-/proc process visibility adapter |
+| ticket-023 | application | IN_PROGRESS | Sandbox reproducibility verification command |
