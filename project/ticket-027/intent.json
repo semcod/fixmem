@@ -1,0 +1,109 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-027",
+  "summary": "Release fixmem 0.3.0 with published cache 0.2.0 pin and native CI",
+  "workstream": "integration",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-027/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    ".github/workflows/inventory-benchmark.yml",
+    ".github/workflows/native-acceptance.yml",
+    ".governance/required-checks.json",
+    ".wellmanifest/adoption.json",
+    "CHANGELOG.md",
+    "README.md",
+    "VERSION",
+    "pyproject.toml",
+    "src/fixmem/cachefile.py",
+    "src/fixmem/contracts/cache-sources.json",
+    "tests/test_cache_contract.py",
+    "uv.lock"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "0436b1a13a8f800d5533db40bee496f811c9d33c",
+    "targetBranch": "main",
+    "complexity": "L",
+    "estimatedMinutes": 45,
+    "outcome": "Prepare atomic fixmem 0.3.0 release with published cache 0.2.0 and wellman 0.27.0 pins, native acceptance workflows, and updated required checks for independent PR verification before PyPI publication.",
+    "nonGoals": [
+      "Publish to PyPI or create release tags before independent PR merge",
+      "Modify core scanner or cache runtime semantics outside the admitted integration scope"
+    ],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Bundle version metadata, published cache/wellman revision pins, contract tests, native CI workflows, and regenerated required-checks in one integration delivery ticket.",
+      "components": [
+        {
+          "name": "release-metadata",
+          "paths": [
+            "VERSION",
+            "pyproject.toml",
+            "uv.lock",
+            "README.md",
+            "CHANGELOG.md"
+          ]
+        },
+        {
+          "name": "cache-contract-pin",
+          "paths": [
+            ".wellmanifest/adoption.json",
+            "src/fixmem/contracts/cache-sources.json",
+            "src/fixmem/cachefile.py",
+            "tests/test_cache_contract.py"
+          ]
+        },
+        {
+          "name": "native-ci-governance",
+          "paths": [
+            ".github/workflows/native-acceptance.yml",
+            ".github/workflows/inventory-benchmark.yml",
+            ".governance/required-checks.json"
+          ]
+        }
+      ],
+      "interfaceChanges": [
+        "Bump package version to 0.3.0 and pin wellmanifest/cache 0.2.0 (7336398ba2c4ced7a28a4a21c48db1c51fc09aa6)",
+        "Add native acceptance and inventory benchmark workflows to required checks"
+      ],
+      "dataChanges": [],
+      "responsibilityChanges": false,
+      "rollback": "Protected revert on main; no release tag or PyPI artifact published before merge.",
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      }
+    },
+    "budgets": {
+      "maxAffectedComponents": 5,
+      "maxImplementationFiles": 15,
+      "maxPublicInterfaceChanges": 3,
+      "maxRuntimeDependencies": 3
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest -q tests/test_cache_contract.py",
+          "python tests/verify_distribution.py --archives-only --require-cache-revision",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Contract tests, archive verification, governance gate, and wellman check pass locally."
+      }
+    ]
+  }
+}

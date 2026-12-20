@@ -1,9 +1,10 @@
-"""Pin the candidate schema bytes while upstream revision publication is pending."""
+"""Check the exact published cache and Wellman revisions against Fixmem v1."""
 
 import hashlib
 import itertools
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -30,8 +31,10 @@ def fixtures():
                                                         ("after-success", "manual", "never")):
         row = dict(ENTRY, kind=kind, disposition=disposition, cleanup=cleanup)
         yield dict(document, entries=[row]), cleanup in ALLOWED[disposition]
-    for pattern in ("../cache", "/absolute", "a//b", "foo\\bar", ".git/index", ".cache", ".worktrees"):
+    for pattern in ("../cache", "/absolute", "a//b", "foo\\bar", ".git/index", ".cache", ".cache.json", ".cache.json/child", ".worktrees"):
         yield dict(document, entries=[dict(ENTRY, pattern=pattern)]), False
+    yield dict(document, entries=[dict(ENTRY, pattern="cache.json")]), True
+    yield dict(document, entries=[dict(ENTRY, reason="line\rbreak")]), False
     for field in ENTRY:
         yield dict(document, entries=[{k: v for k, v in ENTRY.items() if k != field}]), False
     yield dict(document, entries=[ENTRY, ENTRY]), False
@@ -44,13 +47,55 @@ def fixtures():
         yield dict(document, entries=cachefile.default_entries(profile)), True
 
 
+def location_fixtures(root):
+    body = b'{"schema":"wellmanifest.cache/v1","entries":[]}\n'
+    for name, primary, alternate, selected in (
+        ("default", "file", None, ".cache"),
+        ("alternate", "directory", "file", ".cache.json"),
+        ("conflict", "directory", None, None),
+        ("competing", "file", "file", None),
+        ("orphan", None, "file", None),
+        ("missing", None, None, None),
+        ("special-location", "file", "directory", None),
+    ):
+        project = root / name
+        project.mkdir()
+        for filename, kind in ((".cache", primary), (".cache.json", alternate)):
+            path = project / filename
+            if kind == "file":
+                path.write_bytes(body)
+            elif kind == "directory":
+                path.mkdir()
+                (path / "keep").write_bytes(b"operator data")
+        yield project, selected
+
+
 class CacheContract(unittest.TestCase):
+    def test_alternate_location_selection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for project, selected in location_fixtures(Path(folder)):
+                with self.subTest(case=project.name):
+                    result = cachefile.validate_path(project)
+                    self.assertEqual(result["passed"], selected is not None)
+                    if selected:
+                        self.assertEqual(Path(result["file"]).name, selected)
+                    for directory in (project / ".cache", project / ".cache.json"):
+                        if directory.is_dir():
+                            self.assertEqual((directory / "keep").read_bytes(), b"operator data")
+
     def test_application_and_pack_refer_to_the_same_v1_schema(self):
         self.assertEqual(SOURCES["format"], V1)
         self.assertEqual(cachefile.SCHEMA, V1)
         self.assertEqual(CONTRACT["cache/schema/project-cache.schema.json"],
                          CONTRACT["wellman/src/wellman/schemas/project-cache.schema.json"])
         self.assertEqual(len(CONTRACT), 6)
+        self.assertEqual(set(SOURCES["revisions"]), {"cache", "wellman"})
+        for revision in SOURCES["revisions"].values():
+            self.assertRegex(revision, r"^[0-9a-f]{40}$")
+        adoption = json.loads((ROOT / ".wellmanifest/adoption.json").read_bytes())
+        cache, = [item for item in adoption["adopt"] if item["id"] == "wellmanifest/cache"]
+        self.assertEqual(cache["revision"], SOURCES["revisions"]["cache"])
+        self.assertEqual(cache["status"], "verified")
         for digest in CONTRACT.values():
             self.assertRegex(digest, r"^[0-9a-f]{64}$")
 
@@ -100,6 +145,12 @@ class CacheContract(unittest.TestCase):
         import jsonschema
 
         root = Path(os.environ["FIXMEM_STANDARDS_ROOT"]).resolve(strict=True)
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        environment.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
+        for repo, revision in SOURCES["revisions"].items():
+            actual = subprocess.check_output(["git", "-C", str(root / repo), "rev-parse", "HEAD"],
+                                             text=True, env=environment, timeout=15).strip()
+            self.assertEqual(actual, revision, repo)
         sources = {}
         for name, digest in CONTRACT.items():
             body = (root / name).read_bytes()
@@ -109,12 +160,22 @@ class CacheContract(unittest.TestCase):
         jsonschema.Draft202012Validator.check_schema(schema)
         validator = jsonschema.Draft202012Validator(schema)
         checks = []
+        reference_locations = []
         for name, method in (("cache/standard/cache_check.py", "validate_document"),
                              ("wellman/src/wellman/cache_pack_checker.py", "validate_cache_document")):
             namespace = {"__name__": "_cache_standard_check"}
             # Execute only the exact bytes that passed the independent hash check above.
             exec(compile(sources[name], name, "exec"), namespace)
             checks.append(namespace[method])
+            reference_locations.append(namespace["_project_declaration"])
+        with tempfile.TemporaryDirectory() as folder:
+            for project, selected in location_fixtures(Path(folder)):
+                with self.subTest(location=project.name):
+                    for select in reference_locations:
+                        path, issue = select(project)
+                        self.assertEqual(path is not None and issue is None, selected is not None)
+                        if selected:
+                            self.assertEqual(path.name, selected)
         cases = list(fixtures()) + [(json.loads(sources["cache/examples/artifacts.cache"]), True),
                                     (json.loads((ROOT / ".cache").read_bytes()), True)]
         for doc, expected in cases:

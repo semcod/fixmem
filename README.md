@@ -14,7 +14,7 @@ Default all commands to read-only or dry-run and preserve receipts.
 
 ## AI Cost Tracking
 
-![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.2.6-blue) ![Python](https://img.shields.io/badge/python-3.10+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
+![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.3.0-blue) ![Python](https://img.shields.io/badge/python-3.10+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
 ![AI Cost](https://img.shields.io/badge/AI%20Cost-$0.18-orange) ![Human Time](https://img.shields.io/badge/Human%20Time-2.8h-blue) ![Model](https://img.shields.io/badge/Model-openrouter%2Fqwen%2Fqwen3--coder--next-lightgrey)
 
 - 🤖 **LLM usage:** $0.1767 (21 commits)
@@ -30,10 +30,8 @@ memory/storage inspection and cleanup-planning concerns that previously lived
 in `semcod/fixos` and integrates with the existing `semcod/fixswap` memory
 policy instead of duplicating its swappiness controller.
 
-The commands below describe the development branch. The version badge
-still identifies the last release, 0.2.6. For the changes in this branch,
-see the [changelog](CHANGELOG.md), [documentation](docs/README.md)
-and [acceptance report](docs/analysis/acceptance-617e311.md).
+The commands below describe version 0.3.0. See the [changelog](CHANGELOG.md),
+[documentation](docs/README.md) and [acceptance report](docs/analysis/acceptance-617e311.md).
 Before applying cleanup, preview the operation again with exactly the same
 options and pass its `planId` to `--expect-plan`. This also applies to
 callers using the Python API through `expected_plan_id`.
@@ -100,14 +98,17 @@ the reviewed diff and hashes. Reconcile never drops manual rules. Writers
 lock the project and recheck the original bytes just before replacement.
 Creation refuses to overwrite an existing name. Editors ignoring advisory
 locks can still race the final comparison and rename. Avoid simultaneous
-manual edits. A directory occupying `.cache` produces
-`CACHE-DIRECTORY-CONFLICT` and stays intact. Workspace validation and
-verification include conflicts in discovered projects and at leaf
-directories. A storage directory on a grouping folder without a project
-marker does not mask the projects below it. A known invalid declaration
-blocks the entire previewed batch before the first merge. Later external
-edits can still interrupt a batch after earlier projects were written.
-The current standard provides only the repository-root `.cache` location.
+manual edits. Fixmem uses the regular root `.cache` declaration by default.
+When `.cache` is a real storage directory, explicit `fixmem cache init PATH`
+can create the sibling `.cache.json` declaration. Both names and the storage
+directory are protected. A missing alternate reports `CACHE-DIRECTORY-CONFLICT`;
+competing, linked or special declaration locations are rejected. The selected
+file is bound to the reviewed cleanup and reconcile plan. Workspace validation
+includes conflicts in discovered projects and at leaf directories. A storage
+directory on a grouping folder without a project marker does not mask its
+projects. A known invalid declaration blocks the previewed batch before the
+first merge. Later external edits can still interrupt a batch. The location
+contract is pinned to [wellmanifest/cache 0.2.0](https://github.com/wellmanifest/cache/releases/tag/v0.2.0).
 
 Discovered filenames are literal. A directory named `unit[1]` becomes
 `unit[[]1]` in a suggested pattern, so it cannot match `unit1`. Only
