@@ -79,7 +79,7 @@ remain visible with `unrepresentable-path` and are skipped even with
 
 `fixmem analyze PATH --json` reports source locations for filesystem operations.
 It reads Python ASTs, including assignments, pathlib expressions, simple
-f-strings and literal environment defaults,
+f-strings, common standard-library import aliases and literal environment defaults,
 and recognizes literal destinations in common JS/TS calls, shell commands
 and Make recipes. It distinguishes sources from copy and rename destinations.
 The text recognizers support a limited subset of Node path joins, shell
@@ -87,8 +87,13 @@ assignments and redirections, and single-line Make variables and targets.
 For example, `Path("runtime/custom-index").mkdir()` produces review-only
 evidence with `cleanup: never`. Unknown names do not count as cache candidates.
 Source references cannot prove that a command ran or that its output is
-reproducible. Branches, imports and dynamic expressions may give incomplete
-results. Analysis never executes the source or reads environment variables.
+reproducible. The Python analyzer keeps up to eight alternative sets of
+bindings through branches. It preserves only shared values when that limit
+is exceeded. It marks conditional destinations and follows simple changes
+of working directory. Unknown directory descriptors, imported application
+settings and dynamic expressions can still hide writes. Syntax errors and
+undecodable source mark a report incomplete. Analysis never executes the
+source or reads environment variables.
 
 `fixmem observe PATH -- COMMAND...` runs an operator-supplied command on the
 host. Use trusted commands. Observation stores its baseline in a private

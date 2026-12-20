@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import ast
 import hashlib
+import math
 import re
 import stat
 import time
 from pathlib import Path
 from typing import Any
 
-from . import audit, literals, profiles, safety
+from . import audit, literals, profiles, python_writes, safety
 from .fileio import regular_header, walk_live
 from .inventory import Inventory
 
@@ -25,11 +25,6 @@ SOURCE_LANGUAGES = {
     ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
     ".ts": "typescript", ".tsx": "typescript",
     ".sh": "shell", ".bash": "shell",
-}
-WRITE_CALLS = {
-    "open", "write_text", "write_bytes", "mkdir", "makedirs", "unlink",
-    "remove", "rmtree", "rename", "replace", "touch", "truncate",
-    "copy", "copyfile", "copy2", "move",
 }
 
 
@@ -49,21 +44,13 @@ def _names_in_literal(value: str) -> list[str]:
 
 
 def _safe_pattern(value: str, fallback: str) -> str:
-    normalized = value.replace("\\", "/").strip()
+    normalized = value
     while normalized.startswith("./"):
         normalized = normalized[2:]
-    if (not normalized or normalized.startswith("/") or ".." in normalized.split("/")
+    if (not normalized or normalized.startswith("/") or "\\" in normalized or ".." in normalized.split("/")
             or normalized in {".cache"}):
         return fallback
     return normalized
-
-
-def _call_name(node: ast.Call) -> str:
-    if isinstance(node.func, ast.Name):
-        return node.func.id
-    if isinstance(node.func, ast.Attribute):
-        return node.func.attr
-    return ""
 
 
 def _finding(relative: str, line: int, language: str, operation: str,
@@ -110,159 +97,33 @@ def _record(findings, relative, line, language, operation, literal):
         findings.append(item)
 
 
-def _literal(node, bindings):
-    """Fold simple literal expressions without importing code or reading the environment."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value if len(node.value) <= 4096 else None
-    if isinstance(node, ast.Name):
-        return bindings.get(node.id)
-    if isinstance(node, ast.JoinedStr):
-        parts = []
-        for item in node.values:
-            if isinstance(item, ast.FormattedValue):
-                if item.conversion != -1 or item.format_spec is not None:
-                    return None
-                item = item.value
-            part = _literal(item, bindings)
-            if part is None:
-                return None
-            parts.append(part)
-        return "".join(parts) if sum(map(len, parts)) <= 4096 else None
-    if isinstance(node, ast.Call) and ast.unparse(node.func) in {"os.getenv", "os.environ.get"}:
-        # A literal fallback is conditional. Never query the host environment.
-        default = next((kw.value for kw in node.keywords if kw.arg == "default"), None)
-        return _literal(node.args[1] if len(node.args) == 2 else default, bindings)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
-        left, right = _literal(node.left, bindings), _literal(node.right, bindings)
-        if left is not None and right is not None and len(left) + len(right) < 4096:
-            return str(Path(left) / right) if isinstance(node.op, ast.Div) else left + right
-    if isinstance(node, ast.Call) and _call_name(node) in {"Path", "PurePath", "joinpath", "join"}:
-        args = node.args
-        if _call_name(node) == "joinpath" and isinstance(node.func, ast.Attribute):
-            args = [node.func.value, *args]
-        if _call_name(node) == "join" and ast.unparse(node.func) != "os.path.join":
-            return None
-        if len(args) > 128:
-            return None
-        parts = [_literal(arg, bindings) for arg in args]
-        if parts and all(parts) and sum(map(len, parts)) <= 4096:
-            return str(Path(*parts))
-    return None
-
-
-def _destination(node, bindings):
-    name = _call_name(node)
-    if name not in WRITE_CALLS:
-        return None
-    receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
-    path = _literal(receiver, bindings)
-    keywords = {kw.arg: kw.value for kw in node.keywords}
-    if name == "open" and receiver is not None and ast.unparse(receiver) == "os":
-        flags = keywords.get("flags", node.args[1] if len(node.args) > 1 else None)
-        if flags is None or not any(
-            isinstance(child, ast.Attribute) and ast.unparse(child.value) == "os"
-            and child.attr in {"O_WRONLY", "O_RDWR", "O_APPEND", "O_CREAT", "O_TRUNC"}
-            for child in ast.walk(flags)
-        ):
-            return None
-    elif name == "open":
-        offset = 0 if path is not None else 1
-        mode = keywords.get("mode", node.args[offset] if len(node.args) > offset else None)
-        mode = _literal(mode, bindings) or ""
-        if not re.fullmatch(r"[rwaxbt+]{1,4}", mode) or not any(flag in mode for flag in "wax+"):
-            return None
-    if name in {"copy", "copyfile", "copy2", "move"}:
-        if receiver is not None and ast.unparse(receiver) != "shutil":
-            return None
-        offset = 1
-        target = keywords.get("dst")
-    elif name in {"replace", "rename"}:
-        # str.replace and Path.replace have unrelated argument conventions.
-        if path is None and receiver is not None and ast.unparse(receiver) != "os":
-            return None
-        if path is not None and len(node.args) > 1:
-            return None
-        offset = 0 if path is not None else 1
-        target = keywords.get("dst", keywords.get("target"))
-    elif path is not None:
-        return path
-    elif name in {"write_bytes", "write_text", "touch"}:
-        return None
-    else:
-        if receiver is not None and ast.unparse(receiver) not in {"os", "shutil", "io", "builtins"}:
-            return None
-        offset = 0
-        target = keywords.get("file", keywords.get("path", keywords.get("name")))
-    return _literal(node.args[offset] if len(node.args) > offset else target, bindings)
-
-
-def _analyze_python(relative: str, text: str) -> list[dict[str, Any]]:
+def _analyze_python(relative: str, text: str, *, limit: int | None = None) -> list[dict[str, Any]]:
     findings = []
 
-    class Visitor(ast.NodeVisitor):
-        def __init__(self):
-            self.bindings = {}
-            self.conditional = set()
+    def record(line, operation, literal, uses_default, conditional):
+        start = len(findings)
+        _record(findings, relative, line, "python", operation, literal)
+        for row in findings[start:]:
+            if uses_default:
+                row["evidence"]["usesEnvironmentDefault"] = True
+            if conditional:
+                row["evidence"]["conditional"] = True
+                row.update(reviewRequired=True, confidence="low")
+        return limit is None or len(findings) < limit
 
-        def uses_default(self, expr):
-            return any((isinstance(item, ast.Name) and item.id in self.conditional) or
-                       (isinstance(item, ast.Call) and ast.unparse(item.func) in {"os.getenv", "os.environ.get"})
-                       for item in ast.walk(expr))
-
-        def visit_Assign(self, node):
-            self.visit(node.value)
-            value = _literal(node.value, self.bindings)
-            conditional = self.uses_default(node.value)
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    self.bindings[target.id] = value
-                    if conditional:
-                        self.conditional.add(target.id)
-                    else:
-                        self.conditional.discard(target.id)
-
-        def visit_AnnAssign(self, node):
-            if node.value is not None:
-                self.visit_Assign(ast.Assign(targets=[node.target], value=node.value))
-
-        def visit_AugAssign(self, node):
-            if isinstance(node.target, ast.Name):
-                self.bindings.pop(node.target.id, None)
-            self.generic_visit(node)
-
-        def visit_FunctionDef(self, node):
-            parent, conditional = self.bindings, self.conditional
-            self.bindings, self.conditional = {}, set()
-            self.generic_visit(node)
-            self.bindings, self.conditional = parent, conditional
-
-        visit_AsyncFunctionDef = visit_FunctionDef
-        visit_ClassDef = visit_FunctionDef
-
-        def visit_Call(self, node):
-            literal = _destination(node, self.bindings)
-            if literal:
-                start = len(findings)
-                _record(findings, relative, node.lineno, "python", _call_name(node), literal)
-                if self.uses_default(node):
-                    for row in findings[start:]:
-                        row["evidence"]["usesEnvironmentDefault"] = True
-            self.generic_visit(node)
-
-    try:
-        Visitor().visit(ast.parse(text, filename=relative))
-    except (SyntaxError, RecursionError, ValueError):
-        return []
+    python_writes.inspect(relative, text, record)
     return findings
 
 
-def _analyze_text(relative: str, text: str, language: str) -> list[dict[str, Any]]:
+def _analyze_text(relative: str, text: str, language: str, *, limit: int | None = None) -> list[dict[str, Any]]:
     findings = []
     writes = {"shell": literals.shell_writes, "make": literals.make_writes}.get(
         language, literals.javascript_writes
     )
     for line, operation, literal in writes(text):
         _record(findings, relative, line, language, operation, literal)
+        if limit is not None and len(findings) >= limit:
+            break
     return findings
 
 
@@ -270,8 +131,10 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
                     max_seconds: float | None = None, max_findings: int = 4096,
                     inventory: Inventory | None = None,
                     nested_roots: frozenset[Path] = frozenset()) -> dict[str, Any]:
-    if max_findings < 0:
-        raise ValueError("max_findings must be nonnegative")
+    if max_findings < 0 or max_file_bytes < 0 or (max_files is not None and max_files < 0):
+        raise ValueError("analysis limits must be nonnegative")
+    if max_seconds is not None and (not math.isfinite(max_seconds) or max_seconds < 0):
+        raise ValueError("analysis timeout must be finite and nonnegative")
     root = Path(root).resolve()
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
@@ -308,23 +171,29 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
                 info = entry.lstat()
                 if not stat.S_ISREG(info.st_mode) or info.st_size > max_file_bytes:
                     continue
+                files_scanned += 1
                 raw = regular_header(entry, max_file_bytes + 1)
                 if len(raw) != info.st_size:
                     errors.append(f"unreadable or changed source: {entry}")
                     continue
-                text = raw.decode("utf-8", errors="ignore")
             except OSError as error:
                 errors.append(str(error))
                 continue
-            files_scanned += 1
             relative = entry.relative_to(root).as_posix()
-            rows = (_analyze_python(relative, text) if language == "python"
-                    else _analyze_text(relative, text, language))
+            room = max_findings - len(findings)
+            try:
+                # Dropping malformed bytes can turn a different destination
+                # into an apparent literal match for a real project file.
+                text = raw.decode("utf-8-sig")
+                rows = (_analyze_python(relative, text, limit=room + 1) if language == "python"
+                        else _analyze_text(relative, text, language, limit=room + 1))
+            except (SyntaxError, RecursionError, ValueError, OverflowError) as error:
+                errors.append(f"cannot analyze {relative}: {type(error).__name__}")
+                continue
             if rows:
                 digest = hashlib.sha256(raw).hexdigest()
                 for row in rows:
                     row["evidence"]["sourceSha256"] = digest
-                room = max_findings - len(findings)
                 findings.extend(rows[:room])
                 if len(rows) > room:
                     truncated = True

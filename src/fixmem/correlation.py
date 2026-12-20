@@ -23,7 +23,7 @@ MAX_OUTPUTS = 4096
 MAX_SOURCE = 512_000
 WRITES = frozenset({
     "open", "write_text", "write_bytes", "mkdir", "makedirs", "rename", "replace",
-    "touch", "writeFile", "appendFile", "copy", "copy2", "copyfile", "copyFile",
+    "touch", "writeFile", "appendFile", "copy", "copy2", "copyfile", "copytree", "copyFile",
     "move", "cp", "mv", "redirect", "createWriteStream",
 })
 
@@ -212,6 +212,7 @@ def correlate(root: Path, reports: Reports, *, only: str | None = None,
                     continue
                 add(path, {"source": "static-analysis", "producer": source, "file": source,
                            "line": line, "operation": operation,
+                           "conditional": ref.get("conditional") is True,
                            "usesEnvironmentDefault": ref.get("usesEnvironmentDefault") is True})
         elif (schema == "fixmem.observe/v1" and report.get("timedOut") is False
               and type(report.get("exitCode")) is int and report["exitCode"] == 0

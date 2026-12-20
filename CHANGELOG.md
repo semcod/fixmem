@@ -24,6 +24,7 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Track correlated Python branches, standard-library aliases, simple directory changes and environment fallbacks for destinations. Report malformed sources as incomplete.
 - Compare executable status on reproduced files and report per-path differences. Recheck all outputs together for classification without assigning a shared duration to individual paths.
 - Preserve unreadable scan checkpoints for non-UTF-8 names and integer overflow. Emit JSON errors for machine-readable invocations and parse byte targets without floating-point rounding.
 - Explain individual paths with the same live policy checks as cleanup, including open files, verified run results and skipped descendants. Refuse equivalent unrestricted wildcard spellings.
