@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from fixmem import (
-    InventoryWatch, accounting, analyze_project, audit_project, build_inventory_index, discover_projects,
+    InventoryWatch, accounting, analyze_project, audit_project, benchmark_index, build_inventory_index, discover_projects,
     open_inventory, write_cache,
 )
 from fixmem.budget import ScanBudget, storage_bytes
@@ -87,7 +87,8 @@ def measure_audit(root: Path, expected: int, report: dict, memory_mib: int) -> N
 
 
 def benchmark(root: Path, count: int, width: int, memory_mib: int, require_events: bool,
-              measure: bool = False, audit: bool = False) -> None:
+              measure: bool = False, audit: bool = False, isolated: bool = False,
+              checkpoint: bool = False) -> None:
     directories = math.ceil(count / width)
     for folder in range(directories):
         directory = root / str(folder)
@@ -103,9 +104,27 @@ def benchmark(root: Path, count: int, width: int, memory_mib: int, require_event
                             "cleanup": "manual", "reason": "Synthetic benchmark data"}])
     total = count + directories + int(audit)
     limits = {"max_files": total + 10, "max_memory_mb": memory_mib}
+    if isolated:
+        report = benchmark_index(root, **limits)
+        print(json.dumps({"phase": "isolated-workers", **report}, sort_keys=True), flush=True)
+        if (not report["complete"] or report["entries"] != total or report["warmReused"] != total
+                or report["cold"]["pid"] == report["warm"]["pid"]):
+            raise RuntimeError("cold/warm isolation, completeness, memory or cleanup gate failed")
     cold, _ = record("cold", build_inventory_index, root=root, **limits)
     if cold["added"] != total:
         raise RuntimeError("cold scan lost entries")
+    if checkpoint:
+        cut = build_inventory_index(root, max_files=total // 2, max_memory_mb=memory_mib)
+        print(json.dumps({"phase": "checkpoint", **{k: cut[k] for k in (
+            "scanned", "complete", "rootEntries", "generation", "stoppedReason", "pendingDirectories",
+        )}}, sort_keys=True), flush=True)
+        if (cut["complete"] or cut["scanned"] != total // 2 or cut["stoppedReason"] != "max-files"
+                or cut["rootEntries"] != total or not cut["pendingDirectories"]):
+            raise RuntimeError("checkpoint failed to preserve the published inventory")
+        restored, _ = record("resume", build_inventory_index, root=root, resume=True, **limits)
+        if (not restored["resumed"] or restored["generation"] != cut["generation"]
+                or restored["rootEntries"] != total or cut["scanned"] + restored["scanned"] != total):
+            raise RuntimeError("resume lost or recounted entries")
     with InventoryWatch(root) as session:
         warm, _ = record("warm", session.refresh, **limits)
         if warm["reused"] != total:
@@ -124,8 +143,8 @@ def benchmark(root: Path, count: int, width: int, memory_mib: int, require_event
             "created": {"0/new": "file"}, "modified": ["0/0"], "deleted": ["0/1"], "stoppedReason": None,
         }):
             raise RuntimeError("incorrect event diff")
-        if require_events and (not updated["incremental"] or sample["elapsed"] >= 5):
-            raise RuntimeError("event refresh must finish within five seconds")
+        if require_events and (not updated["incremental"] or sample["elapsed"] >= 5 or updated["scanned"] > 4):
+            raise RuntimeError("event refresh must touch at most four entries and finish within five seconds")
     check, _ = record("full-verification", build_inventory_index, root=root, **limits)
     if check["reused"] != total or check["removed"]:
         raise RuntimeError("the independent full traversal found missed changes")
@@ -167,13 +186,16 @@ if __name__ == "__main__":
     parser.add_argument("--require-events", action="store_true")
     parser.add_argument("--measure", action="store_true", help="Also compare indexed and live overlap accounting")
     parser.add_argument("--audit", action="store_true", help="Validate one glob that matches every payload file")
+    parser.add_argument("--isolated", action="store_true", help="Also run the independent bench workers")
+    parser.add_argument("--checkpoint", action="store_true", help="Stop halfway through an unchanged inventory and resume")
     args = parser.parse_args()
     if args.files < 2 or args.width < 2 or args.memory_mib < 1:
         parser.error("need at least two files, width two and a positive memory limit")
     with tempfile.TemporaryDirectory(dir=args.directory.resolve(strict=True), prefix="fixmem-benchmark-") as folder:
         parent = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            benchmark(Path(folder), args.files, args.width, args.memory_mib, args.require_events, args.measure, args.audit)
+            benchmark(Path(folder), args.files, args.width, args.memory_mib, args.require_events,
+                      args.measure, args.audit, args.isolated, args.checkpoint)
         finally:
             try:
                 _release_fixture(parent, args.files, args.width)

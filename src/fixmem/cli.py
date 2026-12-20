@@ -523,7 +523,8 @@ def cmd_analyze(args: argparse.Namespace, *, inventory: Inventory | None = None)
 
 def cmd_bench(args: argparse.Namespace) -> int:
     report = index.benchmark(Path(args.path), max_files=args.max_files,
-                             max_seconds=args.max_seconds)
+                             max_seconds=args.max_seconds, max_memory_mb=args.max_memory_mb,
+                             max_cpu_seconds=args.cpu_budget, max_io_bytes=args.io_budget)
     if args.json:
         _emit(report, as_json=True)
     else:
@@ -822,6 +823,8 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     bench_cmd.add_argument("path", nargs="?", default=".")
     bench_cmd.add_argument("--max-files", type=int, default=index.DEFAULT_MAX_FILES)
     bench_cmd.add_argument("--max-seconds", type=float)
+    bench_cmd.add_argument("--max-memory-mb", type=float, help="Per-worker RSS budget in MiB")
+    _resource_options(bench_cmd)
     bench_cmd.add_argument("--json", action="store_true")
     bench_cmd.set_defaults(func=cmd_bench)
 

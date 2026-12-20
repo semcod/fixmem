@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
-import tempfile
 import time
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
@@ -466,46 +465,10 @@ def report_checkpoint(scan: dict[str, Any], *, pending: bool) -> None:
 
 
 def benchmark(root: Path, *, max_files: int = DEFAULT_MAX_FILES,
-              max_seconds: float | None = None) -> dict[str, Any]:
-    """Measure cold and warm incremental index scans and clean up the benchmark DB."""
-    root = Path(root).absolute()
-    state = root / ".fixmem"
-    if root.resolve() != root or not root.is_dir() or state.is_symlink():
-        raise ValueError(f"unsafe benchmark root: {root}")
-    state.mkdir(mode=0o700, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="bench-", dir=state) as folder:
-        database = Path(folder) / "index.sqlite3"
-        started = time.perf_counter()
-        cold = build_index(root, db_path=database, max_files=max_files, max_seconds=max_seconds)
-        cold_seconds = time.perf_counter() - started
-        started = time.perf_counter()
-        warm = build_index(root, db_path=database, max_files=max_files, max_seconds=max_seconds)
-        warm_seconds = time.perf_counter() - started
-        database_bytes = sum(
-            Path(str(database) + suffix).stat().st_size
-            for suffix in ("", "-wal", "-shm")
-            if Path(str(database) + suffix).exists()
-        )
-    try:
-        import resource
-        peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
-    except (ImportError, OSError):
-        peak_rss = observe.rss_bytes()
-    entries = cold["rootEntries"]
-    return {
-        "schema": "fixmem.benchmark/v1",
-        "root": str(root),
-        "entries": entries,
-        "coldSeconds": round(cold_seconds, 6),
-        "warmSeconds": round(warm_seconds, 6),
-        "coldEntriesPerSecond": round(entries / cold_seconds, 1) if cold_seconds > 0 else 0.0,
-        "warmEntriesPerSecond": round(entries / warm_seconds, 1) if warm_seconds > 0 else 0.0,
-        "warmReused": warm["reused"],
-        "complete": cold["complete"] and warm["complete"],
-        "coldStoppedReason": cold["stoppedReason"],
-        "warmStoppedReason": warm["stoppedReason"],
-        "databaseBytes": database_bytes,
-        "peakRssBytes": peak_rss,
-        "benchmarkDatabaseRemoved": True,
-        "projectDataReadOnly": True,
-    }
+              max_seconds: float | None = None, max_memory_mb: float | None = None,
+              max_cpu_seconds: float | None = None, max_io_bytes: int | None = None) -> dict[str, Any]:
+    """Measure two full traversals using independent workers and one private database."""
+    from .benchmark import measure
+
+    return measure(root, max_files=max_files, max_seconds=max_seconds, max_memory_mb=max_memory_mb,
+                   max_cpu_seconds=max_cpu_seconds, max_io_bytes=max_io_bytes)

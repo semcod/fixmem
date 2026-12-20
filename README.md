@@ -88,6 +88,15 @@ remain visible with `unrepresentable-path` and are skipped even with
 
 `fixmem audit` walks a project (or every project under a workspace with `--recursive`, including projects without `.cache`) and reports known regenerable paths that are missing from `.cache`; `--write` merges safe suggestions into the file. `fixmem index PATH --json` maintains a persistent SQLite metadata index at `.fixmem/index.sqlite3` (ignored by `.fixmem/.gitignore`). Scans write new versions only for changed and added rows, retire removed rows and publish the generation in one transaction. An interrupted scan or reset preserves the previous rows. Read errors persist until the directory succeeds on retry. One writer holds the database lock across checkpoints. `--max-files`, `--max-seconds` and `--max-memory-mb` stop a scan with a checkpoint and a `stoppedReason`; `--resume` continues from the saved pending directories and only removes unseen rows after a complete scan. `--reset` rebuilds the root entries, and the command exits non-zero when a scan is incomplete. `fixmem bench PATH --json` measures cold and warm index scans, throughput, peak RSS and removes its temporary benchmark database.
 
+`fixmem bench PATH --max-memory-mb 64 --json` starts a fresh interpreter
+for each traversal. Cold means a new private database. Warm means that
+the second process reads the same database. Both traverse the tree, and
+neither flushes OS caches. Each reports its own elapsed time, PID, peak RSS
+in bytes, and available I/O counters. A cold stop suppresses the warm run.
+Successful completion requires a stable inventory, valid measurements and
+confirmed removal of the private directory. If cleanup fails, inspect
+`remainingDirectory` and `cleanupError`. No project cleanup plan is run.
+
 `fixmem analyze PATH --json` reports source locations for filesystem operations.
 It reads Python ASTs, including assignments, pathlib expressions, simple
 f-strings, common standard-library import aliases and literal environment defaults,
