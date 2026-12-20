@@ -50,8 +50,8 @@ class WorkspaceConflictTests(unittest.TestCase):
         self.assertNotIn(str(self.storage / "private"), output.getvalue())
         return json.loads(output.getvalue())
 
-    def assert_preserved(self):
-        self.assertEqual(self.declaration.read_bytes(), self.contents)
+    def assert_preserved(self, declaration=None):
+        self.assertEqual(self.declaration.read_bytes(), self.contents if declaration is None else declaration)
         self.assertEqual((self.storage / "private").read_bytes(), b"operator data")
         self.assertEqual((self.storage / ".cache").read_bytes(), self.contents)
         for project in (self.healthy, self.problem):
@@ -80,7 +80,7 @@ class WorkspaceConflictTests(unittest.TestCase):
                 self.assertFalse(self.invoke("optimize", self.root, "--target-free", "1", status=1)["complete"])
                 self.assert_preserved()
 
-    def test_known_conflict_blocks_earlier_writes_and_approved_workspace_cleanup(self):
+    def test_known_conflict_blocks_earlier_writes(self):
         (self.problem / "pyproject.toml").touch()
         (self.healthy / "pyproject.toml").touch()
         for args in (("audit", self.root, "--write"), ("cache", "reconcile", self.root, "--apply", "--yes")):
@@ -88,12 +88,23 @@ class WorkspaceConflictTests(unittest.TestCase):
                 result = self.invoke(*args, "--recursive", "--include-nested", status=1)
                 self.assertFalse(result["passed"])
                 self.assert_preserved()
+
+    def test_conflict_blocks_an_otherwise_eligible_cleanup_in_another_project(self):
+        (self.problem / "pyproject.toml").touch()
+        entry = {"pattern": ".pytest_cache", "kind": "directory", "disposition": "generated",
+                 "cleanup": "after-success", "reason": "disposable test output"}
+        declaration = json.dumps({"schema": "wellmanifest.cache/v1", "entries": [entry]}).encode()
+        self.declaration.write_bytes(declaration)
         plan = storage.cleanup_workspace_plan(self.root)
         self.assertFalse(plan["passed"])
+        eligible, conflicted = plan["projects"]
+        self.assertTrue(eligible["passed"])
+        self.assertEqual([item["path"] for item in eligible["candidates"]], [".pytest_cache"])
+        self.assertFalse(conflicted["passed"])
         receipt = storage.apply_workspace_cleanup(self.root, confirmed=True, expected_plan_id=plan["planId"])
         self.assertFalse(receipt["passed"])
         self.assertEqual(receipt["removed"], 0)
-        self.assert_preserved()
+        self.assert_preserved(declaration)
 
     def test_isolated_directory_and_container_are_distinct(self):
         self.assertFalse(self.invoke("cache", "validate", self.problem, "--recursive", status=1)["passed"])
