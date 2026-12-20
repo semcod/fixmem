@@ -23,6 +23,7 @@ policy instead of duplicating its swappiness controller.
 
 ```sh
 fixmem status --json
+fixmem status --pressure . --samples 3 --interval 5s --jsonl
 fixmem storage [PATH] --json
 fixmem cache init [PATH] --artifacts
 fixmem cache add [PATH] PATTERN --kind directory --disposition temporary --cleanup after-success --reason "..."
@@ -634,7 +635,18 @@ The [acceptance report](docs/acceptance-617e311.md) records the consumer
 and offline installation tests. Treat command output as local operational
 data, since plans and observation reports may include paths or arguments.
 
-`fixmem integrations --json` reports whether sibling commands (`fixos`, `fixswap`, `hostguard`, `wellman`) are available on PATH and documents capability boundaries: cache schema, JSONL, advisory-only hostguard integration, and no LLM/network requirement.
+`fixmem status --pressure PATH` samples aggregate RAM, swap, commit use,
+Linux memory and I/O PSI (full avg10), available disk space and inodes.
+Unavailable signals are null. Disk usage includes space reserved from the
+caller. Supply `--inventory REPORT --max-index-age 3600s` to check a saved
+index timestamp, root and generation on each sample. A current result
+does not attest that deeper files are unchanged. No scanning, process names
+or swappiness recommendation are included. The command stays in the foreground
+for 1 to 1000 samples, waiting `--interval` after each completed sample except
+the last (default one sample, one second between samples). JSON returns
+`fixmem.pressure-series/v1`. JSONL flushes one `fixmem.pressure/v1` per sample.
+
+`fixmem integrations --json` reports whether sibling commands (`fixos`, `fixswap`, `hostguard`, `wellman`) are available on PATH and documents capability boundaries. The default does not execute those programs.
 
 ## Ownership boundaries
 

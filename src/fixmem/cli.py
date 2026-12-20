@@ -58,6 +58,33 @@ def _failure(args: argparse.Namespace, message: str, code: int = 1) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
+    if args.pressure is not None:
+        from .pressure import samples
+
+        try:
+            rows = samples(args.pressure, count=args.samples if args.samples is not None else 1,
+                           interval=args.interval if args.interval is not None else 1,
+                           inventory=args.inventory,
+                           max_age=args.max_index_age if args.max_index_age is not None else 3600)
+            if args.json and not getattr(_emit, "jsonl", False):
+                _emit({"schema": "fixmem.pressure-series/v1", "samples": list(rows)}, as_json=True)
+            else:
+                for row in rows:
+                    if args.json:
+                        _emit(row, as_json=True)
+                    else:
+                        host = row["host"]
+                        fields = " ".join(f"{key}={value if value is not None else 'unknown'}"
+                                          for key, value in host.items())
+                        print(f"{row['sampledAt']} {fields} index={row['index']['status']}")
+                    sys.stdout.flush()
+        except ValueError as error:
+            return _failure(args, str(error), 2)
+        except KeyboardInterrupt:
+            return _failure(args, "pressure sampling interrupted", 130)
+        return 0
+    if any(value is not None for value in (args.inventory, args.max_index_age, args.samples, args.interval)):
+        return _failure(args, "sampling options require --pressure PATH", 2)
     payload = memory.memory_status(limit=args.limit)
     if args.json:
         _emit(payload, as_json=True)
@@ -698,6 +725,11 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     status = sub.add_parser("status", help="Show RAM/swap snapshot and top processes")
     status.add_argument("--json", action="store_true")
     status.add_argument("--limit", type=int, default=10)
+    status.add_argument("--pressure", type=Path, metavar="PATH", help="Aggregate host and disk pressure only")
+    status.add_argument("--samples", type=int, help="Foreground sample count from 1 to 1000 (default 1)")
+    status.add_argument("--interval", type=_timeout, help="Wait between samples, e.g. 5s (default 1s)")
+    status.add_argument("--max-index-age", type=_timeout, help="Index expiry age in seconds (default 3600)")
+    _inventory_option(status)
     status.set_defaults(func=cmd_status)
 
     storage_cmd = sub.add_parser("storage", help="Show filesystem usage")
