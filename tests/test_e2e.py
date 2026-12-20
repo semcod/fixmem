@@ -25,8 +25,36 @@ class CliWorkflowTests(unittest.TestCase):
         )
         return result
 
-    @unittest.skipUnless(sys.platform == "linux" and shutil.which("git"),
-                         "requires Git, descriptor-based apply and Linux counters")
+    @staticmethod
+    def fleet(workspace, count, *, git=None):
+        projects = []
+        keep = {}
+        for i in range(count):
+            repo = workspace / f"group-{i % 4}" / f"repo-{i:03}"
+            repo.mkdir(parents=True)
+            projects.append(repo)
+            if git:
+                subprocess.run(["git", "init", "--quiet", "--template="], cwd=repo, env=git, check=True)
+            else:
+                (repo / "pyproject.toml").write_bytes(b"[tool.fixture]\n")
+            (repo / ".pytest_cache").mkdir()
+            (repo / ".pytest_cache/state").write_text(f"state-{i}")
+            (repo / "runtime").mkdir()
+            (repo / "runtime/unknown.bin").write_bytes(f"unknown-{i}".encode())
+            (repo / ".env").write_text("protected")
+            (repo / ".cache").write_text(json.dumps({
+                "schema": "wellmanifest.cache/v1",
+                "entries": [{"pattern": ".pytest_cache", "kind": "directory",
+                             "disposition": "generated", "cleanup": "after-success",
+                             "reason": "disposable test cache"}],
+            }) + "\n", encoding="utf-8", newline="\n")
+            for name in (".env", ".cache", "runtime/unknown.bin"):
+                keep[repo / name] = (repo / name).read_bytes()
+        return projects, keep
+
+    @unittest.skipUnless(sys.platform in {"linux", "darwin"} and shutil.which("git")
+                         and os.scandir in os.supports_fd and os.unlink in os.supports_dir_fd,
+                         "requires Git, persistent indexing and descriptor-based apply")
     def test_inventory_and_approved_cleanup_of_a_git_fleet(self):
         count = 104
         phases = {}
@@ -42,28 +70,9 @@ class CliWorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             top = Path(temporary).resolve()
             workspace = top / "fleet"
-            projects = []
-            keep = {}
-            for i in range(count):
-                repo = workspace / f"group-{i % 4}" / f"repo-{i:03}"
-                repo.mkdir(parents=True)
-                projects.append(repo)
-                # No global templates, hooks, user configuration, remotes or commits.
-                env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-                subprocess.run(["git", "init", "--quiet", "--template="], cwd=repo, env=env, check=True)
-                (repo / ".pytest_cache").mkdir()
-                (repo / ".pytest_cache/state").write_text(f"state-{i}")
-                (repo / "runtime").mkdir()
-                (repo / "runtime/unknown.bin").write_bytes(f"unknown-{i}".encode())
-                (repo / ".env").write_text("protected")
-                (repo / ".cache").write_text(json.dumps({
-                    "schema": "wellmanifest.cache/v1",
-                    "entries": [{"pattern": ".pytest_cache", "kind": "directory",
-                                 "disposition": "generated", "cleanup": "after-success",
-                                 "reason": "disposable test cache"}],
-                }) + "\n")
-                for name in (".env", ".cache", "runtime/unknown.bin"):
-                    keep[repo / name] = (repo / name).read_bytes()
+            # No global templates, hooks, user configuration, remotes or commits.
+            env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+            projects, keep = self.fleet(workspace, count, git=env)
             # One declared cache contains a protected file, another contains tracked data.
             protected = projects[0] / ".pytest_cache/.env"
             protected.write_bytes(b"protected nested content")
@@ -76,7 +85,10 @@ class CliWorkflowTests(unittest.TestCase):
             self.assertTrue(bench["complete"] and bench["benchmarkDatabaseRemoved"])
             self.assertLessEqual(bench["peakRssBytes"], 64 << 20)
             self.assertEqual(bench["warmReused"], bench["entries"])
-            common = ("audit", workspace, "--recursive", "--include-nested", "--memory-budget", "64MiB")
+            common = ("audit", workspace, "--recursive", "--include-nested")
+            if sys.platform == "linux":
+                # Only the Linux helper can bound Git subprocess memory.
+                common += ("--memory-budget", "64MiB")
             paused = run("pause", *common, "--incremental", "--max-entries", 313, status=1)
             self.assertFalse(paused["complete"])
             self.assertEqual(paused["inventory"]["scanned"], 313)
@@ -113,6 +125,68 @@ class CliWorkflowTests(unittest.TestCase):
                                   "approvedRemovals": applied["removed"], "entries": bench["entries"],
                                   "cold": bench["cold"], "warm": bench["warm"],
                                   "paused": 313, "remaining": current["scanned"]}, sort_keys=True))
+
+    def test_read_only_fleet_without_git_or_persistent_state(self):
+        count = 104
+        phases = {}
+
+        def run(*arguments):
+            start = time.monotonic()
+            result = self.run_cli(*map(str, arguments), "--jsonl")
+            phases[arguments[0]] = round(time.monotonic() - start, 6)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout[:1000])
+            self.assertEqual(len(result.stdout.splitlines()), 1)
+            return json.loads(result.stdout)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary).resolve() / "fleet"
+            projects, keep = self.fleet(workspace, count)
+            tagged = set()
+            for number, repo in enumerate(projects):
+                folder = repo / ".custom-engine/index"
+                folder.mkdir(parents=True)
+                marker = folder / "CACHEDIR.TAG"
+                if number % 4:
+                    marker.write_bytes(b"not a cache signature\n")
+                else:
+                    marker.write_bytes(b"Signature: 8a477f597d28d172789f06886806bc55\n")
+                    tagged.add(str(repo))
+                (folder / "dane-źródłowe").write_bytes(b"requires review")
+                for path in (repo / ".pytest_cache/state", repo / "pyproject.toml", marker, folder / "dane-źródłowe"):
+                    keep[path] = path.read_bytes()
+            # A user cache on the grouping directory does not belong to any project.
+            outside = workspace / ".cache/do-not-touch"
+            outside.parent.mkdir()
+            outside.write_bytes(b"preserve")
+            keep[outside] = outside.read_bytes()
+            flags = (workspace, "--recursive", "--include-nested")
+            discovery = run("discover", *flags)
+            self.assertEqual({row["root"] for row in discovery["projects"]}, set(map(str, projects)))
+            audited = run("audit", *flags, "--include-hidden")
+            self.assertTrue(audited["passed"])
+            self.assertEqual(audited["projectCount"], count)
+            self.assertEqual(audited["summary"]["undeclared"], len(tagged))
+            found = set()
+            for project in audited["projects"]:
+                for row in project["undeclared"]:
+                    self.assertEqual(row["path"], ".custom-engine/index")
+                    self.assertEqual(row["source"], "cachedir-tag")
+                    self.assertTrue(row["reviewRequired"])
+                    self.assertFalse(row["safeToWrite"])
+                    found.add(project["root"])
+            self.assertEqual(found, tagged)
+            preview = run("cache", "reconcile", *flags, "--include-hidden")
+            self.assertEqual(len(preview["projects"]), count)
+            self.assertTrue(preview["dry_run"] and preview["passed"])
+            self.assertFalse(any(row["diff"]["added"] for row in preview["projects"]))
+            self.assertFalse((workspace / ".fixmem").exists())
+            self.assertFalse(any((repo / ".fixmem").exists() for repo in projects))
+            for path, contents in keep.items():
+                self.assertEqual(path.read_bytes(), contents, str(path))
+            if os.environ.get("FIXMEM_FLEET_METRICS") == "1":
+                print(json.dumps({"schema": "fixmem.read-only-fleet-test/v1", "projects": count,
+                                  "phaseSeconds": phases, "checkedFiles": len(keep),
+                                  "reviewRequired": len(found)}, sort_keys=True))
 
     def test_full_workflow_from_cache_to_observe_and_index(self):
         with tempfile.TemporaryDirectory() as temporary:
