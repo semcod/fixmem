@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- `fixmem index` supports `--max-seconds` budgets, persisted checkpoints and `--resume` without pruning previous rows until a complete scan
 - `fixmem index PATH --json` maintains an incremental SQLite inventory index at `.fixmem/index.sqlite3` with reuse, changed/added/removed counters and truncation-safe updates
 - `fixmem observe PATH -- COMMAND...` records created/modified/deleted paths from a command and classifies newly created cache candidates without deleting anything
 - Read-only `fixmem optimize PATH --target-free 30GiB --strategy min-regeneration-cost --dry-run` plans a minimal-cost subset of cleanup candidates to reach a free-space target without deleting anything
