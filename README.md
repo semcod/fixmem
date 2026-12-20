@@ -70,7 +70,10 @@ By default `--write`/`reconcile --apply` adds only safe cache suggestions; revie
 `fixmem analyze PATH --json` reports source locations for filesystem operations.
 It reads Python ASTs, including assignments, pathlib expressions, simple
 f-strings and literal environment defaults,
-and recognizes literal destinations in common JS/TS calls and shell commands.
+and recognizes literal destinations in common JS/TS calls, shell commands
+and Make recipes. It distinguishes sources from copy and rename destinations.
+The text recognizers support a limited subset of Node path joins, shell
+assignments and redirections, and single-line Make variables and targets.
 For example, `Path("runtime/custom-index").mkdir()` produces review-only
 evidence with `cleanup: never`. Unknown names do not count as cache candidates.
 Source references cannot prove that a command ran or that its output is

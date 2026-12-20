@@ -28,9 +28,11 @@ Discovery reads up to 512 KiB per root manifest and skips larger inputs.
 Supported settings include Ruff cache-dir, mypy and pytest cache_dir,
 Jest cacheDirectory and coverageDirectory, and package config.cacheDir.
 Python 3.10 supports a subset of TOML with simple single-line literal settings.
-Makefile analysis recognizes a single literal target followed by a tabbed
-recipe and excludes explicitly phony targets. It never evaluates scripts or
-expands variables. Custom output suggestions require manual review.
+Default Makefile discovery recognizes a literal target followed by a
+tabbed recipe and excludes explicitly phony targets. Opt-in source analysis
+also recognizes literal assignments and simple recipe destinations.
+Neither evaluates shell expressions or imports project code.
+Custom output suggestions require manual review.
 
 For example, a project with an existing .custom-engine/index directory and
 the following pyproject.toml setting reports Ruff as a possible producer.
@@ -405,3 +407,14 @@ rejects policy fields, commands, unsafe paths and unsupported versions.
 Every profile-only result stays read-only and needs review. Known paths
 containing protected data are screened again before suggestion writes.
 The parent audit also respects nested declaration and repository boundaries.
+
+
+## Source destination checks
+
+Tests cover Python open modes and OS flags, keyword destinations, Node
+copy and rename targets, path joins, simple template literals, shell
+redirection and option operands, Make variables and the current target.
+Unknown expressions are skipped. The recognizers operate on single lines
+up to 4,096 characters for shell, Make and JavaScript. They do not model
+general shell expansion, dynamic working directories, JavaScript scope or
+the complete Make language. Treat the results as review evidence only.

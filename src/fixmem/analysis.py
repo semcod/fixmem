@@ -6,13 +6,12 @@ import ast
 import hashlib
 import os
 import re
-import shlex
 import stat
 import time
 from pathlib import Path
 from typing import Any
 
-from . import audit, profiles, safety
+from . import audit, literals, profiles, safety
 from .fileio import regular_header
 from .inventory import Inventory
 
@@ -99,7 +98,7 @@ def _finding(relative: str, line: int, language: str, operation: str,
 
 def _record(findings, relative, line, language, operation, literal):
     path = _safe_pattern(literal, "")
-    if (not path or path == "." or re.match(r"^[A-Za-z]:", path)
+    if (not path or path == "." or safety.is_protected_path(path) or re.match(r"^[A-Za-z]:", path)
             or any(c in path for c in "$*?[]{}\x00\n\r`")):
         return
     names = _names_in_literal(path)
@@ -107,7 +106,7 @@ def _record(findings, relative, line, language, operation, literal):
         item = _finding(relative, line, language, operation, path, name)
         if not names or operation in {"unlink", "remove", "rmtree", "rm", "rmdir", "truncate"}:
             item.update(disposition="evidence", cleanup="never", confidence="low",
-                        kind="directory" if operation.startswith("mkdir") else "any",
+                        kind="directory" if operation in {"mkdir", "makedirs"} else "any",
                         reviewRequired=True, reason="Source reference only, regeneration unknown")
         findings.append(item)
 
@@ -159,10 +158,19 @@ def _destination(node, bindings):
     receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
     path = _literal(receiver, bindings)
     keywords = {kw.arg: kw.value for kw in node.keywords}
-    if name == "open":
+    if name == "open" and receiver is not None and ast.unparse(receiver) == "os":
+        flags = keywords.get("flags", node.args[1] if len(node.args) > 1 else None)
+        if flags is None or not any(
+            isinstance(child, ast.Attribute) and ast.unparse(child.value) == "os"
+            and child.attr in {"O_WRONLY", "O_RDWR", "O_APPEND", "O_CREAT", "O_TRUNC"}
+            for child in ast.walk(flags)
+        ):
+            return None
+    elif name == "open":
         offset = 0 if path is not None else 1
         mode = keywords.get("mode", node.args[offset] if len(node.args) > offset else None)
-        if not any(flag in (_literal(mode, bindings) or "") for flag in "wax+"):
+        mode = _literal(mode, bindings) or ""
+        if not re.fullmatch(r"[rwaxbt+]{1,4}", mode) or not any(flag in mode for flag in "wax+"):
             return None
     if name in {"copy", "copyfile", "copy2", "move"}:
         if receiver is not None and ast.unparse(receiver) != "shutil":
@@ -249,28 +257,13 @@ def _analyze_python(relative: str, text: str) -> list[dict[str, Any]]:
     return findings
 
 
-_JS_DESTINATION = re.compile(
-    r"""\b(mkdir|writeFile|appendFile|createWriteStream|unlink|rmdir|rm|truncate)(?:Sync)?\s*\(\s*(['"])([^'"\\]+)\2\s*(?=[,)])"""
-)
-
-
 def _analyze_text(relative: str, text: str, language: str) -> list[dict[str, Any]]:
     findings = []
-    for line_number, line in enumerate(text.splitlines(), 1):
-        if language == "shell":
-            try:
-                words = shlex.split(line, comments=True)
-            except ValueError:
-                continue
-            if words and words[0] in {"mkdir", "touch", "rm", "rmdir"}:
-                for word in words[1:]:
-                    if word.startswith(("#", ";", "|", "&", ">")):
-                        break
-                    if not word.startswith("-"):
-                        _record(findings, relative, line_number, language, words[0], word)
-        elif not line.lstrip().startswith(("//", "/*", "*")):
-            for match in _JS_DESTINATION.finditer(line):
-                _record(findings, relative, line_number, language, match[1], match[3])
+    writes = {"shell": literals.shell_writes, "make": literals.make_writes}.get(
+        language, literals.javascript_writes
+    )
+    for line, operation, literal in writes(text):
+        _record(findings, relative, line, language, operation, literal)
     return findings
 
 
@@ -304,8 +297,9 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
                 stopped_reason = "max-seconds"
                 break
             entry = Path(current) / name
-            language = SOURCE_LANGUAGES.get(entry.suffix.casefold())
-            if language is None:
+            language = ("make" if entry.name in {"Makefile", "GNUmakefile", "makefile"}
+                        else SOURCE_LANGUAGES.get(entry.suffix.casefold()))
+            if language is None or safety.protected_name(name):
                 continue
             if max_files is not None and files_scanned >= max_files:
                 truncated = True
