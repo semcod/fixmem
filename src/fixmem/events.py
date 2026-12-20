@@ -8,6 +8,8 @@ import struct
 import sys
 from pathlib import Path
 
+from .fileio import pinned_directory
+
 _HEADER = struct.Struct("=iIII")
 _OPERATIONS = {
     0x0002: "modify", 0x0004: "attribute", 0x0008: "close-write",
@@ -19,9 +21,8 @@ _UNMOUNT = 0x2000
 _OVERFLOW = 0x4000
 _IGNORED = 0x8000
 _ONLYDIR = 0x01000000
-_DONT_FOLLOW = 0x02000000
 _ISDIR = 0x40000000
-_MASK = sum(_OPERATIONS) | _DELETE_SELF | _MOVE_SELF | _ONLYDIR | _DONT_FOLLOW
+_MASK = sum(_OPERATIONS) | _DELETE_SELF | _MOVE_SELF | _ONLYDIR
 
 
 class Events:
@@ -60,12 +61,22 @@ class Events:
     def watch(self, relative: str) -> None:
         if self.fd < 0:
             return
-        raw = os.fsencode(self.root / relative)
-        self.path_bytes += len(raw)
+        if Path(relative).is_absolute() or ".." in Path(relative).parts:
+            self.invalidate("watch-failed")
+            return
+        path = self.root / relative
+        self.path_bytes += len(os.fsencode(path))
         if len(self.paths) >= 32768 or self.path_bytes > 4 * 1024**2:
             self.invalidate("watch-limit")
             return
-        wd = self._add(self.fd, raw, _MASK)
+        # Follow only our own live descriptor. A final-component inotify
+        # flag cannot protect the intermediate directories of a pathname.
+        try:
+            with pinned_directory(path) as directory:
+                wd = self._add(self.fd, os.fsencode(f"/proc/self/fd/{directory}"), _MASK)
+        except (ValueError, OSError):
+            self.invalidate("watch-failed")
+            return
         if wd < 0:
             self.invalidate("watch-failed")
         elif wd in self.paths and self.paths[wd] != relative:

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from . import index_store, observe
 from .budget import ScanBudget
 from .fileio import checked_path, pinned_directory
-from .inventory import directory_stamp
+from .inventory import directory_signature, directory_stamp
 from .mounts import identity as _mount_id, snapshot as _mount_ids
 
 if TYPE_CHECKING:
@@ -153,9 +153,22 @@ def signature(info: os.stat_result, path: Path, mounts: dict[str, int]) -> tuple
 
 def _checkpoint_path(root: Path, relative: str) -> Path:
     if (not isinstance(relative, str) or "\x00" in relative or Path(relative).is_absolute()
-            or ".." in Path(relative).parts or (relative and Path(relative).as_posix() != relative)):
+            or relative == "." or ".." in Path(relative).parts
+            or observe.OBSERVE_SKIP.intersection(Path(relative).parts)
+            or (relative and Path(relative).as_posix() != relative)):
         raise ValueError("unsafe checkpoint directory")
     return root / relative
+
+
+def _queued_path(db: sqlite3.Connection, root: Path, relative: str) -> Path:
+    path = _checkpoint_path(root, relative)
+    if relative and not db.execute(
+        "SELECT 1 FROM versions v JOIN roots r ON v.root_id=r.id "
+        "WHERE r.root=? AND v.path=? AND v.kind='directory' AND v.retired IS NULL",
+        (str(root), relative),
+    ).fetchone():
+        raise ValueError("unsafe checkpoint directory outside the working inventory")
+    return path
 
 
 def _read_error(error: Exception, directory: str) -> str:
@@ -172,10 +185,9 @@ def _read_error(error: Exception, directory: str) -> str:
 @contextmanager
 def _directory_entries(path: Path):
     with pinned_directory(path) as fd:
-        if not os.path.samestat(path.lstat(), os.fstat(fd)):
-            raise OSError(f"directory changed during open: {path}")
+        opened = directory_signature(os.fstat(fd))
         with os.scandir(fd) as entries:
-            yield entries
+            yield opened, entries
 
 
 def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
@@ -183,15 +195,14 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
                     budget: ScanBudget, stamp: str | None) -> tuple[int, int, int, str | None, str]:
     """Stream a directory. The caller rolls back this unit on any read error."""
     current = _checkpoint_path(root, relative)
-    initial = directory_stamp(current)
-    if stamp is not None and stamp != initial:
-        raise OSError(f"directory changed before resume: {current}")
     stopped = None
     listing = index_store.Directory(connection, str(root), relative, generation, reset,
                                     stamp is not None, time.time())
     mount_id = _mount_id(current, mounts)
     prefix = str(current).rstrip("/") + "/"
-    with _directory_entries(current) as iterator:
+    with _directory_entries(current) as (initial, iterator):
+        if stamp is not None and stamp != initial:
+            raise OSError(f"directory changed before resume: {current}")
         for entry in iterator:
             if entry.name in observe.OBSERVE_SKIP and entry.is_dir(follow_symlinks=False):
                 continue
@@ -300,7 +311,7 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
             ).fetchone()
             restarted = previous_stamp != (root_stamp,)
             if not restarted and first is not None:
-                pending_path = _checkpoint_path(root, first[1])
+                pending_path = _queued_path(connection, root, first[1])
                 try:
                     current_stamp = directory_stamp(pending_path)
                     restarted = first[2] is not None and first[2] != current_stamp
@@ -328,7 +339,7 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
             stopped_reason = budget.stop()
             if stopped_reason:
                 break
-            _checkpoint_path(root, row[1])
+            _queued_path(connection, root, row[1])
             if watch and watch.stream:
                 watch.stream.watch(row[1])
             connection.execute("SAVEPOINT directory")

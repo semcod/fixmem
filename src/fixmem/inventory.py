@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .budget import BudgetExceeded, ScanBudget
-from .fileio import open_regular
+from .fileio import PINNED_READS, checked_path, open_regular, pinned_directory
 
 SCHEMA_VERSION = "7"
 
@@ -19,11 +19,24 @@ class StaleListing(ValueError):
     """A stored directory listing needs a new scan."""
 
 
+def directory_signature(info: os.stat_result) -> str:
+    return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+
 def directory_stamp(path: Path) -> str:
-    info = path.lstat()
+    # lstat alone follows aliases in earlier components. This also runs
+    # before resuming a checkpoint supplied on disk.
+    if PINNED_READS:
+        try:
+            with pinned_directory(path) as folder:
+                info = os.fstat(folder)
+        except ValueError as error:
+            raise NotADirectoryError(str(path)) from error
+    else:
+        info = checked_path(path).lstat()
     if not stat.S_ISDIR(info.st_mode):
         raise NotADirectoryError(str(path))
-    return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+    return directory_signature(info)
 
 
 class Inventory:

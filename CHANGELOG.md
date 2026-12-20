@@ -26,6 +26,7 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Check pending directory membership before resuming the index and attach inotify watches through pinned directory descriptors.
 - Reject empty reproduction targets as verification evidence, including when a legacy report is reused for planning.
 - Write large CLI reports in batches to avoid holding a second full JSON or JSONL document in memory.
 - Bound transient Python parser allocations on budgeted Linux audits and surface incomplete source analysis in the enclosing project and workspace reports.
