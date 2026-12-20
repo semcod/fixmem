@@ -88,9 +88,8 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 - [x] Publish by generation pointer and reconcile bounded inotify batches.
 - [x] Check mount-specific planning and deduplicate matching paths and
       shared inodes in project and workspace summaries.
-- [x] FM-401 negotiate versions with trusted sibling tools. The local
-      fixswap source passed the contract via a disposable launcher.
-- [ ] Verify rollout with the installed fixswap CLI in PLF-004.
+- [x] FM-401 negotiate versions with trusted sibling tools. The installed
+      fixswap 0.9.83 wheel passed the local read-only contract checks.
 
 ### Remaining acceptance checks
 

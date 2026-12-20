@@ -241,14 +241,16 @@ strace -f -qq -c -e trace=%file,getdents64,fsync,fdatasync -U calls,errors,name 
 
 ### Optional local probes
 
-The probe run in `016-criteria-adapters-live.log` used an isolated disposable
-root, installed fixos 2.8.0, hostguard 0.1.0, Wellman 0.25.0 and the example
-`wellmanifest/hostguard/examples/linux-host.hostguard.json`. Fixswap was absent
-from PATH. A disposable launcher imported the local fixswap source and used
-its OpenAPI operation contract 0.9.5. This checks its real command interface
-without verifying a distributed fixswap installation. All four responses
-passed validation. The marker and swappiness value were unchanged. The
-probes need trusted executables and can read files visible to the caller.
+The probe run in `016-criteria-adapters-wheel.log` used a disposable
+root, installed fixos 2.8.0, fixswap 0.9.83, hostguard 0.1.0, Wellman
+0.25.0 and the example `wellmanifest/hostguard/examples/linux-host.hostguard.json`.
+The sibling fixswap wheel has SHA-256
+`bc9dab9aee291c26e8ac73713a19babd2d81a93470d8da32ff1792ac3b218ab3`.
+Its dependencies uribus 0.1.0 and uritime-urtlog 0.4.3 were checked
+against the sibling lockfile before local installation. The installed
+CLI reported OpenAPI operation contract 0.9.5. All four responses passed
+validation. The marker and swappiness value were unchanged. The probes
+need trusted executables and can read files visible to the caller.
 No live integration ran by default.
 
 ```sh
