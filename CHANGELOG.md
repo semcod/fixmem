@@ -7,6 +7,7 @@
 - Workspace cleanup locks all projects and prepares receipts before execution. A bounded progress record identifies the last attempted path after interruption.
 - Refuse removal without descriptor support, across nested mounts or after moving a checked directory. Empty reproduced outputs can no longer qualify as verified regeneration.
 - Protect XDG state, data and configuration even inside a cache folder. Missing home information and late aliases block removal.
+- Recheck all reviewed targets after preparing receipts. Newly open or tracked paths, new Compose mounts and stale regeneration inputs block the group before the first removal.
 
 ### Added
 - Opt in to local operation events with `--event-log`. Inspect the history and export Planfile or Koru records through `integrations --replay`.
@@ -76,7 +77,7 @@
 - The receipt is written before the first removal
 
 ### Changed
-- Workspace cleanup planning/apply shares one open-file process snapshot and one Git index across projects
+- Workspace cleanup shares one open-file snapshot and Git index per phase across projects.
 - `clean --apply` skips `cleanup: manual` entries unless `--include-manual` is given
 - Cleanup plans include a deterministic `planId`; `--expect-plan PLAN_ID` rejects a changed plan before removal
 

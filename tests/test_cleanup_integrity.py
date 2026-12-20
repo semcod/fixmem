@@ -77,16 +77,18 @@ class CleanupIntegrityTests(unittest.TestCase):
 
         def problem(path, *, allow_databases=False, manifest=None):
             calls.append(path)
-            return None if len(calls) == 1 else "database-file"
+            return "database-file" if approval.called else None
 
         with mock.patch.object(safety, "open_paths", return_value=(set(), 0)), \
+                mock.patch("fixmem.event_commands.approved") as approval, \
                 mock.patch.object(safety, "content_problem", side_effect=problem):
             receipt = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=plan["planId"])
+        approval.assert_called_once_with(plan["planId"])
         self.assertFalse(receipt["passed"])
         self.assertEqual(receipt["status"], "completed-with-errors")
         self.assertEqual(receipt["failed"][0]["error"], "database-file")
         self.assertTrue((self.root / "out").exists())
-        self.assertGreaterEqual(len(calls), 2)
+        self.assertGreaterEqual(len(calls), 3)
 
     def test_allow_hidden_processes_is_explicit(self):
         (self.root / "out").mkdir()

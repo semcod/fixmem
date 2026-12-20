@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, closing, nullcontext
 from pathlib import Path
 from typing import Any
@@ -879,8 +879,49 @@ def _declaration_stamp(root: Path, identity: list[int]) -> bytes:
         return stamp(os.stat(".cache", dir_fd=project, follow_symlinks=False))
 
 
+SelectionCheck = Callable[[Path, str, set[Path]], None]
+
+
+def _recheck_targets(plan: dict[str, Any], processes: safety.ProcessSnapshot, git: safety.GitIndex,
+                     targets: set[Path], check_selection: SelectionCheck | None) -> tuple[bytes, dict | None]:
+    """Recheck the reviewed set after receipt I/O without adding any new paths."""
+    root = Path(plan["root"])
+    identity = plan["projectIdentity"]
+    revision = _declaration_stamp(root, identity)
+    if not plan["candidates"]:
+        if (cachefile.load_snapshot(root)[1] != plan["declarationSha256"]
+                or _declaration_stamp(root, identity) != revision):
+            raise ValueError("declaration changed after preflight")
+        return revision, None
+
+    policy = plan["policy"]
+    live = _eligible(root, include_manual=policy["includeManual"],
+                     allow_hidden_processes=policy["allowUnverifiedOpenFiles"],
+                     image_roots=[Path(name) for name in policy["imageRoots"]],
+                     process_snapshot=processes.observed, git_index=git)
+    if not live["passed"]:
+        raise ValueError(live["error"])
+    if (live["declarationSha256"] != plan["declarationSha256"] or live["projectIdentity"] != identity
+            or live["policy"] != policy or _declaration_stamp(root, identity) != revision):
+        raise ValueError("declaration or policy changed after preflight")
+    available = {item["path"]: item for item in live["candidates"]}
+    skipped = {item["path"]: item["reason"] for item in live["skipped"]}
+    for item in plan["candidates"]:
+        name = item["path"]
+        current = available.get(name)
+        if current is None or any(item[key] != value for key, value in current.items()):
+            return revision, {"path": name, "error": skipped.get(name, "path changed after plan")}
+        if check_selection is not None:
+            try:
+                check_selection(root, name, targets)
+            except (OSError, ValueError) as error:
+                return revision, {"path": name, "error": str(error)}
+    return revision, None
+
+
 def _apply_locked_group(plans: list[dict[str, Any]], *, approval_id: str,
-                        allow_unreceipted: bool) -> list[dict[str, Any]]:
+                        allow_unreceipted: bool,
+                        check_selection: SelectionCheck | None = None) -> list[dict[str, Any]]:
     """All locks and approvals are checked by the caller before any removal."""
     targets = {Path(plan["root"]) / item["path"] for plan in plans for item in plan["candidates"]}
     records = [CleanupReceipt(plan, approval_id, targets, _write_receipt) for plan in plans]
@@ -895,18 +936,19 @@ def _apply_locked_group(plans: list[dict[str, Any]], *, approval_id: str,
                 break
             prepared.append(record)
         else:
-            # Editors outside fixmem need not respect our advisory locks.
+            # A caller's cached snapshots and the initial planning pass cannot
+            # authorize removal after a potentially slow receipt write.
+            processes, git = safety.ProcessSnapshot(), safety.GitIndex()
             for record, plan in zip(records, plans):
                 try:
-                    revision = _declaration_stamp(record.root, plan["projectIdentity"])
-                    if (cachefile.load_snapshot(record.root)[1] != record.data["declarationSha256"]
-                            or _declaration_stamp(record.root, plan["projectIdentity"]) != revision):
-                        raise ValueError("declaration changed after preflight")
-                    revisions.append(revision)
+                    revision, failure = _recheck_targets(plan, processes, git, targets, check_selection)
                 except (OSError, ValueError) as error:
-                    record.data["failed"].append({"path": ".cache", "error": str(error)})
+                    failure = {"path": ".cache", "error": str(error)}
+                if failure is not None:
+                    record.data["failed"].append(failure)
                     record.finish("plan-mismatch", allow_unreceipted=allow_unreceipted)
                     break
+                revisions.append(revision)
             else:
                 from .event_commands import approved
                 if records:

@@ -32,11 +32,17 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         self.assertEqual(plan["projectCount"], 3)
         self.assertTrue(plan["passed"])
 
-    def test_workspace_apply_takes_one_process_snapshot(self):
+    def test_workspace_apply_shares_one_process_snapshot_per_phase(self):
         expected = storage.cleanup_workspace_plan(self.root, process_snapshot=(set(), 0))["planId"]
-        with mock.patch.object(safety, "open_paths", return_value=(set(), 0)) as opened:
+        counts = []
+
+        def snapshot():
+            counts.append(len(list(self.root.glob("*/.fixmem/receipts/*.json"))))
+            return set(), 0
+
+        with mock.patch.object(safety, "open_paths", side_effect=snapshot):
             receipt = storage.apply_workspace_cleanup(self.root, confirmed=True, expected_plan_id=expected)
-        self.assertEqual(opened.call_count, 1)
+        self.assertEqual(counts, [0, 3])
         self.assertTrue(receipt["passed"])
         self.assertEqual(receipt["removed"], 3)
         for name in ("one", "two", "three"):

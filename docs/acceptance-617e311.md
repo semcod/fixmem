@@ -78,6 +78,15 @@ interrupt work after successful operations. The receipt and progress file
 show that boundary. No rollback or instantaneous filesystem snapshot is
 implied. The operator should quiesce other writers.
 
+Six additional cases changed protection during receipt I/O or supplied
+stale observations. They originally allowed at least one removal in each
+case. The new group preflight refreshes process visibility and Git once
+for the group. It rechecks declared targets, Compose binds and optimizer
+proofs before recording approval. An open file in the last project,
+lost visibility, a newly tracked file, a bind, a different payload and
+a changed producer input all resulted in zero removals. The single
+snapshot used by a preview cannot suppress this check.
+
 ## P1. Identification and declarations
 
 | ID | Status | What the test establishes |

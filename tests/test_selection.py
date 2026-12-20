@@ -78,6 +78,23 @@ class SelectionTests(unittest.TestCase):
             selection.reviewed_cleanup(self.root, report)
         self.assertTrue((self.root / ".pytest_cache").is_dir())
 
+    def test_recheck_measured_input_after_receipt_io(self):
+        plan = self.plan(repro_reports=[self.measured()], require_offline_repro=True)
+        self.assertEqual([row["path"] for row in plan["selected"]], [".pytest_cache"])
+        write = storage._write_receipt
+
+        def changed(path, receipt):
+            write(path, receipt)
+            if receipt["status"] == "started":
+                (self.root / "input.txt").write_text("updated")
+
+        with patch.object(storage, "_write_receipt", side_effect=changed):
+            result = self.apply(plan)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["removed"], 0)
+        self.assertIn("regeneration inputs changed", result["projects"][0]["failed"][0]["error"])
+        self.assertEqual((self.root / ".pytest_cache/state").read_text(), "disposable")
+
     def test_measured_selection_binds_live_inputs_without_retaining_argv_or_output(self):
         sample = self.measured()
         plan = self.plan(repro_reports=[sample, sample])
@@ -238,7 +255,8 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(result["removed"], 2)
         self.assertEqual(len(result["projects"]), 2)
         self.assertEqual(result["freed_owned_allocated_bytes"], 2 * size)
-        self.assertEqual(self.snapshot.call_count, 1)
+        # One shared snapshot under lock, one shared refresh after preparing receipts.
+        self.assertEqual(self.snapshot.call_count, 2)
         self.assertTrue((self.root / "three/__pycache__").is_dir())
         for project in (one, two):
             self.assertFalse((project / "__pycache__").exists())

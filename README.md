@@ -548,7 +548,7 @@ before following it. This includes a link immediately before a `..`
 component. `cache validate` and `cache verify` reject links even when
 invoked directly on the declaration file.
 
-When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projects with a regular `.cache` (up to `--depth`, default 4) and process all of them together. Workspace cleanup planning takes one process/open-file snapshot and shares one Git index across all projects instead of repeating the work per project. Each project writes its own receipt under `.fixmem/receipts/`; matched directories are removed recursively with their contents, while symlinks, durable/protected/evidence entries and non-matching files are never touched.
+When PATH has no root `.cache`, `fixmem clean` and `scan` discover descendant projects with a regular `.cache` up to `--depth` (default 4). Workspace planning shares a single open-file snapshot and Git index across all projects. During apply, each project first writes its own receipt under `.fixmem/receipts/`. Before the first removal, fixmem takes a fresh shared snapshot and checks Git, Compose, the selected contents and any measured regeneration inputs again. A new protection on any selected path stops the whole group. Keep other writers quiescent during cleanup. Individual paths are checked again during removal, but the operation cannot lock out arbitrary external processes.
 
 `classify`, `explain`, `cache coverage` and `cache verify` are read-only diagnostics; they never delete or modify project data.
 

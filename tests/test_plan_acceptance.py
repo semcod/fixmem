@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,7 @@ class PlanAcceptanceTests(unittest.TestCase):
         self.workspace = Path(folder.name).resolve()
         self.root = self.project("one")
         visible = patch.object(safety, "open_paths", return_value=(set(), 0))
-        visible.start()
+        self.opened = visible.start()
         self.addCleanup(visible.stop)
 
     def project(self, name):
@@ -42,6 +43,80 @@ class PlanAcceptanceTests(unittest.TestCase):
         for project in projects:
             for output in ("first", "second"):
                 self.assertEqual((project / output / "payload").read_text(), "fixture")
+
+    def intervene(self, action):
+        write = storage._write_receipt
+
+        def intervene_once(path, receipt):
+            write(path, receipt)
+            if receipt["status"] == "started" and receipt["root"] == str(self.root):
+                action()
+
+        return patch.object(storage, "_write_receipt", side_effect=intervene_once)
+
+    def test_receipt_io_cannot_hide_a_new_open_file_in_a_later_project(self):
+        other = self.project("two")
+        planned = storage.cleanup_workspace_plan(self.workspace, allow_hidden_processes=True)
+
+        def opened():
+            self.opened.return_value = ({str(other / "second/payload")}, 1)
+
+        with self.intervene(opened), patch("fixmem.event_commands.approved") as approved:
+            result = storage.apply_workspace_cleanup(self.workspace, confirmed=True,
+                                                     allow_hidden_processes=True, expected_plan_id=planned["planId"])
+        self.assertEqual(result["removed"], 0)
+        self.unchanged(self.root, other)
+        approved.assert_not_called()
+        self.assertEqual(result["projects"][-1]["failed"][0], {"path": "second", "error": "open-by-process"})
+
+    def test_caller_supplied_snapshot_cannot_waive_process_visibility(self):
+        expected = storage.cleanup_plan(self.root)["planId"]
+        self.opened.return_value = (set(), 1)
+        receipt = storage.apply_cleanup(self.root, confirmed=True, process_snapshot=(set(), 0),
+                                        expected_plan_id=expected)
+        self.assertEqual(receipt["removed"], [])
+        self.assertEqual(receipt["failed"][0]["error"], "open-files-unverified")
+        self.unchanged(self.root)
+
+    def test_new_compose_bind_blocks_the_whole_group_before_removal(self):
+        expected = storage.cleanup_plan(self.root)["planId"]
+
+        def protect():
+            (self.root / "compose.yaml").write_text("services:\n  web:\n    volumes:\n      - ./second:/data\n")
+
+        with self.intervene(protect):
+            result = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=expected)
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(result["failed"][0], {"path": "second", "error": "compose-bind"})
+        self.unchanged(self.root)
+
+    @unittest.skipUnless(shutil.which("git"), "requires a disposable git repository")
+    def test_git_tracking_changed_during_receipt_io_cannot_reuse_old_listing(self):
+        env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        subprocess.run(["git", "init", "--quiet", "--template="], cwd=self.root, env=env, check=True)
+        listing = safety.GitIndex()
+        expected = storage.cleanup_plan(self.root, git_index=listing)["planId"]
+
+        def track():
+            subprocess.run(["git", "add", "-f", "second/payload"], cwd=self.root, env=env, check=True)
+
+        with self.intervene(track):
+            result = storage.apply_cleanup(self.root, confirmed=True, git_index=listing,
+                                           expected_plan_id=expected)
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(result["failed"][0], {"path": "second", "error": "git-tracked"})
+        self.unchanged(self.root)
+
+    def test_changed_later_tree_aborts_before_starting_first_target(self):
+        expected = storage.cleanup_plan(self.root)["planId"]
+        payload = self.root / "second/payload"
+        with self.intervene(lambda: payload.write_text("changed")):
+            result = storage.apply_cleanup(self.root, confirmed=True, expected_plan_id=expected)
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(result["status"], "plan-mismatch")
+        self.assertEqual(result["failed"][0]["path"], "second")
+        self.assertEqual((self.root / "first/payload").read_text(), "fixture")
+        self.assertEqual(payload.read_text(), "changed")
 
     def test_cli_requires_reviewed_id_even_with_yes(self):
         stdout = io.StringIO()
@@ -117,9 +192,9 @@ def crash(root, item, updates):
         os.kill(os.getpid(), signal.SIGKILL)
     return remove(root, item, updates)
 storage._remove = crash
-storage.apply_cleanup(root, confirmed=True, expected_plan_id=sys.argv[2], process_snapshot=(set(), 0))
+storage.apply_cleanup(root, confirmed=True, expected_plan_id=sys.argv[2], allow_hidden_processes=True)
 """
-        expected = storage.cleanup_plan(self.root)["planId"]
+        expected = storage.cleanup_plan(self.root, allow_hidden_processes=True)["planId"]
         result = subprocess.run([sys.executable, "-c", child, str(self.root), expected],
                                 env={"PYTHONPATH": str(SRC)}, timeout=10)
         self.assertLess(result.returncode, 0)

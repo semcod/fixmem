@@ -127,8 +127,13 @@ def reviewed_cleanup(root: Path, report: Record, *, apply: bool = False, confirm
                                    "warnings": plan["warnings"]} for project, plan in plans.items()]
             return result
         result["status"] = "finished"
+        selected = {project / row["path"]: row for project, rows in grouped.items() for row in rows}
+
+        def recheck(project: Path, name: str, targets: set[Path]) -> None:
+            regeneration.check_selection(project, selected[project / name], targets)
+
         receipts = storage._apply_locked_group(list(plans.values()), approval_id=report["planId"],
-                                               allow_unreceipted=allow_unreceipted)
+                                               allow_unreceipted=allow_unreceipted, check_selection=recheck)
         for receipt in receipts:
             result["projects"].append(receipt)
             result["removed"] += len(receipt["removed"])
