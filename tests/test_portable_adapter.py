@@ -366,7 +366,7 @@ class PortableAdapterTests(unittest.TestCase):
                 self.assertTrue(safety._open_in_tree(self.root / name, sorted(paths)), repr(name))
 
     def test_missing_or_restricted_proc_listing_is_incomplete(self):
-        with mock.patch.object(safety, "PROC_PATH", self.root):
+        with mock.patch.object(safety, "PROC_PATH", self.root), mock.patch.object(safety.sys, "platform", "linux"):
             self.assertEqual(self.real_open_paths(), (set(), 1))
         for options, hidden in ((b"rw,nosuid", False), (b"rw,hidepid=2", True), (b"rw,hidepid=invisible", True)):
             line = b"101 99 0:14 / /proc rw,nosuid - proc proc " + options + b"\n"

@@ -73,7 +73,7 @@ def location_fixtures(root):
 class CacheContract(unittest.TestCase):
     def test_alternate_location_selection(self):
         with tempfile.TemporaryDirectory() as folder:
-            for project, selected in location_fixtures(Path(folder)):
+            for project, selected in location_fixtures(Path(folder).resolve()):
                 with self.subTest(case=project.name):
                     result = cachefile.validate_path(project)
                     self.assertEqual(result["passed"], selected is not None)
@@ -169,7 +169,7 @@ class CacheContract(unittest.TestCase):
             checks.append(namespace[method])
             reference_locations.append(namespace["_project_declaration"])
         with tempfile.TemporaryDirectory() as folder:
-            for project, selected in location_fixtures(Path(folder)):
+            for project, selected in location_fixtures(Path(folder).resolve()):
                 with self.subTest(location=project.name):
                     for select in reference_locations:
                         path, issue = select(project)

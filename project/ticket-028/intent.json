@@ -1,0 +1,79 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-028",
+  "summary": "Fix native macOS and Windows 3.10 acceptance test portability",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-028/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "tests/test_budgets.py",
+    "tests/test_cache_contract.py",
+    "tests/test_observe.py",
+    "tests/test_portable_adapter.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "fe3ff0a45c2fd6271fb20447da52c77186cf6a79",
+    "targetBranch": "main",
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "outcome": "Fix the three cross-platform test portability bugs caught by native-acceptance.yml on macOS and Windows 3.10 without altering production runtime semantics.",
+    "nonGoals": [
+      "Change production fixmem runtime behavior or release metadata",
+      "Disable or relax native macOS or Windows CI acceptance assertions"
+    ],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Keep subprocess environment variables other than FIXMEM_* in budget/observe CLI tests, patch safety.sys.platform in the /proc restriction test, and resolve TemporaryDirectory paths in cache contract location fixtures.",
+      "components": [
+        {
+          "name": "native-acceptance-tests",
+          "paths": [
+            "tests/test_budgets.py",
+            "tests/test_observe.py",
+            "tests/test_portable_adapter.py",
+            "tests/test_cache_contract.py"
+          ]
+        }
+      ],
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "responsibilityChanges": false,
+      "rollback": "Protected revert on main; test-only portability fix.",
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      }
+    },
+    "budgets": {
+      "maxAffectedComponents": 2,
+      "maxImplementationFiles": 5,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest -q -rs tests/test_budgets.py tests/test_observe.py tests/test_portable_adapter.py tests/test_cache_contract.py",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Local targeted tests, full Goal suite, and governance gate pass before PR #30."
+      }
+    ]
+  }
+}
