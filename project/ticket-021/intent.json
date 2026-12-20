@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-021",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Read-only ecosystem integration report and CLI E2E workflow tests",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

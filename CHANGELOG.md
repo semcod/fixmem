@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Read-only `fixmem integrations --json` report for sibling tools and capability boundaries; E2E CLI workflow tests
 - Stable Python API metadata (`API_VERSION`, `api_info()`) plus expanded `fixmem` exports; global `--jsonl` emits compact one-object-per-line JSON
 - `fixmem index` and `fixmem observe` accept `--max-seconds`/`--max-memory-mb` budgets and report `stoppedReason`; `fixmem bench PATH --json` measures cold/warm index scans and cleans up its temporary DB
 - Read-only `fixmem analyze PATH --json` statically finds write operations referencing known cache paths with file/line evidence

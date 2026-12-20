@@ -44,6 +44,7 @@ fixmem audit [PATH] --write --include-review # also write build/dist/node_module
 fixmem audit [PATH] --recursive --include-nested # include projects nested inside a project/repository
 fixmem discover [PATH] --recursive --include-nested --json
 fixmem xdg --json                           # XDG cache/state/data/config roots and cache entries
+fixmem integrations --json                  # sibling tool availability and capability boundaries
 fixmem observe --json PATH -- COMMAND...    # observe filesystem changes made by a command
 fixmem optimize PATH --target-free 30GiB --strategy min-regeneration-cost --dry-run
 fixmem index PATH --json                    # update incremental .fixmem/index.sqlite3 inventory
@@ -93,6 +94,8 @@ The receipt under `.fixmem/receipts/` is written before the first removal and co
 An exclusive lock on the project folder (`flock`) prevents concurrent `fixmem clean --apply` runs. It needs no disk space and ends with the process, so a full disk or a killed run never leaves the project locked. Removal walks parent components with `O_NOFOLLOW` directory descriptors, deletes entries relative to those descriptors and rechecks inode/type, mount and content before deleting, so a symlink swap or cross-device traversal fails closed.
 
 The Python package exposes `API_VERSION`, `api_info()` and the main analysis, diagnostics, index, observe, optimize, XDG and workspace functions from `fixmem`. Commands accept `--jsonl` (globally before a `--` command separator) for compact one-object-per-line JSON, suitable for logs and pipelines.
+
+`fixmem integrations --json` reports whether sibling commands (`fixos`, `fixswap`, `hostguard`, `wellman`) are available on PATH and documents capability boundaries: cache schema, JSONL, advisory-only hostguard integration, and no LLM/network requirement.
 
 ## Ownership boundaries
 

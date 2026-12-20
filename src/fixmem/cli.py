@@ -9,7 +9,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import __version__, analysis, audit, cachefile, diagnostics, index, memory, observe, optimize, storage, xdg
+from . import (
+    __version__, analysis, audit, cachefile, diagnostics, index, integrations,
+    memory, observe, optimize, storage, xdg,
+)
 from .inventory import Inventory, open_inventory
 
 
@@ -394,6 +397,20 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0 if report["complete"] else 1
 
 
+def cmd_integrations(args: argparse.Namespace) -> int:
+    report = integrations.report()
+    if args.json or getattr(_emit, "jsonl", False):
+        _emit(report, as_json=True)
+    else:
+        for item in report["tools"]:
+            state = item["path"] if item["available"] else "not found"
+            print(f"{item['name']}: {state}")
+        print(f"cache schema: {report['capabilities']['cacheSchema']}; "
+              f"LLM required: {report['capabilities']['llmRequired']}; "
+              f"network required: {report['capabilities']['networkRequired']}")
+    return 0
+
+
 def cmd_cache_list(args: argparse.Namespace) -> int:
     document = cachefile.load_cache(Path(args.path).resolve())
     if args.json:
@@ -518,6 +535,10 @@ def build_parser() -> argparse.ArgumentParser:
     explain.add_argument("path")
     explain.add_argument("--json", action="store_true")
     explain.set_defaults(func=cmd_explain)
+
+    integrations_cmd = sub.add_parser("integrations", help="Report availability of sibling tools and capability boundaries (read-only)")
+    integrations_cmd.add_argument("--json", action="store_true")
+    integrations_cmd.set_defaults(func=cmd_integrations)
 
     analyze_cmd = sub.add_parser("analyze", help="Statically find write operations referencing cache paths (read-only)")
     analyze_cmd.add_argument("path", nargs="?", default=".")
