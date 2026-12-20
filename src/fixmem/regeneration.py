@@ -14,7 +14,7 @@ from typing import Any, Iterable
 
 from . import inputs, mounts
 from .budget import active_budget
-from .fileio import open_regular, pinned_directory
+from .fileio import json_bytes, open_regular, pinned_directory
 
 REPORT_LIMIT = 1024 * 1024
 MAX_REPORTS = 16
@@ -111,10 +111,10 @@ def read_json_report(path: Path, *, limit: int = REPORT_LIMIT) -> dict[str, Any]
     path = Path(path).absolute()
     try:
         with pinned_directory(path.parent) as parent, open_regular(Path(path.name), dir_fd=parent) as stream:
-            raw = stream.read(limit + 1)
-    except OSError as error:
+            raw = json_bytes(stream, limit=limit)
+    except (OSError, ValueError) as error:
         raise ValueError(f"expected a nonempty regular report up to {limit // (1 << 20)} MiB: {path}") from error
-    if not raw or len(raw) > limit:
+    if not raw:
         raise ValueError(f"expected a nonempty regular report up to {limit // (1 << 20)} MiB: {path}")
     try:
         report = json.loads(raw, object_pairs_hook=_object)

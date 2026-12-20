@@ -119,6 +119,9 @@ starts with a fresh budget. Live queries return incomplete status without a
 persistent checkpoint. The two commands that run code never replay it.
 A stop can occur after an operator-supplied process has already changed files.
 Read `commandStarted`, `phase`, `commandExitCode` and `export` before retrying.
+The sparse 128 MiB declaration fixture stops before decoding at a 64 MiB
+limit. Replacing it with a valid small declaration invalidates the paused
+report. Audit and explanation reuse the bytes that passed validation.
 
 RSS and physical storage I/O are sampled. Long system calls can extend the
 elapsed time, transient peaks can escape sampling and summed process RSS can

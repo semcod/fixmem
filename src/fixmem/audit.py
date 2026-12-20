@@ -396,17 +396,14 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
         evidence_reports = (*evidence_reports, analysis)
     related = correlation.correlate(root, evidence_reports, inventory=inventory)
     path = root / ".cache"
-    cache_status = cachefile.validate_path(root)
-    document = None
-    revision = None
+    cache_status, document, revision = cachefile.validated_snapshot(root)
     patterns: list[str] = []
     checks = []
     issues = []
     declared_paths: set[str] = set()
     descendants = {}
     candidates = _discover(root, include_hidden, inventory, related, profile_rules, nested_roots)
-    if cache_status["passed"]:
-        document, revision = cachefile.load_snapshot(root)
+    if document is not None:
         patterns = [entry["pattern"] for entry in document["entries"]]
         declared_paths, descendants, checks, issues = _check_matches(
             root, document, inventory, {candidate["path"] for candidate in candidates}

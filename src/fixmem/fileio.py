@@ -8,7 +8,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from .budget import checkpoint
+from .budget import BudgetExceeded, active_budget, checkpoint
 
 PINNED_READS = (
     hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.scandir in os.supports_fd
@@ -88,6 +88,27 @@ def open_regular(path: Path, *, dir_fd=None):
             if linked(current) or not os.path.samestat(opened, current):
                 raise OSError(f"file changed during open: {path}")
         yield stream
+
+
+def json_bytes(stream, *, limit: int | None = None) -> bytes:
+    """Reserve room for UTF-8 decoding, JSON objects and validation before reading."""
+    info = os.fstat(stream.fileno())
+    size = info.st_size
+    if limit is not None and size > limit:
+        raise ValueError(f"JSON input exceeds {limit} bytes")
+    budget = active_budget()
+    if budget is not None:
+        budget.check_report()
+        available = budget.helper_memory_bytes()
+        # A dense array of small containers can occupy many times its wire size.
+        if available is not None and size > available // 32:
+            raise BudgetExceeded("max-memory")
+    raw = stream.read(size + 1)
+    if len(raw) != size or os.fstat(stream.fileno()).st_ctime_ns != info.st_ctime_ns:
+        raise ValueError("JSON input changed while reading")
+    if budget is not None:
+        budget.check_report()
+    return raw
 
 
 def checked_read(path: Path, size: int, expected: os.stat_result) -> bytes:

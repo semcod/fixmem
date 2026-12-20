@@ -243,6 +243,10 @@ reports. Use `--timeout 30s`, `--memory-budget 64MiB`, `--cpu-budget 10s`
 or `--io-budget 32MiB`. Linux supplies RSS and physical storage counters.
 A missing requested counter stops the report. `index` accepts the same CPU
 and storage limits alongside `--max-seconds` and `--max-memory-mb`.
+When a memory limit is active, each declaration and supplied JSON report
+may use up to 1/32 of the remaining headroom on disk. This reserves space
+for decoding, object allocation and validation. If a valid large input
+stops the report, increase the budget for the retry.
 
 The six directory reports also support `--incremental` and `--resume`.
 These explicitly enable writing an inventory. `--max-entries` caps the

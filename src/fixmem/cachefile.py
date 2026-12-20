@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import patterns
-from .fileio import UNCHECKED, atomic_write, checked_path, file_revision, linked, open_regular, pinned_directory
+from .fileio import UNCHECKED, atomic_write, checked_path, file_revision, json_bytes, linked, open_regular, pinned_directory
 from .inventory import Inventory
 
 SCHEMA = "wellmanifest.cache/v1"
@@ -230,7 +230,7 @@ def _read_document(path: Path) -> tuple[dict[str, Any], str]:
     _check_file(path)
     try:
         with open_regular(path) as stream:
-            data = stream.read()
+            data = json_bytes(stream)
             raw = data.decode("utf-8")
     except FileNotFoundError as error:
         raise ValueError(f"missing regular .cache file: {path}") from error
@@ -259,18 +259,25 @@ def load_snapshot(root: Path) -> tuple[dict[str, Any], str]:
 
 
 def validate_path(path: Path) -> dict[str, Any]:
+    return validated_snapshot(path)[0]
+
+
+def validated_snapshot(path: Path) -> tuple[dict[str, Any], dict[str, Any] | None, str | None]:
+    """Report only the declaration and hash belonging to the bytes just validated."""
     target = Path(path)
     try:
         path = checked_path(path, allow_missing=True)
         target = path / ".cache" if path.name != ".cache" and path.is_dir() else path
-        document, _ = _read_document(target)
+        document, digest = _read_document(target)
         findings = validate_document(document, str(target))
     except DeclarationDirectory as error:
         return {"passed": False, "file": str(target),
-                "findings": [finding("CACHE-DIRECTORY-CONFLICT", str(error), str(target))]}
+                "findings": [finding("CACHE-DIRECTORY-CONFLICT", str(error), str(target))]}, None, None
     except (OSError, ValueError) as error:
-        return {"passed": False, "file": str(target), "findings": [finding("CACHE-001", str(error), str(target))]}
-    return {"passed": not findings, "file": str(target), "schema": SCHEMA, "findings": findings}
+        result = {"passed": False, "file": str(target), "findings": [finding("CACHE-001", str(error), str(target))]}
+        return result, None, None
+    result = {"passed": not findings, "file": str(target), "schema": SCHEMA, "findings": findings}
+    return (result, None, None) if findings else (result, document, digest)
 
 
 def default_entries(profile: str = "generic") -> list[dict[str, Any]]:

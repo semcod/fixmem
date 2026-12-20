@@ -276,8 +276,7 @@ def explain_path(path: Path, *, inventory: Inventory | None = None,
             relative = target.name
             root = target if target.is_dir() else target.parent
     cache_file = root / ".cache"
-    validation = cachefile.validate_path(root)
-    document = cachefile.load_cache(root) if validation["passed"] else None
+    validation, document, _ = cachefile.validated_snapshot(root)
     blocked: list[str] = []
     matching, coverage, visibility = _explain_rules(
         root, relative, document, inventory, blocked, regular=regular, processes=processes

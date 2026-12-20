@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import analysis, budget, cli, index, optimize, storage
+from fixmem import analysis, budget, cachefile, cli, index, optimize, storage
 
 
 class OperationBudgets(unittest.TestCase):
@@ -139,3 +139,26 @@ class OperationBudgets(unittest.TestCase):
         self.incomplete(stopped, "max-memory")
         self.assertEqual(calls, 10)
         self.assertFalse((self.root / ".fixmem").exists())
+
+    def test_declaration_is_parsed_once_and_limited_before_materialization(self):
+        body = json.dumps({"schema": cachefile.SCHEMA, "entries": []})
+        path = self.root / ".cache"
+        path.write_text(body + " " * 128_000 + "\n")
+        with patch.object(budget.ScanBudget, "helper_memory_bytes", return_value=1 << 20):
+            limited = self.invoke("audit", self.root, "--incremental", "--memory-budget", "512MiB",
+                                  "--jsonl", status=1)
+        self.incomplete(limited, "max-memory")
+        with patch.object(cachefile, "_read_document", wraps=cachefile._read_document) as read:
+            final = self.invoke("audit", self.root, "--resume", "--jsonl")
+        self.assertTrue(final["inventory"]["resumedReport"])
+        self.assertEqual(read.call_count, 1)
+        self.assertTrue(final["cacheFile"]["valid"])
+
+    def test_saved_snapshot_is_limited_before_json_parsing(self):
+        path = self.top / "large.json"
+        path.write_text(json.dumps(index.build_index(self.root)) + " " * 128_000)
+        with patch.object(budget.ScanBudget, "helper_memory_bytes", return_value=1 << 20):
+            result = self.invoke("audit", self.root, "--inventory", path, "--memory-budget", "512MiB",
+                                 "--jsonl", status=1)
+        self.incomplete(result, "max-memory")
+        self.assertTrue(self.invoke("audit", self.root, "--inventory", path, "--jsonl")["complete"])

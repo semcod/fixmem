@@ -34,6 +34,21 @@ class SourceLimitTests(unittest.TestCase):
         self.assertEqual(result.returncode, status, (result.stderr, result.stdout[:512]))
         return json.loads(result.stdout)
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux RSS measurement")
+    def test_sparse_declaration_exceeding_available_rss_stops_before_decoding(self):
+        path = self.root / ".cache"
+        with path.open("wb") as file:
+            file.truncate(128 << 20)
+        limited = self.run_audit("--incremental", "64MiB", 1)
+        self.assertEqual(limited["stoppedReason"], "max-memory")
+        self.assertEqual(limited["phase"], "report")
+        self.assertTrue(limited["inventory"]["complete"])
+        self.assertEqual(path.stat().st_size, 128 << 20)
+        path.write_text('{"schema":"wellmanifest.cache/v1","entries":[]}\n')
+        complete = self.run_audit("--resume", "64MiB", 0)
+        self.assertTrue(complete["inventory"]["restartedAfterChange"])
+        self.assertTrue(complete["cacheFile"]["valid"])
+
     @unittest.skipUnless(sys.platform == "linux", "Linux address-space limit and /proc RSS")
     def test_equal_source_sizes_different_ast_complexity_and_report_only_resume(self):
         suffix = "open('abc', 'w')\n"

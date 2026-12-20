@@ -10,7 +10,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, Iterator
 
-from .budget import BudgetExceeded, ScanBudget
+from .budget import BudgetExceeded, ScanBudget, report_limits
 from .fileio import PINNED_READS, checked_path, open_regular, pinned_directory
 
 SCHEMA_VERSION = "7"
@@ -270,7 +270,7 @@ def open_snapshot(report: dict[str, Any], requested: list[Path],
 @contextmanager
 def open_inventory(report: dict[str, Any], *, budget: ScanBudget | None = None) -> Iterator[Inventory]:
     """Pin a completed generation in a SQLite read transaction while allowing publication."""
-    with _reader(report, budget, immutable=False) as inventory:
+    with report_limits(budget), _reader(report, budget, immutable=False) as inventory:
         yield inventory
 
 
