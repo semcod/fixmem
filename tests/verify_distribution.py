@@ -26,11 +26,70 @@ from importlib.metadata import distribution
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+CACHE_SCHEMA = "cache/schema/project-cache.schema.json"
+WELLMAN_SCHEMA = "wellman/src/wellman/schemas/project-cache.schema.json"
+CACHE_FILES = {CACHE_SCHEMA, WELLMAN_SCHEMA, "cache/spec/CACHE.md", "cache/standard/cache_check.py",
+               "cache/examples/artifacts.cache", "wellman/src/wellman/cache_pack_checker.py"}
 
 
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"ambiguous JSON field {key!r}")
+        result[key] = value
+    return result
+
+
+def source_hashes(root):
+    path = root / "src/fixmem/contracts/cache-sources.json"
+    data = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    require(data.get("format") == "wellmanifest.cache/v1", "unexpected cache schema")
+    sources = data.get("sha256")
+    require(isinstance(sources, dict) and set(sources) == CACHE_FILES, "incomplete cache compatibility inputs")
+    require(all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                for value in sources.values()), "invalid cache compatibility digest")
+    require(sources[CACHE_SCHEMA] == sources[WELLMAN_SCHEMA], "wellman cache schema mismatch")
+    return sources
+
+
+def verify_cache_checkout(standards, revision, sources):
+    """Prove that the selected local commit contains the exact tested inputs, without fetching."""
+    standards = Path(standards).resolve(strict=True)
+    checkout = standards / "cache"
+    require(checkout.is_dir() and not checkout.is_symlink(), "expected a local wellmanifest/cache checkout")
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH="1",
+                       GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="", GIT_OPTIONAL_LOCKS="0")
+
+    def git(*args, data=None):
+        try:
+            result = subprocess.run(["git", "--no-replace-objects", "-C", str(checkout), *args],
+                                    input=data, capture_output=True, env=environment, timeout=15, check=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError(f"unable to verify wellmanifest/cache locally with git {args[0]}") from error
+        return result.stdout.rstrip(b"\n")
+
+    require(Path(os.fsdecode(git("rev-parse", "--show-toplevel"))).resolve() == checkout,
+            "cache must have its own checkout")
+    require(git("rev-parse", "--verify", "HEAD^{commit}").decode("ascii") == revision,
+            "wellmanifest/cache HEAD differs from the adoption revision")
+    for name, digest in sources.items():
+        path = standards / name
+        require(path.resolve(strict=True) == path and path.is_file(), f"expected a regular source file {name}")
+        data = path.read_bytes()
+        require(hashlib.sha256(data).hexdigest() == digest, f"untested compatibility input {name}")
+        if name.startswith("cache/"):
+            relative = name.removeprefix("cache/")
+            entry = git("ls-tree", "-z", revision, "--", relative)
+            oid = git("hash-object", "--no-filters", "--stdin", data=data)
+            record = b" blob " + oid + b"\t" + relative.encode() + b"\0"
+            require(entry in (b"100644" + record, b"100755" + record),
+                    f"committed cache input differs from the tested bytes for {name}")
 
 
 def repository_metadata(root, require_cache_revision=False):
@@ -50,18 +109,24 @@ def repository_metadata(root, require_cache_revision=False):
     history = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     releases = re.findall(r"^## \[(\d[^\]]*)\]", history, flags=re.MULTILINE)
     require(releases and releases[0] == version, "latest CHANGELOG release mismatch")
-    adoption = json.loads((root / ".wellmanifest/adoption.json").read_bytes())
+    adoption = json.loads((root / ".wellmanifest/adoption.json").read_bytes(), object_pairs_hook=unique_fields)
     cache, = [item for item in adoption["adopt"] if item["id"] == "wellmanifest/cache"]
+    require(cache.get("source") == "https://github.com/wellmanifest/cache", "unexpected cache adoption source")
     revision = cache["revision"]
     if revision is None:
         require(cache["status"] == "pending_upstream_verification", "missing cache revision without pending status")
     else:
         require(isinstance(revision, str) and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision),
                 "expected a full cache revision")
+    sources = source_hashes(root)
     if require_cache_revision:
         require(revision and cache["status"] != "pending_upstream_verification",
                 "wellmanifest/cache revision is still pending")
-    return {"version": version, "cacheRevision": revision, "cacheAdoption": cache["status"]}
+        standards = os.environ.get("FIXMEM_STANDARDS_ROOT")
+        require(standards, "set FIXMEM_STANDARDS_ROOT to the checked-out standard sources")
+        verify_cache_checkout(standards, revision, sources)
+    return {"version": version, "cacheRevision": revision, "cacheAdoption": cache["status"],
+            "cacheSchemaSha256": sources[CACHE_SCHEMA], "cacheRevisionVerified": require_cache_revision}
 
 
 def check_metadata(data, version):
@@ -76,7 +141,7 @@ def archives(directory, version):
     wheel, = directory.glob("*.whl")
     source, = directory.glob("*.tar.gz")
     modules = {"fixmem/" + p.name: p.read_bytes() for p in (ROOT / "src/fixmem").glob("*.py")}
-    for name in ("event.schema.json", "errors.json", "errors/FIXMEM-OPERATION-001.md"):
+    for name in ("cache-sources.json", "event.schema.json", "errors.json", "errors/FIXMEM-OPERATION-001.md"):
         path = "fixmem/contracts/" + name
         modules[path] = (ROOT / "src" / path).read_bytes()
     info = f"fixmem-{version}.dist-info/"

@@ -774,6 +774,26 @@ produces evidence request bodies with the event ID as the idempotency key.
 The Koru projection produces stdio events with schema version 1.0.
 JSONL returns one object per event for either projection.
 
+## Checking the cache contract
+
+The package includes `fixmem/contracts/cache-sources.json` with SHA-256
+digests of the schema, specification, example and two reference checkers
+used by the compatibility tests. To compare trusted local copies of
+`wellmanifest/cache` and `wellmanifest/wellman`, point
+`FIXMEM_STANDARDS_ROOT` at their common parent. The test needs
+`jsonschema` in the test interpreter.
+
+```sh
+python -IB -m unittest discover -s tests -p test_cache_contract.py -v
+```
+
+For release verification, `tests/verify_distribution.py --require-cache-revision`
+also checks that the cache checkout has the exact adopted commit and
+that its tracked files match the tested bytes. This check is offline.
+It relies on the release operator to supply a trusted checkout. The
+current adoption is pending, so a local compatibility pass cannot
+authorize publication.
+
 ## Ownership boundaries
 
 - `semcod/fixswap` owns swap preference policy and bounded page recovery.

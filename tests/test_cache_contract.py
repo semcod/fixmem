@@ -13,15 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from fixmem import cachefile  # noqa: E402
 
-SCHEMA_HASH = "f56619506d20ed1703b5409e8b7675e56798388393dbd09bb4ab546481928d2f"
-CONTRACT = {
-    "cache/schema/project-cache.schema.json": SCHEMA_HASH,
-    "wellman/src/wellman/schemas/project-cache.schema.json": SCHEMA_HASH,
-    "cache/spec/CACHE.md": "1b2d6a5e1af45bf6a517ace79b38552114e5144a2d80c100c03dd14d911faf4e",
-    "cache/standard/cache_check.py": "6509fdf9a83cb999e6c35fcae846f46146a044268a54e923374094a2f9b58abb",
-    "wellman/src/wellman/cache_pack_checker.py": "dbb8e03bd5614e43533edc11985a338f34f4df3f07776ba80366dd3494c0100d",
-    "cache/examples/artifacts.cache": "335ad60dd7d3b83157d534592b36f9810adb391ef0a7d3a6dbeffc59676a4722",
-}
+SOURCES = json.loads((ROOT / "src/fixmem/contracts/cache-sources.json").read_bytes())
+CONTRACT = SOURCES["sha256"]
 V1 = "wellmanifest.cache/v1"
 ENTRY = {"pattern": "runtime/worker", "kind": "directory", "disposition": "generated",
          "cleanup": "manual", "reason": "reviewed derived data"}
@@ -52,6 +45,15 @@ def fixtures():
 
 
 class CacheContract(unittest.TestCase):
+    def test_application_and_pack_refer_to_the_same_v1_schema(self):
+        self.assertEqual(SOURCES["format"], V1)
+        self.assertEqual(cachefile.SCHEMA, V1)
+        self.assertEqual(CONTRACT["cache/schema/project-cache.schema.json"],
+                         CONTRACT["wellman/src/wellman/schemas/project-cache.schema.json"])
+        self.assertEqual(len(CONTRACT), 6)
+        for digest in CONTRACT.values():
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
     def test_closed_v1_matrix(self):
         for doc, expected in fixtures():
             with self.subTest(case=doc):
