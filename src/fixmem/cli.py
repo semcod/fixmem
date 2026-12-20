@@ -11,7 +11,7 @@ from typing import Any
 
 from . import (
     __version__, analysis, audit, cachefile, diagnostics, index, integrations,
-    memory, observe, optimize, repro, storage, xdg,
+    memory, observe, optimize, regeneration, repro, storage, xdg,
 )
 from .inventory import Inventory, open_inventory
 
@@ -263,6 +263,7 @@ def cmd_optimize(args: argparse.Namespace) -> int:
         return 2
     report = optimize.optimize(
         Path(args.path), target_free_bytes=target, strategy=args.strategy,
+        repro_reports=[regeneration.read_report(path) for path in args.repro_report],
         include_manual=args.include_manual, max_depth=args.depth,
         allow_hidden_processes=args.allow_hidden_processes, image_roots=args.image_root,
     )
@@ -471,6 +472,7 @@ def cmd_repro(args: argparse.Namespace) -> int:
         _emit(report, as_json=True)
     else:
         print(f"command exit: {report['exitCode']}; passed={report['passed']}")
+        print(f"single-path content verified: {report['contentVerified']}")
         for item in report["regenerated"]:
             print(f"  {item['path']}: {'regenerated' if item['regenerated'] else 'missing'}")
         if report["sandboxPath"]:
@@ -607,7 +609,7 @@ def build_parser() -> argparse.ArgumentParser:
     explain.add_argument("--json", action="store_true")
     explain.set_defaults(func=cmd_explain)
 
-    repro_cmd = sub.add_parser("repro", help="Verify cache regeneration in an isolated sandbox copy")
+    repro_cmd = sub.add_parser("repro", help="Check regeneration in a project copy using a trusted command")
     repro_cmd.add_argument("--json", action="store_true")
     repro_cmd.add_argument("--sandbox-root")
     repro_cmd.add_argument("--keep-sandbox", action="store_true")
@@ -649,6 +651,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     optimize_cmd = sub.add_parser("optimize", help="Plan a subset of cleanup candidates to reach a target free space (dry-run)")
     optimize_cmd.add_argument("path", nargs="?", default=".")
+    optimize_cmd.add_argument("--repro-report", action="append", type=Path, default=[], metavar="FILE",
+                              help="Use a matching single-path repro JSON timing (repeatable)")
     optimize_cmd.add_argument("--target-free", required=True, help="Target free space, e.g. 30GiB")
     optimize_cmd.add_argument("--strategy", choices=["min-regeneration-cost", "largest-first"],
                               default="min-regeneration-cost")

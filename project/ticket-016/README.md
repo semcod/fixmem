@@ -21,3 +21,8 @@ invalidate changed partial directories before pruning.
 Use the existing audit commands for explicit incremental inventory, resume,
 timeout and memory budgets. Reuse indexed directory listings and sizes while
 keeping declaration writes separate from incremental reports.
+
+FM-012 continuation after PR #21. Bind opt-in optimizer timing samples to
+the current project, relative path and reproduced content. Keep estimation
+as a labelled fallback. Never execute commands in optimize or remove source
+data. Test reproduction only with trusted commands in disposable fixtures.

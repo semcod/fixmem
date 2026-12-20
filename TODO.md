@@ -35,8 +35,10 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 ### Provenance and regeneration
 
 - [ ] Identify producers using filesystem events and static analysis of writes.
-- [ ] Verify reconstruction in isolation and measure cost (FM-012), including
-      downloads, network availability and missing dependencies.
+- [x] FM-012 uses measured command times from explicit, content-matched
+      single-path reproduction reports with a labelled heuristic fallback.
+- [ ] Add OS-level isolation for untrusted builds and account for downloads,
+      network availability, missing dependencies and toolchain changes.
 - [ ] Bind execution to exactly the approved optimizer selection.
 - [ ] Evaluate optional LiteLLM interpretation for ambiguous evidence only.
 

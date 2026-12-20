@@ -142,3 +142,21 @@ manifest and an empty pytest cache. The first call stopped at exactly 4,321
 entries. The next invocation processed the remaining 95,691 entries in the
 same generation and emitted the completed audit. Peak child RSS was 25,772
 KiB in that run.
+
+## Regeneration cost validation
+
+Ticket 016 integrates portable cleanup checks and reproduction through main
+617e311. A local CLI test recreated an identical ten-byte cache file in
+0.031822102 seconds. The dry-run plan used that value. Changing the file
+invalidated the sample and restored the 30-second test-cache heuristic.
+
+The Python API accepts reports from run_repro through the repro_reports
+argument of optimize_plan. Reports must come from a trusted source. Content
+comparison does not authenticate timing data. Multiple matching samples use
+their median. A multi-target run has no per-path timing attribution and
+therefore does not qualify. Only candidates admitted by current cleanup
+checks are eligible. Comparison reads all bytes for matching candidates.
+The project copy is a working-directory boundary only. It cannot restrict
+the command's access to other files, credentials or the network.
+
+The integrated Python 3.12 suite passed 148 tests and 11 subtests.

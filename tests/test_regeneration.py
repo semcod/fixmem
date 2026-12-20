@@ -1,0 +1,154 @@
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from fixmem import cachefile, cli, optimize, regeneration, repro, safety
+
+
+class RegenerationTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.project = self.root / "project"
+        self.project.mkdir()
+        entries = []
+        for name in (".pytest_cache", "__pycache__"):
+            directory = self.project / name
+            directory.mkdir()
+            (directory / "state").write_text("data")
+            entries.append({"pattern": name, "kind": "directory", "disposition": "generated",
+                            "cleanup": "after-success", "reason": "test"})
+        cachefile.write_cache(self.project, entries)
+        self.command = [sys.executable, "-c", (
+            "from pathlib import Path; p=Path('.pytest_cache'); p.mkdir(); "
+            "(p/'state').write_text('data')"
+        )]
+        visible = patch.object(safety, "open_paths", return_value=(set(), 0))
+        visible.start()
+        self.addCleanup(visible.stop)
+
+    def verify(self):
+        return repro.run_repro(self.project, [".pytest_cache"], self.command)
+
+    def plan(self, *reports):
+        with patch.object(optimize.shutil, "disk_usage", return_value=SimpleNamespace(free=0)):
+            return optimize.optimize(self.project, target_free_bytes=1, repro_reports=reports)
+
+    def test_cli_measures_single_path_without_rerunning_command(self):
+        self.assertEqual(self.plan()["selected"][0]["path"], "__pycache__")
+        with redirect_stdout(io.StringIO()) as output:
+            result = cli.main(["repro", "--remove", ".pytest_cache", "--json",
+                               str(self.project), "--", *self.command])
+        self.assertEqual(result, 0)
+        sample = json.loads(output.getvalue())
+        self.assertTrue(sample["contentVerified"])
+        self.assertGreater(sample["durationSeconds"], 0)
+        report = self.root / "report.json"
+        report.write_text(output.getvalue())
+        with patch.object(optimize.shutil, "disk_usage", return_value=SimpleNamespace(free=0)), \
+                patch.object(repro, "run_repro", side_effect=AssertionError), \
+                redirect_stdout(io.StringIO()) as output:
+            result = cli.main(["optimize", str(self.project), "--target-free", "1",
+                               "--repro-report", str(report), "--json"])
+        self.assertEqual(result, 0)
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["measuredCandidates"], 1)
+        self.assertEqual(plan["estimatedRegenerationSeconds"], sample["durationSeconds"])
+        self.assertEqual(plan["selected"][0]["path"], ".pytest_cache")
+        self.assertEqual(plan["selected"][0]["regenerationCostSource"], "measured")
+        self.assertNotIn("command", plan["selected"][0])
+        self.assertEqual((self.project / ".pytest_cache/state").read_text(), "data")
+
+    def test_median_and_subsecond_order(self):
+        report = self.verify()
+        plan = self.plan(*(dict(report, durationSeconds=t) for t in (0.25, 50.0, 0.125)))
+        self.assertEqual(plan["estimatedRegenerationSeconds"], 0.25)
+        self.assertEqual(plan["selected"][0]["regenerationSamples"], 3)
+        rows = [{"absolutePath": name, "regenerationCostSeconds": cost, "reclaimBytes": 1}
+                for name, cost in (("slow", 0.9), ("fast", 0.1))]
+        selected, achieved = optimize.select_candidates(rows, 1)
+        self.assertTrue(achieved)
+        self.assertEqual(selected[0]["absolutePath"], "fast")
+
+    def test_changed_bytes_and_invalid_reports_never_override_heuristics(self):
+        report = self.verify()
+        for fields in ({"root": str(self.root)}, {"contentVerified": False}, {"timedOut": True},
+                       {"exitCode": 1}, {"removePaths": [".pytest_cache", "other"]},
+                       {"removed": []}, {"durationSeconds": float("nan")}, {"durationSeconds": -1},
+                       {"durationSeconds": True}, {"durationSeconds": 10**400}, {"passed": False}):
+            with self.subTest(fields=fields):
+                plan = self.plan(dict(report, **fields))
+                self.assertEqual(plan["measuredCandidates"], 0)
+                self.assertTrue(plan["warnings"])
+        (self.project / ".pytest_cache/state").write_text("edit")
+        self.assertEqual(self.plan(report)["measuredCandidates"], 0)
+
+    def test_empty_directory_and_wrong_content_are_not_verified(self):
+        for source in ("from pathlib import Path; Path('.pytest_cache').mkdir()",
+                       self.command[-1].replace("'data'", "'edit'")):
+            report = repro.run_repro(self.project, [".pytest_cache"], [sys.executable, "-c", source])
+            self.assertTrue(report["allRegenerated"])
+            self.assertFalse(report["contentVerified"])
+            self.assertIsNone(report["contentSha256"])
+            self.assertEqual(self.plan(report)["measuredCandidates"], 0)
+
+    def test_missing_target_and_multiple_outputs_are_not_measurements(self):
+        report = repro.run_repro(self.project, ["new"], [sys.executable, "-c",
+                                 "from pathlib import Path; Path('new').touch()"])
+        self.assertFalse(report["contentVerified"])
+        report = repro.run_repro(self.project, [".pytest_cache", "__pycache__"],
+                                 [*self.command[:-1], self.command[-1] + "; Path('__pycache__').mkdir()"])
+        self.assertTrue(report["allRegenerated"])
+        self.assertFalse(report["contentVerified"])
+
+    def test_symlink_parents_cannot_redirect_removal(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("safe")
+        (self.project / "link").symlink_to(outside)
+        with self.assertRaises(ValueError):
+            repro.run_repro(self.project, ["link/keep"], self.command)
+        self.assertEqual((outside / "keep").read_text(), "safe")
+        (self.project / ".fixmem").symlink_to(outside)
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.assertEqual(list(outside.iterdir()), [outside / "keep"])
+
+    def test_measurement_never_bypasses_cleanup_checks(self):
+        report = self.verify()
+        with patch.object(safety, "open_paths", return_value=(set(), 1)):
+            plan = self.plan(report)
+        self.assertEqual(plan["measuredCandidates"], 0)
+        self.assertFalse(plan["selected"])
+
+    def test_inapplicable_report_inputs(self):
+        path = self.root / "sample"
+        for text in ("not json", "{}", "x" * (regeneration.REPORT_LIMIT + 1)):
+            path.write_text(text)
+            with self.assertRaises(ValueError):
+                regeneration.read_report(path)
+        path.write_text(json.dumps(self.verify()))
+        link = self.root / "link"
+        link.symlink_to(path)
+        with self.assertRaises(ValueError):
+            regeneration.read_report(link)
+
+    def test_recreated_symlink_and_fifo_are_not_evidence(self):
+        for code in ("from pathlib import Path; Path('.pytest_cache').symlink_to('__pycache__')",
+                     "import os; os.mkfifo('.pytest_cache')"):
+            report = repro.run_repro(self.project, [".pytest_cache"], [sys.executable, "-c", code])
+            self.assertFalse(report["passed"])
+            self.assertFalse(report["contentVerified"])
+        fifo = self.root / "report"
+        os.mkfifo(fifo)
+        with self.assertRaises(ValueError):
+            regeneration.read_report(fifo)

@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from . import storage
+from . import regeneration, storage
 from .inventory import Inventory
 
 SIZE_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGTPE]?i?B?)?\s*$", re.IGNORECASE)
@@ -109,6 +109,19 @@ def _candidates(root: Path, *, max_depth: int, include_manual: bool, allow_hidde
     return sorted(candidates.values(), key=lambda row: (row["projectRoot"], row["path"])), warnings
 
 
+def _greedy(usable: list[dict[str, Any]], needed_bytes: int) -> tuple[list[dict[str, Any]], bool]:
+    selected = []
+    reclaimed = 0
+    for item in sorted(usable, key=lambda row: (
+            row["regenerationCostSeconds"] / max(1, row["reclaimBytes"]),
+            -row["reclaimBytes"], row["absolutePath"])):
+        selected.append(item)
+        reclaimed += int(item["reclaimBytes"])
+        if reclaimed >= needed_bytes:
+            break
+    return selected, reclaimed >= needed_bytes
+
+
 def select_candidates(candidates: Iterable[dict[str, Any]], needed_bytes: int,
                       strategy: str = "min-regeneration-cost") -> tuple[list[dict[str, Any]], bool]:
     usable = [item for item in candidates if int(item.get("reclaimBytes", 0)) > 0]
@@ -128,27 +141,31 @@ def select_candidates(candidates: Iterable[dict[str, Any]], needed_bytes: int,
             if reclaimed >= needed_bytes:
                 break
         return selected, True
-    total_cost = sum(max(1, int(item["regenerationCostSeconds"])) for item in usable)
+    # Preserve fractional command durations. Integer seconds remain exact.
+    scale = 1_000_000 if any(isinstance(item["regenerationCostSeconds"], float)
+                            for item in usable) else 1
+    total_cost = sum(item["regenerationCostSeconds"] for item in usable)
     if len(usable) > 200 or total_cost > 50_000:
-        selected = []
-        reclaimed = 0
-        for item in sorted(usable, key=lambda row: (
-                row["regenerationCostSeconds"] / max(1, row["reclaimBytes"]),
-                -row["reclaimBytes"], row["absolutePath"])):
-            selected.append(item)
-            reclaimed += int(item["reclaimBytes"])
-            if reclaimed >= needed_bytes:
-                break
-        return selected, reclaimed >= needed_bytes
+        return _greedy(usable, needed_bytes)
     best: dict[int, tuple[int, tuple[int, ...]]] = {0: (0, ())}
     for index, item in enumerate(usable):
-        cost = max(1, int(item["regenerationCostSeconds"]))
+        cost = max(1, round(item["regenerationCostSeconds"] * scale))
         reclaim = int(item["reclaimBytes"])
         for old_cost, (old_bytes, selection) in list(best.items()):
             new_cost = old_cost + cost
             new_bytes = old_bytes + reclaim
             if new_cost not in best or new_bytes > best[new_cost][0]:
                 best[new_cost] = (new_bytes, selection + (index,))
+        if scale > 1:
+            # Drop dominated combinations before the next iteration.
+            maximum = -1
+            for key in sorted(best):
+                if best[key][0] <= maximum:
+                    del best[key]
+                else:
+                    maximum = best[key][0]
+            if len(best) > 50_000:
+                return _greedy(usable, needed_bytes)
     feasible = [(cost, data[0], data[1]) for cost, data in best.items() if data[0] >= needed_bytes]
     cost, _, selection = min(feasible, key=lambda row: (row[0], row[1], len(row[2])))
     return [usable[index] for index in selection], True
@@ -156,7 +173,8 @@ def select_candidates(candidates: Iterable[dict[str, Any]], needed_bytes: int,
 
 def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regeneration-cost",
              include_manual: bool = False, max_depth: int = 4, allow_hidden_processes: bool = False,
-             image_roots: Sequence[Path] = (), inventory: Inventory | None = None) -> dict[str, Any]:
+             image_roots: Sequence[Path] = (), inventory: Inventory | None = None,
+             repro_reports: Iterable[dict[str, Any]] = ()) -> dict[str, Any]:
     root = Path(root).resolve()
     if not root.exists():
         raise ValueError(f"not found: {root}")
@@ -165,9 +183,10 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
     candidates, warnings = _candidates(
         root, max_depth=max_depth, include_manual=include_manual,
         allow_hidden_processes=allow_hidden_processes, image_roots=image_roots, inventory=inventory)
+    regeneration.apply_timings(candidates, repro_reports, warnings)
     selected, achievable = select_candidates(candidates, needed, strategy=strategy)
     selected_bytes = sum(int(item["reclaimBytes"]) for item in selected)
-    selected_cost = sum(int(item["regenerationCostSeconds"]) for item in selected)
+    selected_cost = sum(item["regenerationCostSeconds"] for item in selected)
     resulting_free = current_free + selected_bytes
     return {
         "schema": "fixmem.optimize-plan/v1",
@@ -179,6 +198,7 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
         "selected": selected,
         "selectedCount": len(selected),
         "selectedReclaimBytes": selected_bytes,
+        "measuredCandidates": sum(item["regenerationCostSource"] == "measured" for item in candidates),
         "estimatedRegenerationSeconds": selected_cost,
         "estimatedRegenerationMinutes": round(selected_cost / 60.0, 1),
         "resultingFreeBytes": resulting_free,

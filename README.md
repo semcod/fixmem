@@ -46,7 +46,7 @@ fixmem discover [PATH] --recursive --include-nested --json
 fixmem xdg --json                           # XDG cache/state/data/config roots and cache entries
 fixmem integrations --json                  # sibling tool availability and capability boundaries
 fixmem observe --json PATH -- COMMAND...    # observe filesystem changes made by a command
-fixmem repro PATH --remove REL -- COMMAND... # verify regeneration in an isolated sandbox
+fixmem repro PATH --remove REL -- COMMAND... # check a trusted command in a project copy
 fixmem optimize PATH --target-free 30GiB --strategy min-regeneration-cost --dry-run
 fixmem index PATH --json                    # update incremental .fixmem/index.sqlite3 inventory
 fixmem analyze PATH --json                  # find write operations referencing cache paths
@@ -68,9 +68,42 @@ By default `--write`/`reconcile --apply` adds only safe cache suggestions; revie
 
 `fixmem analyze PATH --json` statically scans Python AST and JS/TS/shell source lines (read-only) for write/mkdir/remove operations referencing known cache names such as `.pytest_cache`, `__pycache__`, `build`, `node_modules` or `work`. Findings include file/line evidence, suggested disposition/cleanup and a review requirement; no file is modified.
 
-`fixmem observe PATH -- COMMAND...` snapshots the tree before and after running a command (`--max-files`, `--max-seconds`, `--max-memory-mb` add scan budgets and `stoppedReason`) (skipping VCS internals) and reports created, modified and deleted paths. Newly created known cache directories/files and `CACHEDIR.TAG` markers become reviewable candidates; other new files stay in `unknownCreated` and are never treated as deletions. `--max-files` marks truncated snapshots as incomplete, and the command's exit code is returned. `fixmem repro PATH --remove REL -- COMMAND...` copies the project into a sandbox (skipping `.git`, `.fixmem`, `.worktrees`, `.subactor`), removes only the selected relative paths in the copy, runs the command and reports which paths were regenerated. The original project is untouched; `--sandbox-root` can place the copy elsewhere (or under `.fixmem/`) and `--keep-sandbox` retains it for inspection.
+`fixmem observe PATH -- COMMAND...` snapshots the tree before and after running a command (`--max-files`, `--max-seconds`, `--max-memory-mb` add scan budgets and `stoppedReason`) (skipping VCS internals) and reports created, modified and deleted paths. Newly created known cache directories/files and `CACHEDIR.TAG` markers become reviewable candidates; other new files stay in `unknownCreated` and are never treated as deletions. `--max-files` marks truncated snapshots as incomplete, and the command's exit code is returned.
 
-`fixmem optimize PATH --target-free 30GiB --strategy min-regeneration-cost --dry-run` is a read-only planner that selects cleanup candidates needed to reach the target free-space goal. It estimates regeneration cost heuristically from the cache/build class, reports selected paths, reclaimed bytes and estimated regeneration minutes, and never deletes anything; `--include-manual` adds reviewed `cleanup: manual` entries, `--allow-unverified-open-files` and `--image-root` work as for `clean` (without root the first one is needed to get any candidates), and `largest-first` is available as a simpler strategy. The command exits non-zero when the target cannot be achieved.
+### Measured regeneration costs
+
+Use a trusted rebuild command in a disposable copy. In this example the
+project provides a script that reproduces a declared cache. Save the report
+outside the project. It includes the command and captured output, which can
+contain sensitive data.
+
+```sh
+fixmem repro ./project --remove .pytest_cache --json -- python rebuild.py > repro.json
+fixmem optimize ./project --target-free 30GiB --repro-report repro.json --dry-run --json
+```
+
+`repro` copies the project, excludes VCS and fixmem state, symlinks and special
+files, and removes the requested paths only inside the copy. The command runs
+with the user's normal permissions, network access and environment. It can
+still access absolute paths outside the copy. Use --sandbox-root to choose
+the copy location and --keep-sandbox to retain it for inspection.
+
+`passed` reports a successful command and reappearance of the requested paths.
+For a single path, `contentVerified` also requires actual removal in the copy
+and a match of names, file types and bytes. This check excludes timestamps,
+ownership and permissions. Command timing excludes copying and comparison.
+
+`optimize` only plans. It never runs the recorded command. Supply trusted JSON
+reports with repeated --repro-report options for a median duration. Eligibility
+still comes from live cleanup checks. Matching requires the same project,
+relative path and current content. Other candidates use labelled heuristic
+costs. Refresh measurements after toolchain, input or network changes.
+
+The default strategy is min-regeneration-cost. Use largest-first to prioritize
+space. --include-manual includes reviewed manual entries. --image-root and
+--allow-unverified-open-files have the same meaning as in clean. The command
+exits nonzero when the free-space target is unreachable.
+
 
 `fixmem xdg --json` resolves `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME` and `XDG_CONFIG_HOME` (with spec defaults) and lists cache entries as reviewable generated data; XDG state, data and config paths are reported as durable/protected and cleanup blocks them with `xdg-durable`. `fixmem discover PATH --recursive` lists project roots without requiring `.cache`; add `--include-nested` to include projects inside a monorepo or repository. Directories containing a valid `CACHEDIR.TAG` signature are reported as `source: cachedir-tag` cache candidates, require review before `.cache` is written, and are classified as `generated` / `cleanup: manual`. CLI commands recognize projects without `.cache` from standard repository manifests, while a directory that only groups nested projects is treated as a workspace. `--depth` counts the root as depth 0 and is exact.
 
