@@ -63,7 +63,10 @@ fixmem cache verify PATH --recursive        # structural + semantic validation
 
 `.cache` profiles include safe renewable caches (`**/__pycache__`, `**/*.pyc`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.code2llm_cache`) and for artifacts the reproducible `cache/libguestfs` and `code2llm_output`. Broad `work/*`, `build`, `dist` and `node_modules` rules are intentionally not written by default; `fixmem audit` reports them for review and `--semantic` validation flags them.
 
-By default `--write`/`reconcile --apply` adds only safe cache suggestions; review-required suggestions (`build`, `dist`, `node_modules`, `target`, `work/*`, etc.) require `--include-review`. Reconcile output includes an added-entry diff.
+`audit --write` and `cache reconcile --apply --yes` add only safe cache
+suggestions by default. Review-required suggestions such as `build`, `dist`,
+`node_modules`, `target` and `work/*` require `--include-review`. Reconcile
+output includes an added-entry diff.
 
 `fixmem audit` walks a project (or every project under a workspace with `--recursive`, including projects without `.cache`) and reports known regenerable paths that are missing from `.cache`; `--write` merges safe suggestions into the file. `fixmem index PATH --json` maintains a persistent SQLite metadata index at `.fixmem/index.sqlite3` (ignored by `.fixmem/.gitignore`). Scans write new versions only for changed and added rows, retire removed rows and publish the generation in one transaction. An interrupted scan or reset preserves the previous rows. Read errors persist until the directory succeeds on retry. One writer holds the database lock across checkpoints. `--max-files`, `--max-seconds` and `--max-memory-mb` stop a scan with a checkpoint and a `stoppedReason`; `--resume` continues from the saved pending directories and only removes unseen rows after a complete scan. `--reset` rebuilds the root entries, and the command exits non-zero when a scan is incomplete. `fixmem bench PATH --json` measures cold and warm index scans, throughput, peak RSS and removes its temporary benchmark database.
 

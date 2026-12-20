@@ -51,7 +51,9 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 
 - [ ] Align events with wellmanifest/logs, apply hostguard budgets and
       integrate Planfile/Koru with the adapters and reporting tasks above.
-- [ ] Verify end-to-end workflows and published package contents before release.
+- [x] Check local wheel and source contents and the offline Linux CLI workflow
+      using `tests/verify_distribution.py` in isolated installations.
+- [ ] Check the actual published artifacts against the approved release hashes.
 
 ### Follow-up audit of 617e311
 

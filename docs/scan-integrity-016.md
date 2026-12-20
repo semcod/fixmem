@@ -488,3 +488,33 @@ uses the remaining time and, on Linux with a requested memory limit, receives
 an address-space limit based on the parent RSS before launch. This is a
 conservative check. It cannot provide an aggregate cgroup guarantee. A
 limited Git query can also fail for reasons unrelated to memory.
+
+## Distribution verification
+
+The test uses the installed console entry point and the installed Python
+package. Run on unprivileged Linux with Git, Bubblewrap, user namespaces
+and cached build dependencies. From the ticket worktree, use a fresh
+artifact directory for each build.
+
+```sh
+export TMPDIR="$(realpath ../../.subactor/recovery)"
+artifacts="$(mktemp -d "$TMPDIR/fixmem-dist-XXXXXXXX")"
+uv build --offline --out-dir "$artifacts"
+uv venv --offline --python 3.12 "$artifacts/venv"
+uv pip install --offline --python "$artifacts/venv/bin/python" "$artifacts"/*.whl
+"$artifacts/venv/bin/python" -I tests/verify_distribution.py \
+  --artifacts "$artifacts" --scratch "$TMPDIR"
+```
+
+The checker compares wheel modules, source modules, tests, metadata and
+license to the checkout, verifies the wheel's RECORD, and checks the
+installed API and version. Local tamper tests rejected a stale module,
+a mismatched hash, an extra file and an omitted module. These checks do
+not authenticate an external release.
+
+The CLI workflow creates a disposable repository. It observes a trusted
+producer, reconciles the declaration twice, verifies an 8 MiB output,
+resumes an interrupted inventory and reuses it across reports. The
+unfamiliar output stays evidence-only. A saved optimizer selection uses
+the measured cost and passes the live dry run. The workflow never invokes
+cleanup apply. A final input edit invalidates the reproduction claim.

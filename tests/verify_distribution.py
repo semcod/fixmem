@@ -1,0 +1,216 @@
+"""Verify local fixmem archives and a wheel installation without publishing.
+
+Run with the installed wheel's isolated interpreter and --artifacts DIR.
+The Linux integration workflow needs an unprivileged Bubblewrap installation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import hashlib
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+from email.parser import BytesParser
+from importlib.metadata import distribution
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def check_metadata(data, version):
+    headers = BytesParser().parsebytes(data)
+    require(headers["Name"] == "fixmem" and headers["Version"] == version, "unexpected distribution")
+    require(headers["Requires-Python"] == ">=3.10", "unexpected Python support")
+    require(any(value.lower().startswith("pyyaml") for value in headers.get_all("Requires-Dist", [])),
+            "missing YAML dependency")
+
+
+def archives(directory, version):
+    wheel, = directory.glob("*.whl")
+    source, = directory.glob("*.tar.gz")
+    modules = {"fixmem/" + p.name: p.read_bytes() for p in (ROOT / "src/fixmem").glob("*.py")}
+    info = f"fixmem-{version}.dist-info/"
+    metadata = {info + name for name in (
+        "licenses/LICENSE", "METADATA", "WHEEL", "entry_points.txt", "top_level.txt", "RECORD"
+    )}
+    with zipfile.ZipFile(wheel) as bundle:
+        filenames = bundle.namelist()
+        require(len(filenames) == len(set(filenames)), "duplicate wheel members")
+        require(set(filenames) == set(modules) | metadata, "unexpected or missing wheel members")
+        for member in bundle.infolist():
+            require(not stat.S_ISLNK(member.external_attr >> 16), "wheel link")
+        for name, data in modules.items():
+            require(bundle.read(name) == data, f"stale wheel member {name}")
+        require(bundle.read(info + "licenses/LICENSE") == (ROOT / "LICENSE").read_bytes(), "license mismatch")
+        check_metadata(bundle.read(info + "METADATA"), version)
+        rows = list(csv.reader(io.StringIO(bundle.read(info + "RECORD").decode("utf-8"))))
+        require(sorted(row[0] for row in rows) == sorted(filenames), "incomplete RECORD")
+        for name, digest, length in rows:
+            if name == info + "RECORD":
+                require(not digest and not length, "unexpected RECORD self-hash")
+                continue
+            body = bundle.read(name)
+            encoded = base64.urlsafe_b64encode(hashlib.sha256(body).digest()).decode().rstrip("=")
+            require(digest == "sha256=" + encoded and int(length) == len(body), f"invalid RECORD for {name}")
+
+    expected = {"src/" + key: body for key, body in modules.items()}
+    for item in [ROOT / "LICENSE", ROOT / "README.md", ROOT / "pyproject.toml", *(ROOT / "tests").glob("test_*.py")]:
+        expected[item.relative_to(ROOT).as_posix()] = item.read_bytes()
+    generated = {"src/fixmem.egg-info/" + name for name in (
+        "PKG-INFO", "SOURCES.txt", "dependency_links.txt", "entry_points.txt", "requires.txt", "top_level.txt"
+    )} | {"PKG-INFO", "setup.cfg"}
+    prefix = f"fixmem-{version}/"
+    with tarfile.open(source, "r:gz") as bundle:
+        files = {}
+        for member in bundle:
+            if member.isdir():
+                continue
+            require(member.isfile() and member.name.startswith(prefix), "unexpected source archive member")
+            name = member.name[len(prefix):]
+            require(name not in files and (name in expected or name in generated), f"unexpected source file {name}")
+            files[name] = member
+        require(set(expected) <= set(files), f"missing source files {sorted(set(expected) - set(files))}")
+        for name, data in expected.items():
+            require(bundle.extractfile(files[name]).read() == data, f"stale source member {name}")
+        check_metadata(bundle.extractfile(files["PKG-INFO"]).read(), version)
+    return modules, {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (source, wheel)}
+
+
+def installation(version, modules):
+    import fixmem
+
+    package = distribution("fixmem")
+    require(sys.flags.isolated and sys.prefix != sys.base_prefix, "use the wheel virtualenv's python -I")
+    installed = Path(fixmem.__file__).resolve()
+    require(installed.is_relative_to(Path(sys.prefix).resolve()), "source tree shadows the installation")
+    require(package.version == version == fixmem.api_info()["packageVersion"], "installed version mismatch")
+    require(all(hasattr(fixmem, export) for export in fixmem.api_info()["exports"]), "missing API exports")
+    for name, data in modules.items():
+        require(package.locate_file(name).read_bytes() == data, f"installed module mismatch for {name}")
+    commands = {entry.name: entry.value for entry in package.entry_points if entry.group == "console_scripts"}
+    require(commands == {"fixmem": "fixmem.cli:main"}, "unexpected console scripts")
+    return Path(sys.executable).with_name("fixmem")
+
+
+def workflow(binary, folder, version):
+    root = folder / "sample"
+    root.mkdir()
+    environment = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "GIT_"))}
+    environment["TMPDIR"] = str(folder)
+    environment["PYTHONNOUSERSITE"] = "1"
+    environment["PATH"] = str(binary.parent) + os.pathsep + os.defpath
+    checked = 0
+
+    def execute(*args, expected=(0,)):
+        nonlocal checked
+        result = subprocess.run([binary, *map(str, args)], cwd=folder, env=environment,
+                                capture_output=True, timeout=60, text=True)
+        require(result.returncode in expected, f"{args} returned {result.returncode} "
+                                              f"{result.stdout[:800]} {result.stderr[:800]}")
+        checked += 1
+        return result.stdout.strip()
+
+    def report(*args, expected=(0,)):
+        output = execute("--jsonl", *args, expected=expected)
+        require(len(output.splitlines()) == 1, f"invalid JSONL for {args}")
+        return json.loads(output)
+
+    def save(name, value):
+        target = folder / (name + ".json")
+        target.write_text(json.dumps(value) + "\n")
+        return target
+
+    require(execute("--version") == "fixmem " + version, "invalid version output")
+    subprocess.run(["git", "init", "-q"], cwd=root, env=environment, check=True)
+    (root / "pyproject.toml").write_text('[project]\nname = "sample"\n')
+    (root / "source.txt").write_text("data")
+    (root / "build.py").write_text(
+        "from pathlib import Path\n"
+        "Path('.pytest_cache').mkdir(exist_ok=True)\n"
+        "Path('.pytest_cache/state').write_bytes(Path('source.txt').read_bytes() * 2097152)\n"
+        "Path('runtime/custom-index').mkdir(parents=True, exist_ok=True)\n"
+        "Path('runtime/custom-index/entries').write_text('keep')\n"
+        "print('build complete')\n"
+    )
+    command = [sys.executable, "build.py"]
+    observed = report("observe", root, "--", *command)
+    require(observed["complete"] and observed["exitCode"] == 0, "observation incomplete")
+    observed_file = save("observed", observed)
+    report("audit", root, "--write")
+    stamp = (root / ".cache").stat().st_mtime_ns
+    report("cache", "reconcile", root, "--apply", "--yes")
+    require((root / ".cache").stat().st_mtime_ns == stamp, "non-idempotent suggestions")
+    require(report("cache", "verify", root)["passed"], "declaration verification failed")
+    reproduced = report("repro", "--remove", ".pytest_cache", "--input", "source.txt", root, "--", *command)
+    require(reproduced["passed"] and reproduced["contentVerified"], "reproduction is unverified")
+    repro_file = save("repro", reproduced)
+    cut = report("index", root, "--max-files", 1, expected=(1,))
+    require(not cut["complete"] and cut["stoppedReason"] == "max-files", "inventory did not checkpoint")
+    final = report("index", root, "--resume")
+    require(final["complete"] and final["generation"] == cut["generation"], "index did not resume")
+    shared = ["--inventory", save("inventory", final)]
+    analysis = report("analyze", root, *shared)
+    require(analysis["complete"], "static analysis failed")
+    evidence = ["--evidence", save("analysis", analysis), "--evidence", observed_file, "--evidence", repro_file]
+    combined = report("audit", root, *shared, *evidence)
+    unknown = next(item for item in combined["discovered"] if item["path"] == "runtime/custom-index")
+    require(unknown["evidenceOnly"] and not unknown["safeToWrite"] and unknown["cleanup"] == "never",
+            "unknown evidence was promoted")
+    verified = report("classify", root / ".pytest_cache", *shared, *evidence)["results"][0]
+    require(verified["regenerationVerified"], "reproduction missing from classification")
+    require(report("scan", root, *shared)["passed"], "scan failed")
+    require(report("cache", "coverage", root, *shared)["projectCount"] == 1, "wrong project count")
+    report("explain", root / ".pytest_cache", *shared, *evidence)
+    report("discover", root, *shared)
+    options = ["--allow-unverified-open-files"]
+    for _ in range(5):
+        # A concurrent change in free space may make this target a no-op or unreachable.
+        target = shutil.disk_usage(root).free + 4 * 1024**2
+        plan = report("optimize", root, "--target-free", target, "--dry-run", *options,
+                      "--repro-report", repro_file, *shared, expected=(0, 1))
+        require(plan["complete"] and plan["measuredCandidates"] == 1, f"unmeasured candidate {plan}")
+        if plan["achievable"] and plan["selectedCount"] == 1:
+            break
+    require(plan["achievable"] and plan["selectedCount"] == 1, "cannot obtain a nonempty preview")
+    preview = report("clean", root, "--optimization-plan", save("plan", plan), *options, "--dry-run")
+    require(preview["passed"] and preview["planned"] == [str(root / ".pytest_cache")]
+            and preview["dry_run"] and preview["removed"] == 0, "unsafe preview")
+    require((root / ".pytest_cache/state").stat().st_size == 8 << 20, "original output changed")
+    require((root / "runtime/custom-index/entries").read_text() == "keep", "unknown output changed")
+    (root / "source.txt").write_text("changed")
+    stale = report("classify", root / ".pytest_cache", "--evidence", repro_file)["results"][0]
+    require(not stale["regenerationVerified"], "stale producer input accepted")
+    return checked
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--artifacts", required=True, type=Path)
+    parser.add_argument("--scratch", required=True, type=Path)
+    args = parser.parse_args()
+    version = (ROOT / "VERSION").read_text().strip()
+    modules, digests = archives(args.artifacts, version)
+    binary = installation(version, modules)
+    with tempfile.TemporaryDirectory(dir=args.scratch) as temporary:
+        calls = workflow(binary, Path(temporary).resolve(), version)
+    print(json.dumps({"version": version, "python": sys.version.split()[0], "modules": len(modules),
+                      "sha256": digests, "cliChecks": calls, "passed": True}))
+
+
+if __name__ == "__main__":
+    main()
