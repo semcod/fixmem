@@ -1,0 +1,148 @@
+name: Native acceptance and distribution
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        python: ['3.10', '3.13']
+    env:
+      FIXMEM_FLEET_METRICS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e . pytest
+      - name: Test native safety, budgets and 104-project fleets
+        shell: python
+        run: |
+          import subprocess
+          import sys
+
+          args = [sys.executable, "-m", "pytest", "-q", "-rs",
+                  "--junitxml=native-results.xml", "-o", "junit_logging=all",
+                  "tests/test_portable_adapter.py::PortableAdapterTests",
+                  "tests/test_e2e.py::CliWorkflowTests",
+                  "tests/test_benchmark_acceptance.py::BenchmarkAcceptanceTests",
+                  "tests/test_budgets.py::BudgetTests",
+                  "tests/test_observe.py::ObserveTests",
+                  "tests/test_reconcile_acceptance.py::WorkspaceConflictTests",
+                  "tests/test_cache_contract.py::CacheContract::test_alternate_location_selection"]
+          if sys.platform == "win32":
+              # The descriptor-relative writer is not available here. Test
+              # read-only behavior, conflicts and the blocked apply backend.
+              args += ["-k", "not test_explicit_init_creates_alternate_and_preserves_storage and not test_alternate_hardlink_alias_is_protected"]
+          subprocess.check_call(args)
+      - name: Require actual native acceptance coverage
+        shell: python
+        run: |
+          import sys
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          required = {
+              "test_read_only_fleet_without_git_or_persistent_state",
+              "test_current_and_peak_rss_are_reported_in_bytes",
+              "test_unsupported_benchmark_never_creates_any_state",
+              "test_alternate_location_selection",
+          }
+          if sys.platform == "win32":
+              required.add("test_junction_to_external_directory_stays_protected")
+          elif sys.platform == "darwin":
+              required.update({
+                  "test_inventory_and_approved_cleanup_of_a_git_fleet",
+                  "test_isolated_cold_and_warm_ignore_project_imports",
+                  "test_real_lsof_reports_the_names_held_by_this_test",
+              })
+          else:
+              raise SystemExit(f"unexpected native runner: {sys.platform}")
+          report = ElementTree.parse(Path("native-results.xml"))
+          passed = {
+              case.attrib["name"] for case in report.iter("testcase")
+              if all(case.find(tag) is None for tag in ("failure", "error", "skipped"))
+          }
+          missing = sorted(required - passed)
+          if missing:
+              raise SystemExit("Required native coverage missing: " + ", ".join(missing))
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: native-${{ matrix.os }}-python-${{ matrix.python }}
+          path: native-results.xml
+          if-no-files-found: error
+
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: fixmem
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Resolve exact published standard revisions from the source pin
+        id: pins
+        working-directory: fixmem
+        shell: python
+        run: |
+          import json, os, re
+          from pathlib import Path
+          pins = json.loads(Path("src/fixmem/contracts/cache-sources.json").read_bytes())["revisions"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              for name in ("cache", "wellman"):
+                  assert re.fullmatch(r"[0-9a-f]{40}", pins[name])
+                  print(f"{name}={pins[name]}", file=output)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wellmanifest/cache
+          ref: ${{ steps.pins.outputs.cache }}
+          path: standards/cache
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wellmanifest/wellman
+          ref: ${{ steps.pins.outputs.wellman }}
+          path: standards/wellman
+          persist-credentials: false
+      - name: Check published cache contract and build archives
+        working-directory: fixmem
+        env:
+          FIXMEM_STANDARDS_ROOT: ${{ github.workspace }}/standards
+        shell: bash
+        run: |
+          python -m pip install -e . pytest jsonschema build
+          python -m pytest -q tests/test_cache_contract.py --junitxml=contract-results.xml
+          python -m build --outdir dist
+          python tests/verify_distribution.py --artifacts dist --archives-only --require-cache-revision > distribution.json
+      - name: Install both distributions in independent environments
+        working-directory: fixmem
+        shell: bash
+        run: |
+          for kind in wheel sdist; do
+            python -m venv "$RUNNER_TEMP/fixmem-$kind"
+            py="$RUNNER_TEMP/fixmem-$kind/bin/python"
+            if [ "$kind" = wheel ]; then archive=(dist/*.whl); else archive=(dist/*.tar.gz); fi
+            "$py" -m pip install "${archive[0]}"
+            "$py" -I -c 'from importlib.metadata import version; import fixmem; assert fixmem.__version__ == version("fixmem")'
+            "$RUNNER_TEMP/fixmem-$kind/bin/fixmem" cache validate . --json
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-fixmem-distributions
+          path: |
+            fixmem/dist/*.whl
+            fixmem/dist/*.tar.gz
+            fixmem/distribution.json
+            fixmem/contract-results.xml
+          if-no-files-found: error

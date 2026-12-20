@@ -195,7 +195,7 @@ def validate_document(document: object, source: str = ".cache") -> list[dict[str
         if (isinstance(disposition, str) and disposition in DISPOSITIONS
                 and isinstance(cleanup, str) and cleanup in CLEANUP and cleanup not in ALLOWED_CLEANUP[disposition]):
             findings.append(finding("CACHE-POLICY-004", f"cleanup {cleanup} is not allowed for {disposition}", location))
-        if not isinstance(reason, str) or not reason.strip() or len(reason) > 240 or "\n" in reason:
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 240 or "\n" in reason or "\r" in reason:
             findings.append(finding("CACHE-SCHEMA-009", "reason must be a single bounded line", location))
     return findings
 

@@ -1,6 +1,10 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2026-12-20
+
+### Release acceptance
+- Support the published alternate `.cache.json` declaration beside a real `.cache` storage directory. Explicit initialization preserves existing data and approved plans bind the selected file.
+- Pin the published cache 0.2.0 and Wellman 0.27.0 compatibility sources. CI verifies the exact source bytes, native platform capabilities, and wheel/source distributions.
 
 ### Safety changes
 - Check tracking in enclosing Git repositories even for projects with their own Git root.
