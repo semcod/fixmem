@@ -48,6 +48,7 @@ fixmem observe --json PATH -- COMMAND...    # observe filesystem changes made by
 fixmem optimize PATH --target-free 30GiB --strategy min-regeneration-cost --dry-run
 fixmem index PATH --json                    # update incremental .fixmem/index.sqlite3 inventory
 fixmem analyze PATH --json                  # find write operations referencing cache paths
+fixmem --jsonl COMMAND ...                  # compact one-object-per-line JSON output
 fixmem index PATH --max-seconds 30 --json   # stop with a checkpoint; continue with --resume
 fixmem index PATH --max-memory-mb 64 --json # stop when RSS exceeds budget
 fixmem bench PATH --json                    # cold/warm index benchmark with cleanup
@@ -90,6 +91,8 @@ Limits: overlays outside the project are found only below folders given with `--
 The receipt under `.fixmem/receipts/` is written before the first removal and completed at the end, so an interrupted run leaves the list of planned paths. If the receipt cannot be persisted, cleanup fails closed with `status: receipt-failed` unless the operator explicitly passes `--allow-unreceipted`; an optional `FIXMEM_EMERGENCY_DIR` provides a fallback journal on another filesystem. A receipt reports `status` (`finished`, `finished-unreceipted`, `completed-with-errors`, `interrupted`, `receipt-failed`, `receipt-update-failed`, `plan-mismatch`, `locked`) and `passed`; cleanup exits non-zero when any removal fails or a plan does not match.
 
 An exclusive lock on the project folder (`flock`) prevents concurrent `fixmem clean --apply` runs. It needs no disk space and ends with the process, so a full disk or a killed run never leaves the project locked. Removal walks parent components with `O_NOFOLLOW` directory descriptors, deletes entries relative to those descriptors and rechecks inode/type, mount and content before deleting, so a symlink swap or cross-device traversal fails closed.
+
+The Python package exposes `API_VERSION`, `api_info()` and the main analysis, diagnostics, index, observe, optimize, XDG and workspace functions from `fixmem`. Commands accept `--jsonl` (globally before a `--` command separator) for compact one-object-per-line JSON, suitable for logs and pipelines.
 
 ## Ownership boundaries
 
