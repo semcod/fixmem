@@ -105,6 +105,7 @@ def initialize(db: sqlite3.Connection) -> None:
         _upgrade(db)
     db.execute("CREATE INDEX IF NOT EXISTS shared_files ON versions(root_id) "
                "WHERE kind='file' AND nlink>1 AND retired IS NULL")
+    db.execute("INSERT OR IGNORE INTO meta VALUES ('database-id', lower(hex(randomblob(16))))")
     db.execute("PRAGMA temp.cache_size=-1024")
     db.execute("CREATE TEMP TABLE seen (id INTEGER PRIMARY KEY)")
     db.commit()

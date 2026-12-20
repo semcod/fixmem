@@ -49,3 +49,9 @@ the other Planfile requests separate, including release and housekeeping.
 Finish declaration safety and integrity. Flag overlapping policies and
 duplicate coverage, protect descendants of retained paths, reject
 nonregular declarations, and preserve the operator's opt-in apply model.
+
+For the shared inventory requirement, reuse one explicitly supplied index
+report across existing read-only commands. Bind a report to the database,
+project root and completed generation. Never supply cached safety decisions
+to apply. Record the second million-file accounting run and cross-version
+test outcomes in the validation report.

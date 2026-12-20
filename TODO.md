@@ -28,6 +28,8 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 - [x] Share indexed size measurements across Python audit, coverage,
       classification and optimizer reports with an explicit inventory.
 - [x] Reuse indexed directory listings and sizes during incremental audit.
+- [x] Support explicit, read-only reuse of a completed index report across
+      discovery, diagnostics, analysis, measurement and optimization.
 - [x] Resume a wide directory within file, elapsed time and sampled RSS budgets.
 - [x] Detect local in-place writes during a continuous Linux inventory watch.
 - [x] Apply cooperative CPU and I/O budgets to indexing and incremental reports.

@@ -139,6 +139,26 @@ limits. The latter uses Linux storage counters. Retry a stopped audit with
 --resume to finish indexing or rebuild its report. See the [limits and
 checkpoint behavior](docs/scan-integrity-016.md#resource-budget-validation).
 
+### Reusing a local inventory
+
+```sh
+fixmem index ./workspace --max-files 1200000 --json > inventory.json
+fixmem discover ./workspace --recursive --include-nested --inventory inventory.json --json
+fixmem audit ./workspace --recursive --include-nested --inventory inventory.json --json
+fixmem cache coverage ./workspace --recursive --include-nested --inventory inventory.json --json
+fixmem scan ./workspace --include-nested --inventory inventory.json --json
+```
+
+`analyze`, `classify`, `explain` and `optimize` accept the same option.
+Save the report outside the scanned tree. The JSON refers to the local
+SQLite database. The CLI acquires a shared lock, rejects incomplete,
+superseded or unrelated generations and reads the database without writing
+sidecars. Run `index` again after changes. Timestamp checks on directory
+listings cannot detect all in-place edits inside a measured subtree.
+Classification still reads headers and configuration, and planning still
+checks live safety conditions. Inventory reuse never enables an apply.
+For concurrent readers, use Python's `open_inventory` transaction.
+
 ### Space accounting across projects
 
 `scan --include-nested` reports each project's matches and counts shared

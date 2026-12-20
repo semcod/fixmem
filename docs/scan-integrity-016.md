@@ -374,3 +374,24 @@ One modification and one creation contributed the data bytes, and one
 deletion offset the new file count. This exercises metadata throughput,
 not read bandwidth for large contents. Setup and teardown are excluded.
 The benchmark completed within its 64 MiB limit and removed its own fixture.
+
+## Explicit report reuse
+
+A saved index report binds the canonical root, SQLite database ID, published
+generation and entry count. CLI reuse needs the matching local database and
+existing lock file. It fails on an active writer or pending journal. A shared
+lock protects the immutable SQLite read for its duration. Ordinary Python
+readers use WAL read transactions so that a later generation can be
+published while an existing reader finishes.
+
+Tests record the project files, inodes, sizes, modification and change times
+around eight commands. They also forbid a fresh scan or measurement and
+exercise stale and incomplete reports, linked sidecars, FIFOs, active writers,
+a foreign root and replacement of a database at the same generation number.
+Directory membership and target identity are checked. A report remains a
+snapshot of sizes and cannot guarantee that an unchanged directory's children
+still have their recorded sizes. Apply always constructs a fresh live plan.
+
+At this milestone, Linux runs passed 236 tests and 22 subtests on each of
+CPython 3.10.20, 3.12.13 and 3.13.12. Validation used isolated temporary
+projects including the trusted Bubblewrap reproduction fixture.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import stat
 from contextlib import contextmanager
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .budget import BudgetExceeded, ScanBudget
+from .fileio import open_regular
 
 SCHEMA_VERSION = "7"
 
@@ -26,15 +28,23 @@ def directory_stamp(path: Path) -> str:
 
 class Inventory:
     def __init__(self, connection: sqlite3.Connection, root: Path, generation: int,
-                 budget: ScanBudget | None = None):
+                 budget: ScanBudget | None = None, *, strict: bool = False):
         self.connection = connection
         self.root = root
         self.generation = generation
         self.budget = budget
+        self.strict = strict
 
     def check_budget(self, *, boundary: bool = True) -> None:
         if self.budget is not None:
             self.budget.check_report(boundary=boundary)
+
+    def check_root(self) -> None:
+        expected = self.connection.execute(
+            "SELECT value FROM meta WHERE key=?", (f"root-stamp:{self.root}",)
+        ).fetchone()
+        if expected != (directory_stamp(self.root),):
+            raise StaleListing("inventory root listing has changed, refresh inventory")
 
     def children(self, directory: Path, kind: str) -> Iterator[str]:
         """Iterate direct child names from a completed generation in lexical order."""
@@ -88,6 +98,9 @@ class Inventory:
         """Use a bounded primary-key range, without interpreting paths as globs."""
         self.check_budget()
         relative = path.relative_to(self.root).as_posix()
+        if relative == ".":
+            self.check_root()
+            return "kind='file'", (str(self.root),)
         key = (str(self.root), relative)
         row = self.connection.execute(
             "SELECT kind,dev,ino,ctime_ns FROM entries WHERE root=? AND path=?", key
@@ -124,6 +137,8 @@ class Inventory:
     def measure(self, path: Path) -> dict[str, int] | None:
         selected = self._range(path)
         if selected is None:
+            if self.strict:
+                raise StaleListing(f"measurement target changed, refresh inventory: {path}")
             return None
         clause, args = selected
         result = self.connection.execute(
@@ -143,26 +158,91 @@ class Inventory:
         return {"unique_files": count, "logical_bytes": size, "allocated_bytes": allocated}
 
 
-@contextmanager
-def open_inventory(report: dict[str, Any], *, budget: ScanBudget | None = None) -> Iterator[Inventory]:
-    """Refuse partial or superseded reports. Filesystem changes require a new scan."""
-    if not report.get("complete"):
-        raise ValueError("incomplete inventory")
-    path = Path(report["database"]).absolute()
+def _binding(report: dict[str, Any]) -> tuple[Path, Path, int]:
+    if (report.get("schema") != "fixmem.index/v1" or report.get("complete") is not True
+            or report.get("truncated") is not False or report.get("errors") != []
+            or report.get("pendingDirectories") != 0 or report.get("stoppedReason") is not None
+            or type(report.get("generation")) is not int or not 0 < report["generation"] < 2**63
+            or type(report.get("rootEntries")) is not int or report["rootEntries"] < 0
+            or not isinstance(report.get("root"), str) or not isinstance(report.get("database"), str)):
+        raise ValueError("incomplete or invalid inventory report")
+    path = Path(report["database"])
     root = Path(report["root"])
-    generation = report["generation"]
-    if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
+    for value in (path, root):
+        try:
+            if not value.is_absolute() or value.resolve(strict=True) != value:
+                raise ValueError("unsafe inventory path")
+        except RuntimeError as error:
+            raise ValueError("unsafe inventory path") from error
+    if not path.is_file() or path.lstat().st_nlink != 1 or not root.is_dir():
         raise ValueError("unsafe inventory path")
-    for suffix in ("-wal", "-shm", "-journal"):
+    for suffix in ("-wal", "-shm", "-journal", ".lock"):
         sidecar = Path(str(path) + suffix)
         if sidecar.is_symlink() or (sidecar.exists() and (not sidecar.is_file() or sidecar.stat().st_nlink != 1)):
             raise ValueError("unsafe inventory sidecar")
-    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    return path, root, report["generation"]
+
+
+@contextmanager
+def open_snapshot(report: dict[str, Any], requested: list[Path]) -> Iterator[Inventory]:
+    """Reuse a closed index from the CLI without creating SQLite sidecars."""
+    import fcntl
+
+    path, root, _ = _binding(report)
+    if not isinstance(report.get("databaseId"), str):
+        raise ValueError("inventory report lacks the database identity, run index again")
+    for item in requested:
+        absolute = item.absolute()
+        if ".." in absolute.parts or not absolute.is_relative_to(root):
+            raise ValueError(f"path outside inventory root: {item}")
+        current = root
+        for part in absolute.relative_to(root).parts:
+            current /= part
+            if current.is_symlink():
+                raise ValueError(f"linked inventory request: {item}")
+    with open_regular(Path(str(path) + ".lock")) as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("inventory writer active, retry after completion") from error
+        for suffix in ("-wal", "-journal"):
+            journal = Path(str(path) + suffix)
+            if journal.exists() and journal.lstat().st_size:
+                raise ValueError("inventory needs a completed SQLite checkpoint, run index again")
+        with open_regular(path) as handle:
+            before = os.fstat(handle.fileno())
+            with _reader(report, None, immutable=True) as inventory:
+                if not os.path.samestat(path.lstat(), before):
+                    raise ValueError("inventory changed during open")
+                inventory.check_root()
+                yield inventory
+
+
+@contextmanager
+def open_inventory(report: dict[str, Any], *, budget: ScanBudget | None = None) -> Iterator[Inventory]:
+    """Pin a completed generation in a SQLite read transaction while allowing publication."""
+    with _reader(report, budget, immutable=False) as inventory:
+        yield inventory
+
+
+@contextmanager
+def _reader(report: dict[str, Any], budget: ScanBudget | None, *, immutable: bool) -> Iterator[Inventory]:
+    path, root, generation = _binding(report)
+    uri = path.as_uri() + "?mode=ro" + ("&immutable=1" if immutable else "")
+    db = sqlite3.connect(uri, uri=True)
     try:
+        db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         if db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() != (SCHEMA_VERSION,):
             raise ValueError("inventory schema requires a new scan")
+        if "databaseId" in report and db.execute(
+            "SELECT value FROM meta WHERE key='database-id'"
+        ).fetchone() != (report["databaseId"],):
+            raise ValueError("inventory database identity changed")
+        if db.execute("SELECT published,total FROM roots WHERE root=?", (str(root),)).fetchone() != (
+                generation, report.get("rootEntries")):
+            raise ValueError("incomplete or superseded inventory generation")
         values = dict(db.execute("SELECT key,value FROM meta WHERE key IN (?,?)",
                                  (f"generation:{root}", f"complete:{root}")))
         if any(values.get(f"{name}:{root}") != str(generation) for name in ("generation", "complete")):
@@ -176,7 +256,7 @@ def open_inventory(report: dict[str, Any], *, budget: ScanBudget | None = None) 
 
             db.set_progress_handler(check_sql, 10000)
         try:
-            yield Inventory(db, root, generation, budget)
+            yield Inventory(db, root, generation, budget, strict=immutable)
         except sqlite3.OperationalError as error:
             if reason:
                 raise BudgetExceeded(reason) from error

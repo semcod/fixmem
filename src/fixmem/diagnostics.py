@@ -34,11 +34,11 @@ def _has_project_marker(path: Path) -> bool:
     return False
 
 
-def find_project_root(path: Path) -> Path:
+def find_project_root(path: Path, *, boundary: Path | None = None) -> Path:
     path = Path(path).resolve()
     start = path if path.is_dir() else path.parent
     for ancestor in (start, *start.parents):
-        if _has_project_marker(ancestor):
+        if ancestor == boundary or _has_project_marker(ancestor):
             return ancestor
     return start
 
@@ -71,7 +71,7 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
             "kind": "directory" if stat.S_ISDIR(info.st_mode) else "file",
             "reviewRequired": False, **xdg_info,
         }
-    root = find_project_root(path)
+    root = find_project_root(path, boundary=inventory.root if inventory else None)
     relative = path.relative_to(root).as_posix()
     retention = cachefile.retention_reason(root, relative)
     protection = compose.inspect(root).reason(path) or retention
@@ -188,7 +188,8 @@ def explain_path(path: Path, *, inventory: Inventory | None = None,
                 "classification": classification,
                 "safety": {"blocked": True, "reasons": ["symlink-ancestor"]},
                 "usage": None, "removableByClean": False, "read_only": True}
-    root = find_project_root(target.parent if target.is_symlink() else target)
+    root = find_project_root(target.parent if target.is_symlink() else target,
+                             boundary=inventory.root if inventory else None)
     if target == root:
         relative = "."
     else:

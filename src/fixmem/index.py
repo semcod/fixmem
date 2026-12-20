@@ -34,12 +34,12 @@ def _writer(path: Path):
         # Keep parent resolution fixed across lock and SQLite setup on Linux.
         anchor = Path(f"/proc/self/fd/{parent}")
         base = anchor if anchor.is_dir() else path.parent
-        with _locked_database(base / path.name) as connection:
+        with _locked_database(base / path.name, manage_ignore=path.parent.name == ".fixmem") as connection:
             yield connection
 
 
 @contextmanager
-def _locked_database(path: Path):
+def _locked_database(path: Path, *, manage_ignore: bool):
     lock = path.with_name(path.name + ".lock")
     try:
         fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -53,7 +53,7 @@ def _locked_database(path: Path):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ValueError("index writer already active") from error
-        connection = _connect(path)
+        connection = _connect(path, manage_ignore=manage_ignore)
         try:
             yield connection
         finally:
@@ -62,16 +62,19 @@ def _locked_database(path: Path):
         os.close(fd)
 
 
-def _connect(path: Path) -> sqlite3.Connection:
+def _connect(path: Path, *, manage_ignore: bool) -> sqlite3.Connection:
     ignore = path.parent / ".gitignore"
-    for item in (ignore, path, *(Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal"))):
+    checked = [path, *(Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal"))]
+    if manage_ignore:
+        checked.append(ignore)
+    for item in checked:
         try:
             info = item.lstat()
         except FileNotFoundError:
             continue
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError(f"unsafe index file: {item}")
-    if not ignore.exists():
+    if manage_ignore and not ignore.exists():
         with ignore.open("x", encoding="utf-8") as stream:
             stream.write("*\n")
     connection = sqlite3.connect(str(path), timeout=30)
@@ -180,6 +183,7 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
     mounts = _mount_ids()
     temporary = watch.temporary if watch else None
     with (nullcontext(temporary) if temporary else _writer(database)) as connection:
+        database_id = connection.execute("SELECT value FROM meta WHERE key='database-id'").fetchone()[0]
         # Bound dirty pages still waiting for the WAL when a scan stops.
         if budget.io_limit is not None:
             cache_kib = min(2048, max(32, budget.io_limit // (16 * 1024)))
@@ -321,6 +325,7 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
         **({"changes": changes} if capture_changes else {}),
         "root": str(root),
         "database": None if temporary else str(database),
+        "databaseId": database_id,
         "generation": generation,
         "resumed": resumed,
         "resumedReport": report_only,
@@ -348,6 +353,8 @@ def report_checkpoint(scan: dict[str, Any], *, pending: bool) -> None:
     with _writer(Path(scan["database"])) as connection:
         connection.execute("BEGIN IMMEDIATE")
         root = scan["root"]
+        if connection.execute("SELECT value FROM meta WHERE key='database-id'").fetchone() != (scan["databaseId"],):
+            raise ValueError("inventory database changed before checkpoint")
         generation = str(scan["generation"])
         marker = f"audit-pending:{root}"
         if pending:

@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Reuse the same generation through `--inventory REPORT` on discover, audit, analyze, scan, cache coverage, classify, explain and optimize
 - Read-only `audit --analyze` and repeatable `--evidence` on audit, classify and explain correlate source, observation and reproduction reports with current files
 - `fixmem repro PATH --remove REL -- COMMAND...` requires unprivileged Linux Bubblewrap isolation and compares all output contents
 - Read-only `fixmem integrations --json` report for sibling tools and capability boundaries; E2E CLI workflow tests

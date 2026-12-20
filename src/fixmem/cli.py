@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from . import (
     memory, observe, optimize, regeneration, repro, storage, xdg,
 )
 from .budget import BudgetExceeded, ScanBudget
-from .inventory import Inventory, StaleListing, open_inventory
+from .inventory import Inventory, StaleListing, open_inventory, open_snapshot
 
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
@@ -70,12 +71,18 @@ def _resource_options(parser: argparse.ArgumentParser) -> None:
                         help="Process storage reads and writes on Linux, e.g. 32MiB")
 
 
+def _inventory_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--inventory", type=Path, metavar="REPORT",
+                        help="Reuse a complete index JSON report and its local database (read-only)")
+
+
 def _evidence_option(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--evidence", action="append", type=Path, default=[], metavar="FILE",
                         help="Attach an analyze, observe or repro JSON report for review (repeatable)")
 
 
 def _audit_options(parser: argparse.ArgumentParser) -> None:
+    _inventory_option(parser)
     _evidence_option(parser)
     parser.add_argument("--analyze", action="store_true", help="Include static write evidence without running code")
     parser.add_argument("--exclude-hidden", action="store_true", help="Skip unknown hidden directories")
@@ -131,7 +138,7 @@ def _incremental_audit(root: Path, args: argparse.Namespace) -> dict[str, Any]:
             "stoppedReason": reason, "resources": budget.usage(), "passed": False, "inventory": scan}
 
 
-def cmd_audit(args: argparse.Namespace) -> int:
+def cmd_audit(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
     root = Path(args.path).resolve()
     if args.write and (args.analyze or args.evidence or args.exclude_hidden):
         raise ValueError("evidence and filtered audits are report-only, run --write separately on live data")
@@ -146,7 +153,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         if any(value is not None for value in (args.timeout, args.memory_budget, args.max_files,
                                                args.cpu_budget, args.io_budget)):
             raise ValueError("audit budgets require --incremental or --resume")
-        report = _audit_report(root, args)
+        report = _audit_report(root, args, inventory)
     if args.write:
         if report.get("schema") == "fixmem.workspace-cache-audit/v1":
             written = [audit.write_cache_suggestions(Path(item["root"]), include_review=getattr(args, "include_review", False)) for item in report.get("projects", [])]
@@ -267,9 +274,10 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_classify(args: argparse.Namespace) -> int:
+def cmd_classify(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
     reports = correlation.read_reports(args.evidence)
-    results = [diagnostics.classify_path(Path(raw), evidence_reports=reports) for raw in args.paths]
+    results = [diagnostics.classify_path(Path(raw), inventory=inventory, evidence_reports=reports)
+               for raw in args.paths]
     payload = {"schema": "fixmem.classification-report/v1", "results": results, "read_only": True}
     if args.json:
         _emit(payload, as_json=True)
@@ -279,15 +287,16 @@ def cmd_classify(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_explain(args: argparse.Namespace) -> int:
-    payload = diagnostics.explain_path(Path(args.path), evidence_reports=correlation.read_reports(args.evidence))
+def cmd_explain(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
+    payload = diagnostics.explain_path(Path(args.path), inventory=inventory,
+                                       evidence_reports=correlation.read_reports(args.evidence))
     _emit(payload, as_json=args.json)
     return 0
 
 
-def cmd_cache_coverage(args: argparse.Namespace) -> int:
+def cmd_cache_coverage(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
     payload = diagnostics.cache_coverage(Path(args.path), recursive=args.recursive, max_depth=args.depth,
-                                         include_nested=args.include_nested)
+                                         include_nested=args.include_nested, inventory=inventory)
     _emit(payload, as_json=args.json)
     return 0
 
@@ -303,14 +312,14 @@ def cmd_xdg(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_optimize(args: argparse.Namespace) -> int:
+def cmd_optimize(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
     try:
         target = optimize.parse_size(args.target_free)
     except ValueError as error:
         print(f"fixmem: {error}")
         return 2
     report = optimize.optimize(
-        Path(args.path), target_free_bytes=target, strategy=args.strategy,
+        Path(args.path), target_free_bytes=target, strategy=args.strategy, inventory=inventory,
         repro_reports=[regeneration.read_report(path) for path in args.repro_report],
         include_manual=args.include_manual, max_depth=args.depth,
         allow_hidden_processes=args.allow_hidden_processes, image_roots=args.image_root,
@@ -420,9 +429,9 @@ def cmd_index(args: argparse.Namespace) -> int:
     return 0 if report["complete"] else 1
 
 
-def cmd_analyze(args: argparse.Namespace) -> int:
+def cmd_analyze(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
     report = analysis.analyze_project(
-        Path(args.path), max_files=args.max_files, max_file_bytes=args.max_file_bytes,
+        Path(args.path), max_files=args.max_files, max_file_bytes=args.max_file_bytes, inventory=inventory,
         max_seconds=args.max_seconds,
     )
     if args.json:
@@ -561,10 +570,10 @@ def _is_project_root(root: Path, *, inventory: Inventory | None = None) -> bool:
     return root.is_dir() and storage.discover_projects(root, require_cache=False, inventory=inventory) == [root]
 
 
-def cmd_discover(args: argparse.Namespace) -> int:
+def cmd_discover(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
     root = Path(args.path).resolve()
     projects = storage.discover_projects(root, max_depth=args.depth, require_cache=not args.recursive,
-                                         include_nested=args.include_nested)
+                                         include_nested=args.include_nested, inventory=inventory)
     payload = {
         "schema": "fixmem.discovery/v1",
         "root": str(root),
@@ -581,12 +590,13 @@ def cmd_discover(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_scan(args: argparse.Namespace) -> int:
+def cmd_scan(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
     root = Path(args.path).resolve()
-    if not args.include_nested and (_is_project_root(root) or not root.is_dir()):
-        payload = storage.scan_project(root)
+    if not args.include_nested and (_is_project_root(root, inventory=inventory) or not root.is_dir()):
+        payload = storage.scan_project(root, inventory=inventory)
     else:
-        payload = storage.scan_workspace(root, max_depth=args.depth, include_nested=args.include_nested)
+        payload = storage.scan_workspace(root, max_depth=args.depth, include_nested=args.include_nested,
+                                         inventory=inventory)
     _emit(payload, as_json=args.json)
     return 0 if payload.get("passed") else 1
 
@@ -636,6 +646,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--depth", type=int, default=4, help="Maximum descendant depth for workspace discovery")
     scan.add_argument("--include-nested", action="store_true", help="Report nested declarations together")
     scan.add_argument("--json", action="store_true")
+    _inventory_option(scan)
     scan.set_defaults(func=cmd_scan)
 
     audit_cmd = sub.add_parser("audit", help="Find cache candidates not declared in .cache")
@@ -654,12 +665,14 @@ def build_parser() -> argparse.ArgumentParser:
     classify.add_argument("paths", nargs="+")
     classify.add_argument("--json", action="store_true")
     _evidence_option(classify)
+    _inventory_option(classify)
     classify.set_defaults(func=cmd_classify)
 
     explain = sub.add_parser("explain", help="Explain declaration, classification and safety for a path")
     explain.add_argument("path")
     explain.add_argument("--json", action="store_true")
     _evidence_option(explain)
+    _inventory_option(explain)
     explain.set_defaults(func=cmd_explain)
 
     repro_cmd = sub.add_parser("repro", help="Check regeneration in a project copy using a trusted command")
@@ -681,6 +694,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_cmd.add_argument("--max-file-bytes", type=int, default=512_000)
     analyze_cmd.add_argument("--max-seconds", type=float)
     analyze_cmd.add_argument("--json", action="store_true")
+    _inventory_option(analyze_cmd)
     analyze_cmd.set_defaults(func=cmd_analyze)
 
     index_cmd = sub.add_parser("index", help="Build or update the incremental SQLite inventory index")
@@ -718,6 +732,7 @@ def build_parser() -> argparse.ArgumentParser:
     optimize_cmd.add_argument("--depth", type=int, default=4)
     optimize_cmd.add_argument("--dry-run", action="store_true", default=True)
     optimize_cmd.add_argument("--json", action="store_true")
+    _inventory_option(optimize_cmd)
     optimize_cmd.set_defaults(func=cmd_optimize)
 
     observe_cmd = sub.add_parser("observe", help="Run a command and report filesystem changes (read-only observer)")
@@ -737,6 +752,7 @@ def build_parser() -> argparse.ArgumentParser:
     discover.add_argument("--recursive", action="store_true", help="Include projects without .cache using repository markers")
     discover.add_argument("--include-nested", action="store_true", help="Discover projects nested inside projects/repositories")
     discover.add_argument("--json", action="store_true")
+    _inventory_option(discover)
     discover.set_defaults(func=cmd_discover)
 
     clean = sub.add_parser("clean", help="Plan or apply cleanup of .cache matches")
@@ -799,6 +815,7 @@ def build_parser() -> argparse.ArgumentParser:
     coverage.add_argument("--recursive", action="store_true")
     coverage.add_argument("--include-nested", action="store_true")
     coverage.add_argument("--json", action="store_true")
+    _inventory_option(coverage)
     coverage.set_defaults(func=cmd_cache_coverage)
 
     verify = cache_sub.add_parser("verify", help="Run structural and semantic .cache validation")
@@ -876,7 +893,14 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "resolver", None):
         args.resolver(args)
     try:
-        return args.func(args)
-    except (OSError, ValueError, FileExistsError) as error:
+        if getattr(args, "inventory", None) is None:
+            return args.func(args)
+        if any(getattr(args, key, False) for key in ("write", "incremental", "resume")):
+            raise ValueError("--inventory is read-only and incompatible with --write, --incremental and --resume")
+        files = args.paths if hasattr(args, "paths") else [args.path]
+        report = regeneration.read_json_report(args.inventory)
+        with open_snapshot(report, [Path(path) for path in files]) as snapshot:
+            return args.func(args, inventory=snapshot)
+    except (OSError, ValueError, sqlite3.Error) as error:
         print(f"fixmem: {error}")
         return 1
