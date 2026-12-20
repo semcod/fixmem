@@ -1,5 +1,4 @@
 import json
-import os
 import sys
 import tempfile
 import unittest
@@ -75,18 +74,20 @@ class PortableAdapterTests(unittest.TestCase):
         (nested / "keep").write_text("local")
         self.declare(self.rule("out"))
         item = storage.cleanup_plan(self.root)["candidates"][0]
-        scan = os.scandir
+        original = storage.CheckedTree.children
 
-        def swap(path):
-            if path == nested:
-                nested.rename(self.root / "saved")
-                nested.symlink_to(outside, target_is_directory=True)
-            return scan(path)
+        def swap(manifest, parent):
+            for row in original(manifest, parent):
+                if parent == "nested":
+                    nested.rename(self.root / "saved")
+                    nested.symlink_to(outside, target_is_directory=True)
+                yield row
 
         with mock.patch.object(storage, "_HAS_DIR_FD", False), \
-                mock.patch.object(safety, "content_problem", return_value=None), \
-                mock.patch.object(os, "scandir", swap):
+                mock.patch.object(storage.CheckedTree, "children", swap):
             self.assertEqual(storage._remove(self.root, item), "directory-changed")
+        self.assertTrue(nested.is_symlink())
+        self.assertEqual((self.root / "saved/keep").read_text(), "local")
         self.assertEqual((outside / "keep").read_text(), "safe")
 
     def test_lock_falls_back_when_fcntl_is_unavailable(self):

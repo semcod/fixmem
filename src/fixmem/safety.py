@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from . import xdg
-from .fileio import open_regular
+from .fileio import open_regular, pinned_directory
+from .removal import CheckedTree, stamp
 
 PROTECTED_PARTS = {
     ".git", ".hg", ".svn", ".worktrees", ".subactor", ".ssh", ".gnupg",
@@ -110,66 +111,117 @@ class GitIndex:
         return True if ordered is None else _covered(path.relative_to(repository).as_posix(), ordered)
 
 
-def _is_database(path: str) -> bool:
+def _is_database(path: str, *, dir_fd: int | None = None) -> bool:
     name = os.path.basename(path)
     if os.path.splitext(name)[1].casefold() in DATABASE_SUFFIXES or name == "PG_VERSION":
         return True
-    with open_regular(Path(path)) as stream:
+    with open_regular(Path(path), dir_fd=dir_fd) as stream:
         return stream.read(16) == b"SQLite format 3\0"
 
 
-def content_problem(path: Path, *, allow_databases: bool = False) -> str | None:
-    """Look through the whole path for content that must not be removed."""
-    unreadable: list[OSError] = []
-    try:
-        device = os.lstat(path.parent).st_dev
-        if os.lstat(path).st_dev != device:
-            return "foreign-mount"
-        if not path.is_dir():
-            walk: Any = [(str(path.parent), [], [path.name])]
-        else:
-            walk = os.walk(path, followlinks=False, onerror=unreadable.append)
-        for current, dirs, files in walk:
-            if ".git" in dirs or ".git" in files:
-                return "nested-repository"
-            for name in dirs:
+def content_problem(path: Path, *, allow_databases: bool = False,
+                    manifest: CheckedTree | None = None) -> str | None:
+    """Check the actual nodes and optionally record exactly what was examined."""
+    use_fds = (os.scandir in os.supports_fd and os.open in os.supports_dir_fd
+               and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"))
+
+    def visit(folder: Path, relative: str, expected: os.stat_result, fd: int | None) -> str | None:
+        if fd is None and (folder.resolve(strict=True) != folder or stamp(folder.lstat()) != stamp(expected)):
+            return "directory-changed"
+        if fd is not None and stamp(os.fstat(fd)) != stamp(expected):
+            return "directory-changed"
+        with os.scandir(fd if fd is not None else folder) as entries:
+            for entry in entries:
+                name = entry.name
+                if name == ".git":
+                    return "nested-repository"
                 if protected_name(name):
                     return "protected-path"
-                if os.lstat(os.path.join(current, name)).st_dev != device:
+                info = entry.stat(follow_symlinks=False)
+                if info.st_dev != expected.st_dev:
                     return "foreign-mount"
-            for name in files:
-                if protected_name(name):
-                    return "protected-path"
-                item = os.path.join(current, name)
-                info = os.lstat(item)
-                if info.st_dev != device:
-                    return "foreign-mount"
-                if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    return "reparse-point"
+                if manifest is not None:
+                    manifest.add(relative, name, info)
+                if stat.S_ISDIR(info.st_mode):
+                    nested = os.path.join(relative, name)
+                    if fd is None:
+                        problem = visit(folder / name, nested, info, None)
+                    else:
+                        with pinned_directory(Path(name), fd) as child:
+                            problem = visit(folder / name, nested, info, child)
+                    if problem:
+                        return problem
+                elif stat.S_ISREG(info.st_mode):
+                    if not allow_databases and _is_database(
+                            name if fd is not None else str(folder / name), dir_fd=fd):
+                        return "database-file"
+                elif not stat.S_ISLNK(info.st_mode):
                     return "special-file"
-                if not allow_databases and stat.S_ISREG(info.st_mode) and _is_database(item):
-                    return "database-file"
-    except OSError:
+        after = os.fstat(fd) if fd is not None else folder.lstat()
+        return None if stamp(after) == stamp(expected) else "directory-changed"
+
+    try:
+        info = path.lstat()
+        if info.st_dev != path.parent.lstat().st_dev:
+            return "foreign-mount"
+        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return "reparse-point"
+        if stat.S_ISDIR(info.st_mode):
+            if use_fds:
+                with pinned_directory(path) as fd:
+                    return visit(path, "", info, fd)
+            return visit(path, "", info, None)
+        if stat.S_ISLNK(info.st_mode):
+            return "symlink"
+        if not stat.S_ISREG(info.st_mode):
+            return "special-file"
+        if not allow_databases and _is_database(str(path)):
+            return "database-file"
+    except (OSError, ValueError, RecursionError, RuntimeError):
         return "unreadable-content"
-    return "unreadable-content" if unreadable else None
+    return None
+
+
+RESULT_LIMIT = 1 << 20
+
+
+def _result_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("ambiguous run result")
+        result[key] = value
+    return result
 
 
 def run_result(path: Path) -> str | None:
-    """Check the success recorded by JSON files directly inside a run folder."""
-    results: list[bool] = []
+    """Only unambiguous, bounded JSON in a live directory can establish success."""
+    success = False
     try:
-        for item in sorted(path.glob("*.json")) if path.is_dir() else []:
-            try:
-                with open_regular(item) as stream:
-                    document = json.load(stream)
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(document, dict):
-                results += [document[key] for key in RESULT_KEYS if isinstance(document.get(key), bool)]
-    except OSError:
+        if not stat.S_ISDIR(path.lstat().st_mode):
+            return "success-unverified"
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json"):
+                    continue
+                with open_regular(Path(entry.path)) as stream:
+                    raw = stream.read(RESULT_LIMIT + 1)
+                if len(raw) > RESULT_LIMIT:
+                    return "success-unverified"
+                document = json.loads(raw, object_pairs_hook=_result_object)
+                if isinstance(document, dict):
+                    for key in RESULT_KEYS:
+                        if key in document:
+                            if not isinstance(document[key], bool):
+                                return "success-unverified"
+                            if document[key] is False:
+                                return "run-failed"
+                            success = True
+    except (OSError, ValueError, RecursionError):
         return "success-unverified"
-    if False in results:
-        return "run-failed"
-    return None if results else "success-unverified"
+    return None if success else "success-unverified"
 
 
 def _filenames(value: Any) -> list[str]:
@@ -328,7 +380,7 @@ def is_tool_cache(path: Path, disposition: str) -> bool:
 
 
 def check_candidate(path: Path, relative: str, entry: dict[str, Any], *, git: GitIndex,
-                    opened: list[str]) -> str | None:
+                    opened: list[str], manifest: CheckedTree | None = None) -> str | None:
     """Return why a path must stay. ``opened`` must be sorted."""
     if is_protected_path(relative):
         return "protected-path"
@@ -338,7 +390,7 @@ def check_candidate(path: Path, relative: str, entry: dict[str, Any], *, git: Gi
         return "git-tracked"
     if _covered(str(path), opened):
         return "open-by-process"
-    reason = content_problem(path, allow_databases=is_tool_cache(path, entry["disposition"]))
+    reason = content_problem(path, allow_databases=is_tool_cache(path, entry["disposition"]), manifest=manifest)
     if reason is None and entry["disposition"] == "temporary" and entry["cleanup"] == "after-success":
         reason = run_result(path)
     return reason

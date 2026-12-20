@@ -281,13 +281,24 @@ When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projec
 - `git-tracked`, `nested-repository`, `protected-path`, `foreign-mount`, `symlink`, `unsafe-path`, `open-by-process`, `unreadable-content`;
 - `contains-skipped-path`: something inside it has to stay.
 
-Each cleanup plan includes a deterministic `planId`. Pass it to `--apply --expect-plan PLAN_ID` to prove that the operator reviewed exactly the current plan; a changed plan is rejected before any removal. Content and observation checks run again immediately before each removal.
+Pass the dry-run `planId` to `--apply --expect-plan PLAN_ID` to reject a
+changed plan before removal. The ID covers the checked names and metadata
+throughout each candidate tree, including inode, file kind, link count,
+size, mtime and ctime. It does not hash file contents. The final validation
+uses a temporary SQLite table with a small page cache. Unreadable metadata
+or a failed temporary write prevents that operation. New names never trigger
+another sweep. A late change can leave a partly emptied directory and a
+failure in the receipt. Stop other writers before applying a plan.
+
+A temporary run requires clear success evidence. Each top-level JSON file
+must be a readable regular file up to 1 MiB with valid, unambiguous JSON.
+A non-boolean result field, duplicate key or malformed report blocks cleanup.
 
 Limits: overlays outside the project are found only below folders given with `--image-root`, formats other than qcow2 are not followed, and files opened by other users' processes are visible only to root. On platforms without `/proc`, open-file visibility uses `lsof` when available and otherwise fails closed (blocking cleanup until `--allow-unverified-open-files`). Removal uses descriptor-based `O_NOFOLLOW` traversal where available and a portable fallback otherwise. Path-only checks cannot prevent every concurrent replacement. Use that fallback only with exclusive access to the project. The plan lists such gaps it detects under `warnings`; if they affect open-file visibility, cleanup stays blocked unless `--allow-unverified-open-files` is given.
 
 The receipt under `.fixmem/receipts/` is written before the first removal and completed at the end, so an interrupted run leaves the list of planned paths. If the receipt cannot be persisted, cleanup fails closed with `status: receipt-failed` unless the operator explicitly passes `--allow-unreceipted`; an optional `FIXMEM_EMERGENCY_DIR` provides a fallback journal on another filesystem. A receipt reports `status` (`finished`, `finished-unreceipted`, `completed-with-errors`, `interrupted`, `receipt-failed`, `receipt-update-failed`, `plan-mismatch`, `locked`) and `passed`; cleanup exits non-zero when any removal fails or a plan does not match.
 
-An exclusive lock on the project folder (`flock`) prevents concurrent `fixmem clean --apply` runs. It needs no disk space and ends with the process, so a full disk or a killed run never leaves the project locked. On hosts with descriptor support, removal walks parent components with `O_NOFOLLOW` directory descriptors, deletes entries relative to those descriptors and rechecks inode/type, mount and content before deleting, so a symlink swap or cross-device traversal fails closed.
+An exclusive lock on the project folder (`flock`) prevents concurrent `fixmem clean --apply` runs. It needs no disk space and ends with the process, so a full disk or a killed run never leaves the project locked. On hosts with descriptor support, removal walks parent components with `O_NOFOLLOW` directory descriptors, deletes entries relative to those descriptors and rechecks identities, mount boundaries and protected content before removing the checked entries.
 
 The Python package exposes `API_VERSION`, `api_info()` and the main analysis, diagnostics, index, observe, optimize, XDG and workspace functions from `fixmem`. Commands accept `--jsonl` (globally before a `--` command separator) for compact one-object-per-line JSON, suitable for logs and pipelines.
 

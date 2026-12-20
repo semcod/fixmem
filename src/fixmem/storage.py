@@ -7,15 +7,18 @@ import json
 import os
 import secrets
 import shutil
+import sqlite3
 import stat
 import time
 from collections.abc import Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from . import accounting, cachefile, compose, mounts, safety
 from .fileio import atomic_write, pinned_directory
 from .inventory import Inventory
+from .removal import CheckedTree, LinkUpdates, stamp
 
 
 def _safe_relative(root: Path, relative: str) -> Path | None:
@@ -491,7 +494,16 @@ def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
         if safety._covered(str(path), mount_points):
             skipped.append({"path": relative, "reason": "foreign-mount"})
             continue
-        reason = volumes.reason(path) or safety.check_candidate(path, relative, entry, git=git, opened=ordered)
+        try:
+            before = path.lstat()
+            with closing(CheckedTree()) as manifest:
+                reason = volumes.reason(path) or safety.check_candidate(
+                    path, relative, entry, git=git, opened=ordered, manifest=manifest
+                )
+                tree_digest = manifest.digest() if reason is None else None
+        except (OSError, sqlite3.Error):
+            skipped.append({"path": relative, "reason": "unreadable-content"})
+            continue
         if reason is None and not safety.is_tool_cache(path, entry["disposition"]):
             images = images or safety.DiskImages(root, *extra)
             reason = images.problem(path)
@@ -503,10 +515,13 @@ def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
             continue
         try:
             info = os.lstat(path)
-            observation = {"dev": info.st_dev, "ino": info.st_ino,
-                           "mtimeNs": info.st_mtime_ns, "bytes": info.st_size}
+            if stamp(info) != stamp(before) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                skipped.append({"path": relative, "reason": "path-changed"})
+                continue
+            observation = _observation(info, tree_digest)
         except OSError:
-            observation = None
+            skipped.append({"path": relative, "reason": "unreadable-content"})
+            continue
         candidates.append({
             "path": relative,
             "pattern": entry["pattern"],
@@ -640,43 +655,39 @@ def _open_parent_fd(root: Path, relative: str) -> tuple[int, str]:
     return descriptor, parts[-1]
 
 
-def _empty_directory_fd(descriptor: int, device: int) -> str | None:
-    """Remove contents relative to an open descriptor without following symlinks."""
-    while True:
-        try:
-            with os.scandir(descriptor) as iterator:
-                entries = list(iterator)
-        except OSError as error:
-            return str(error)
-        if not entries:
-            return None
-        changed = False
-        for entry in entries:
-            try:
-                if entry.is_symlink():
-                    os.unlink(entry.name, dir_fd=descriptor)
-                    changed = True
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    child = os.open(entry.name, _DIR_FLAGS, dir_fd=descriptor)
-                    try:
-                        info = os.fstat(child)
-                        if info.st_dev != device:
-                            return "foreign-mount"
-                        problem = _empty_directory_fd(child, device)
-                        if problem:
-                            return problem
-                    finally:
-                        os.close(child)
-                    os.rmdir(entry.name, dir_fd=descriptor)
-                    changed = True
-                else:
-                    os.unlink(entry.name, dir_fd=descriptor)
-                    changed = True
-            except OSError as error:
-                return str(error)
-        if not changed:
+def _observation(info: os.stat_result, tree_digest: str, updates: LinkUpdates | None = None) -> dict[str, Any]:
+    links, ctime = updates.original(info) if updates else (info.st_nlink, info.st_ctime_ns)
+    return {"dev": info.st_dev, "ino": info.st_ino, "mode": info.st_mode, "links": links,
+            "mtimeNs": info.st_mtime_ns, "ctimeNs": ctime, "bytes": info.st_size,
+            "treeSha256": tree_digest}
+
+
+def _empty_directory_fd(descriptor: int, manifest: CheckedTree, relative: str = "") -> str | None:
+    """Visit only the names checked in the last live validation pass."""
+    device = os.fstat(descriptor).st_dev
+    for name, metadata in manifest.children(relative):
+        info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        if stamp(info, manifest.links) != metadata or safety.protected_name(name):
             return "directory-changed"
+        if info.st_dev != device:
+            return "foreign-mount"
+        if stat.S_ISDIR(info.st_mode):
+            with pinned_directory(Path(name), descriptor) as child:
+                if stamp(os.fstat(child)) != metadata:
+                    return "directory-changed"
+                if mounts.descriptor_mount(child) != mounts.descriptor_mount(descriptor):
+                    return "foreign-mount"
+                problem = _empty_directory_fd(child, manifest, os.path.join(relative, name))
+                if problem:
+                    return problem
+            if not os.path.samestat(info, os.stat(name, dir_fd=descriptor, follow_symlinks=False)):
+                return "directory-changed"
+            os.rmdir(name, dir_fd=descriptor)
+        elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            manifest.links.unlink(name, info, dir_fd=descriptor)
+        else:
+            return "special-file"
+    return None
 
 
 _HAS_DIR_FD = (
@@ -694,21 +705,21 @@ def _portable_identity(path: Path, expected: os.stat_result) -> bool:
             and not getattr(current, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _empty_directory_portable(path: Path, expected: os.stat_result) -> str | None:
+def _empty_directory_portable(path: Path, expected: os.stat_result,
+                              manifest: CheckedTree, relative: str = "") -> str | None:
     if not _portable_identity(path, expected):
         return "directory-changed"
-    with os.scandir(path) as iterator:
-        entries = sorted(iterator, key=lambda item: item.name)
-    # A new entry must cause rmdir to fail, never an unplanned second sweep.
-    for entry in entries:
+    for name, metadata in manifest.children(relative):
         if not _portable_identity(path, expected):
             return "directory-changed"
-        child = Path(entry.path)
-        info = entry.stat(follow_symlinks=False)
+        child = path / name
+        info = child.lstat()
+        if stamp(info, manifest.links) != metadata or safety.protected_name(name):
+            return "directory-changed"
         if info.st_dev != expected.st_dev:
             return "foreign-mount"
         if stat.S_ISDIR(info.st_mode):
-            problem = _empty_directory_portable(child, info)
+            problem = _empty_directory_portable(child, info, manifest, os.path.join(relative, name))
             if problem:
                 return problem
         elif not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
@@ -718,106 +729,85 @@ def _empty_directory_portable(path: Path, expected: os.stat_result) -> str | Non
         if stat.S_ISDIR(info.st_mode):
             os.rmdir(child)
         else:
-            os.unlink(child)
-    return None
-
-
-def _remove_portable(root: Path, item: dict[str, Any]) -> str | None:
-    path = _safe_relative(root, item["path"])
-    if path is None:
-        return "unsafe-path"
-    try:
-        current = os.lstat(path)
-        before = item["observation"]
-        if before is None or (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size) != (
-                before["dev"], before["ino"], before["mtimeNs"], before["bytes"]):
-            return "path changed after plan"
-        if stat.S_ISLNK(current.st_mode):
-            return "symlink"
-        if not stat.S_ISDIR(current.st_mode) and not stat.S_ISREG(current.st_mode):
-            return "special-file"
-        if safety._covered(str(path), sorted(mounts.snapshot())):
-            return "foreign-mount"
-        tool_cache = safety.is_tool_cache(path, item["disposition"])
-        problem = safety.content_problem(path, allow_databases=tool_cache)
-        if problem:
-            return problem
-        if item["disposition"] == "temporary" and item["cleanup"] == "after-success":
-            problem = safety.run_result(path)
-            if problem:
-                return problem
-        if stat.S_ISDIR(current.st_mode):
-            if current.st_dev != os.lstat(path.parent).st_dev:
-                return "foreign-mount"
-            problem = _empty_directory_portable(path, current)
-            if problem:
-                return problem
-            if not _portable_identity(path, current):
+            if stamp(child.lstat()) != stamp(info):
                 return "directory-changed"
-            os.rmdir(path)
-        else:
-            if not _portable_identity(path, current):
-                return "path changed after plan"
-            os.unlink(path)
-    except OSError as error:
-        return str(error)
+            manifest.links.unlink(child, info)
     return None
 
 
-def _remove(root: Path, item: dict[str, Any]) -> str | None:
-    """Remove one planned path using descriptors; return the error when it stays."""
-    if not _HAS_DIR_FD:
-        return _remove_portable(root, item)
-    relative = item["path"]
-    path = _safe_relative(root, relative)
-    if path is None:
-        return "unsafe-path"
-    try:
-        parent_fd, name = _open_parent_fd(root, relative)
-    except OSError as error:
-        return str(error) if str(error) else "unsafe-path"
-    try:
-        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-        before = item["observation"]
-        if before is None or (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size) != (
-                before["dev"], before["ino"], before["mtimeNs"], before["bytes"]):
-            return "path changed after plan"
-        if stat.S_ISLNK(current.st_mode):
-            return "symlink"
-        if not stat.S_ISDIR(current.st_mode) and not stat.S_ISREG(current.st_mode):
-            return "special-file"
-        if safety._covered(str(path), sorted(mounts.snapshot())):
-            return "foreign-mount"
-        tool_cache = safety.is_tool_cache(path, item["disposition"])
-        problem = safety.content_problem(path, allow_databases=tool_cache)
+def _remove_portable(path: Path, current: os.stat_result, manifest: CheckedTree) -> str | None:
+    if not _portable_identity(path, current) or stamp(path.lstat()) != stamp(current):
+        return "path changed after plan"
+    if stat.S_ISDIR(current.st_mode):
+        problem = _empty_directory_portable(path, current, manifest)
         if problem:
             return problem
-        if item["disposition"] == "temporary" and item["cleanup"] == "after-success":
-            problem = safety.run_result(path)
-            if problem:
-                return problem
+        if not _portable_identity(path, current):
+            return "directory-changed"
+        os.rmdir(path)
+    else:
+        manifest.links.unlink(path, current)
+    return None
+
+
+def _remove_fd(root: Path, relative: str, current: os.stat_result, manifest: CheckedTree) -> str | None:
+    parent_fd, name = _open_parent_fd(root, relative)
+    try:
+        if stamp(os.stat(name, dir_fd=parent_fd, follow_symlinks=False)) != stamp(current):
+            return "path changed after plan"
         if stat.S_ISDIR(current.st_mode):
-            directory = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
-            try:
-                info = os.fstat(directory)
-                if (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) != (
-                        before["dev"], before["ino"], before["mtimeNs"], before["bytes"]):
+            with pinned_directory(Path(name), parent_fd) as directory:
+                if stamp(os.fstat(directory)) != stamp(current):
                     return "path changed after plan"
-                if info.st_dev != os.fstat(parent_fd).st_dev:
+                if mounts.descriptor_mount(directory) != mounts.descriptor_mount(parent_fd):
                     return "foreign-mount"
-                problem = _empty_directory_fd(directory, info.st_dev)
+                problem = _empty_directory_fd(directory, manifest)
                 if problem:
                     return problem
-            finally:
-                os.close(directory)
+            if not os.path.samestat(current, os.stat(name, dir_fd=parent_fd, follow_symlinks=False)):
+                return "directory-changed"
             os.rmdir(name, dir_fd=parent_fd)
         else:
-            os.unlink(name, dir_fd=parent_fd)
-    except OSError as error:
-        return str(error)
+            manifest.links.unlink(name, current, dir_fd=parent_fd)
     finally:
         os.close(parent_fd)
     return None
+
+
+def _remove(root: Path, item: dict[str, Any], updates: LinkUpdates | None = None) -> str | None:
+    """Revalidate the whole planned tree before removing the first entry."""
+    relative = item["path"]
+    path = _safe_relative(root, relative)
+    if path is None or safety.is_protected_path(relative):
+        return "unsafe-path"
+    try:
+        current = path.lstat()
+        before = item.get("observation")
+        if not before or _observation(current, before.get("treeSha256"), updates) != before:
+            return "path changed after plan"
+        if stat.S_ISLNK(current.st_mode):
+            return "symlink"
+        if not stat.S_ISDIR(current.st_mode) and not stat.S_ISREG(current.st_mode):
+            return "special-file"
+        if current.st_dev != path.parent.lstat().st_dev or safety._covered(str(path), sorted(mounts.snapshot())):
+            return "foreign-mount"
+        with closing(CheckedTree(updates)) as manifest:
+            tool_cache = safety.is_tool_cache(path, item["disposition"])
+            problem = safety.content_problem(path, allow_databases=tool_cache, manifest=manifest)
+            if problem:
+                return problem
+            if manifest.digest() != before.get("treeSha256"):
+                return "directory-changed"
+            if item["disposition"] == "temporary" and item["cleanup"] == "after-success":
+                problem = safety.run_result(path)
+                if problem:
+                    return problem
+            if not _HAS_DIR_FD:
+                return _remove_portable(path, current, manifest)
+            return _remove_fd(root, relative, current, manifest)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+        return str(error) or "unreadable-content"
+
 
 def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool = False,
                   expected_plan_id: str | None = None,
@@ -915,13 +905,14 @@ def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool =
             receipt["failed"].append({"path": str(path), "error": f"receipt not written: {initial_error}"})
             return receipt
         try:
-            for item in plan["candidates"]:
-                error = _remove(root, item)
-                if error:
-                    receipt["failed"].append({"path": item["path"], "error": error})
-                else:
-                    receipt["removed"].append({**item, "removed": True})
-                    receipt["freed_owned_allocated_bytes"] += item["owned_allocated_bytes"]
+            with closing(LinkUpdates()) as updates:
+                for item in plan["candidates"]:
+                    error = _remove(root, item, updates)
+                    if error:
+                        receipt["failed"].append({"path": item["path"], "error": error})
+                    else:
+                        receipt["removed"].append({**item, "removed": True})
+                        receipt["freed_owned_allocated_bytes"] += item["owned_allocated_bytes"]
             receipt["status"] = "completed-with-errors" if receipt["failed"] else "finished"
             receipt["passed"] = not receipt["failed"]
         finally:

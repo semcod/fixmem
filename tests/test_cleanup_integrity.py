@@ -74,7 +74,7 @@ class CleanupIntegrityTests(unittest.TestCase):
         self.declare(rule("out"))
         calls = []
 
-        def problem(path, *, allow_databases=False):
+        def problem(path, *, allow_databases=False, manifest=None):
             calls.append(path)
             return None if len(calls) == 1 else "database-file"
 
