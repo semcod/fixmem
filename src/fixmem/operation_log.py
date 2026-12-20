@@ -30,6 +30,12 @@ class ExportError(Exception):
     report = None
 
 
+def validate_correlation(value: str) -> None:
+    if not _CORRELATION.fullmatch(value):
+        raise ValueError("--correlation-id expects PLF- or ticket- followed by 1 to 12 digits, "
+                         "or 32 lowercase hexadecimal characters")
+
+
 def digest(value: Any) -> str:
     """Hash local input without putting it into the stream or duplicating large reports."""
     result = hashlib.sha256()
@@ -154,7 +160,7 @@ class History:
 
     def append(self, phase, subject, *, command=None, mode=None, correlation=None, inputs=None, receipt=None):
         if phase == "requested":
-            _check(_CORRELATION.fullmatch(correlation))
+            validate_correlation(correlation)
             if subject in self.requests:
                 previous = self.requests[subject]
                 if previous["inputHash"] != inputs or previous["correlationId"] != correlation:

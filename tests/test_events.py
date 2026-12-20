@@ -172,6 +172,15 @@ class Events(unittest.TestCase):
         self.assertEqual(event["planId"], result["projects"][0]["approvalId"])
         self.assertEqual(event["receiptRef"], "receipt://fixmem/" + digest(result["projects"]))
 
+    def test_invalid_identifiers_explain_the_format_before_creating_a_stream(self):
+        for flag, value in (("--correlation-id", "DIST-016"), ("--idempotency-key", "")):
+            with self.subTest(flag=flag), patch("subprocess.Popen", side_effect=AssertionError):
+                result = self.cli("observe", self.root, "--event-log", self.log,
+                                  flag, value, "--", sys.executable, "-V", status=1)
+                self.assertIn(flag, result["error"])
+                self.assertNotIn("DIST-016", result["error"])
+                self.assertFalse(self.log.exists())
+
     def test_stream_capacity_and_identifier_validation_before_dispatch(self):
         self.call("clean")
         raw = self.log.read_bytes()

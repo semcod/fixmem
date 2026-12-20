@@ -9,30 +9,32 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from . import event_store
-from .operation_log import ExportError, History, digest
+from .operation_log import ExportError, History, digest, validate_correlation
 
 _ACTIVE: ContextVar[History | None] = ContextVar("fixmem_event_history", default=None)
 
 
-def _start(history, args):
+def _request(args):
     key = args.idempotency_key if args.idempotency_key is not None else secrets.token_hex(32)
     if not 1 <= len(key) <= 240:
-        raise ValueError("expected an idempotency key of 1 to 240 characters")
+        raise ValueError("--idempotency-key expects 1 to 240 characters")
     request = digest(["fixmem", key])
     correlation = args.correlation_id if args.correlation_id is not None else "fixmem:" + request[:32]
+    validate_correlation(correlation)
     omitted = {"json", "func", "resolver", "event_log", "idempotency_key", "correlation_id"}
     fields = {k: v for k, v in vars(args).items() if k not in omitted}
     fields["path"] = Path(args.path).absolute()
     planning = args.command == "optimize" or (args.command == "clean" and not args.apply)
-    history.append("requested", "request:" + request, command=args.command, mode="PLAN" if planning else "APPLY",
-                   correlation=correlation, inputs=digest(fields))
+    return {"subject": "request:" + request, "command": args.command, "mode": "PLAN" if planning else "APPLY",
+            "correlation": correlation, "inputs": digest(fields)}
 
 
 @contextmanager
 def recording(args):
+    request = _request(args)
     with event_store.locked(args.event_log, project=Path(args.path)) as stream:
         history = History(stream)
-        _start(history, args)
+        history.append("requested", **request)
         token = _ACTIVE.set(history)
         try:
             yield

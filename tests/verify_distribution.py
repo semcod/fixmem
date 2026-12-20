@@ -240,7 +240,7 @@ def workflow(binary, folder, version):
     plan_path = save("plan", plan)
     log = folder / "fixmem.jsonl"
     preview = report("clean", root, "--optimization-plan", plan_path, *options, "--dry-run",
-                     "--event-log", log, "--correlation-id", "DIST-016")
+                     "--event-log", log, "--correlation-id", "ticket-016")
     require(preview["passed"] and preview["planned"] == [str(root / ".pytest_cache")]
             and preview["dry_run"] and preview["removed"] == 0, "unsafe preview")
     original = log.read_bytes()
