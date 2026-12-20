@@ -171,6 +171,7 @@ strace -f -qq -c -e trace=%file,getdents64,fsync,fdatasync -U calls,errors,name 
 | ID | Status | What the test establishes |
 | --- | --- | --- |
 | FM-401 | Pass | `test_adapter_probes` checks the four negotiated local queries, read-only host view, unshared network, unavailable tools and backend, invalid schema, policy grants, unsupported versions, size limit and process timeouts. The optional native protocol check is described below. |
+| FM-402 | Pass locally | `test_events` verifies a local append-only producer, approval under live locks, exact reviewed execution, blocks, index generations, observations, reproduction outcomes, interrupted requests and duplicate rejection. Read-only projections passed both local consumer contracts. No service publication or production adoption was attempted. |
 | FM-403 | Partial | `test_cache_contract` passed against two digest-checked candidate schema copies and 67 conformance fixtures including the two project examples. Migration preserves v1 documents and rejects unrecognized versions. An upstream commit and release pipeline pin are outstanding in PLF-005. |
 | FM-404 | Pass | `test_pressure` and `test_adapter_probes` verify finite foreground JSON and streamed JSONL, optional hostguard policy, PSI, storage, missing counters and inventory age and identity. The status command neither schedules future work nor requests swap changes. |
 | FM-405 | Pass | `test_consumers` binds both minimal and fully specified previous call signatures. All 26 exports at tag v0.2.6 (`2b8a51a`) and all 46 at `617e311` remain available. It exercises an import with site packages disabled, JSONL framing, stdout and stderr separation, schema fields, error statuses and child exit 17. Argument compatibility does not waive the additional approval required by FM-112. |
@@ -193,6 +194,36 @@ fixmem integrations --root "$fixture" --probe fixos --probe fixswap \
     --probe hostguard --hostguard-policy "$policy" --probe wellman --json
 fixmem status --pressure "$fixture" --samples 2 --interval 1s --jsonl
 ```
+
+### Operation history and consumer checks
+
+Wellmanifest Logs 0.5.0 at `182034ff2f6bad30ff02083b2bcfc978134835dc`
+reported contract SHA-256
+`72e16ac823359879e01722e1e3e7017f50524c8cdf54e8eaec9d8802bc804e36`.
+Both the schema adoption and the adopter-owned error catalog passed
+`logs_check.py`. The external conformance test verified 18 consecutive
+events with the standard stream validator, JSON Schema and both projections.
+The test checks the exact digest of the Planfile evidence request class
+at `d268a1d` before using its Pydantic validator without starting the API.
+It checks Koru's stdio schema bytes at `fd36a4b8` and validates every row.
+
+```sh
+logs=/home/tom/github/wellmanifest/logs
+python3 -B "$logs/standard/logs_check.py" adoption --root "$logs" \
+    --event-schema "$PWD/src/fixmem/contracts/event.schema.json"
+python3 -B "$logs/standard/logs_check.py" error-adoption --root "$logs" \
+    --catalog "$PWD/src/fixmem/contracts/errors.json"
+FIXMEM_CONTRACT_WORKSPACE=/home/tom/github TMPDIR="$(realpath ../../.pytest_cache)" \
+    /usr/bin/python3 -IB -m unittest discover -s tests -p test_events.py -v
+```
+
+The writer originally linked a failure to an undurable approval and emitted
+two error objects if recording a rejection failed. Fault injection now checks
+that a failed append stops further writes. A failed approval append prevents
+removal. Failure after removal preserves the report and receipt and leaves
+the event history visibly unfinished. Keep an independent trusted chain
+head and the receipts. No stream can prove absence of a discarded suffix
+by itself. The projections are local and deduplicate within one stream.
 
 ### Cache schema and adoption
 

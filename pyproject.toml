@@ -22,6 +22,9 @@ package-dir = {"" = "src"}
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+fixmem = ["contracts/event.schema.json", "contracts/errors.json", "contracts/errors/FIXMEM-OPERATION-001.md"]
+
 [tool.costs]
 # AI Cost tracking configuration
 badge = true

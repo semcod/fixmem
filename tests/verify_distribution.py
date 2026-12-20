@@ -44,6 +44,9 @@ def archives(directory, version):
     wheel, = directory.glob("*.whl")
     source, = directory.glob("*.tar.gz")
     modules = {"fixmem/" + p.name: p.read_bytes() for p in (ROOT / "src/fixmem").glob("*.py")}
+    for name in ("event.schema.json", "errors.json", "errors/FIXMEM-OPERATION-001.md"):
+        path = "fixmem/contracts/" + name
+        modules[path] = (ROOT / "src" / path).read_bytes()
     info = f"fixmem-{version}.dist-info/"
     metadata = {info + name for name in (
         "licenses/LICENSE", "METADATA", "WHEEL", "entry_points.txt", "top_level.txt", "RECORD"

@@ -905,6 +905,9 @@ def _apply_locked_group(plans: list[dict[str, Any]], *, approval_id: str,
                     record.finish("plan-mismatch", allow_unreceipted=allow_unreceipted)
                     break
             else:
+                from .event_commands import approved
+                if records:
+                    approved(approval_id)
                 for plan, record, revision in zip(plans, records, revisions):
                     _execute_plan(plan, record, revision, allow_unreceipted=allow_unreceipted)
                     if not record.data["passed"]:

@@ -678,6 +678,47 @@ Use an observe-only live-host policy without kill or block grants. No process
 list, event delivery or enforcement is enabled. Repeated pressure samples
 use at least the policy interval. The policy is read once per invocation.
 
+### Local operation history
+
+The existing `clean`, `optimize`, `index`, `observe` and `repro` commands
+can append a local [wellmanifest/logs](https://github.com/wellmanifest/logs)
+stream when explicitly given `--event-log`. Choose an existing private
+directory outside the operation root. Use the filename `fixmem.jsonl`.
+The following example previews cleanup and inspects its history.
+
+```sh
+fixmem clean "$project" --dry-run --event-log "$private/fixmem.jsonl" \
+    --correlation-id PLF-016 --idempotency-key example-preview-1 --json
+fixmem integrations --replay "$private/fixmem.jsonl" --json
+fixmem integrations --replay "$private/fixmem.jsonl" --projection planfile --jsonl
+fixmem integrations --replay "$private/fixmem.jsonl" --projection koru --jsonl
+```
+
+The writer needs POSIX file locks and no-follow descriptors. It holds a
+nonblocking exclusive lock and checks the existing chain before dispatch.
+Supply a stable, distinct key for each request. Reusing the key in this
+stream stops before dispatch, including after an interrupted request. With
+no key a new one is generated for each invocation. Reuse a correlation ID
+across related requests. Use `PLF-` or `ticket-` followed by 1 to 12 digits,
+or a 32-character lowercase hexadecimal ID. The stream excludes paths,
+arguments and raw command output. Use nonsensitive identifiers.
+
+An apply event follows independent live validation and operator confirmation.
+An event can never authorize removal. A cleanup receipt reference hashes the
+canonical JSON list of project receipts in execution order. If the final
+append fails, check `operationResult` in the error report and inspect local
+receipts before retrying. An unfinished request has an uncertain outcome.
+The SHA-256 chain detects inconsistent records. Preserve the last trusted
+head separately to detect truncation or replacement of a valid prefix.
+Keep the stream private and archive it before 4,096 records. New operations
+reserve capacity for four events. Deduplication is scoped to one stream.
+
+Replay checks the entire chain before exposing any records. It never runs
+the recorded commands or contacts a service. The Planfile projection
+produces evidence request bodies with the event ID as the idempotency key.
+The Koru projection produces stdio events with schema version 1.0.
+JSONL returns one object per event for either projection.
+
 ## Ownership boundaries
 
 - `semcod/fixswap` owns swap preference policy and bounded page recovery.

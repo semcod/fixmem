@@ -12,7 +12,7 @@ from typing import Any
 
 from . import (
     __version__, analysis, audit, cachefile, command_budget, correlation, diagnostics, index, integrations,
-    memory, observe, optimize, profiles, queries, regeneration, repro, safety, selection, storage, xdg,
+    event_commands, memory, observe, optimize, profiles, queries, regeneration, repro, safety, selection, storage, xdg,
 )
 from .budget import BudgetExceeded, ScanBudget, report_limits
 from .fileio import checked_path
@@ -49,6 +49,7 @@ def _parse_kv(value: str) -> tuple[str, str]:
 
 
 def _failure(args: argparse.Namespace, message: str, code: int = 1) -> int:
+    event_commands.rejected()
     if getattr(args, "json", False):
         _emit({"schema": "fixmem.error/v1", "passed": False, "complete": False,
                "exitCode": code, "error": message}, as_json=True)
@@ -201,6 +202,8 @@ def _query(args: argparse.Namespace, name: str, build, render=None) -> int:
     report = queries.run(name, root, lambda inventory: build(root, args, inventory),
                          budget=_query_limits(args), saved=args.inventory, requested=requested,
                          incremental=args.incremental, resume=args.resume)
+    if name == "optimize":
+        event_commands.completed(report)
     if report.get("schema") == f"fixmem.incomplete-{name}/v1":
         _emit(report, as_json=args.json)
         return report["exitCode"]
@@ -486,10 +489,12 @@ def _supervised(args, run, render) -> int:
         reason = "cancelled" if isinstance(error, KeyboardInterrupt) else str(error)
         report = queries.incomplete(args.command, args.path, budget.phase, reason, budget)
         report.update(budget.progress())
+        event_commands.completed(report)
         _emit(report, as_json=args.json)
         return report["exitCode"]
     if budget.limited:
         report["resources"] = budget.usage()
+    event_commands.completed(report)
     return render(report, args.json)
 
 
@@ -528,8 +533,11 @@ def cmd_index(args: argparse.Namespace) -> int:
         report = index.scan_with_budget(root, budget, db_path=Path(args.db) if args.db else None,
                                         reset=args.reset, resume=args.resume)
     except KeyboardInterrupt:
-        _emit(queries.incomplete("index", root, "inventory", "cancelled", budget), as_json=args.json)
+        cancelled = queries.incomplete("index", root, "inventory", "cancelled", budget)
+        event_commands.completed(cancelled)
+        _emit(cancelled, as_json=args.json)
         return 130
+    event_commands.completed(report)
     if args.json:
         _emit(report, as_json=True)
     else:
@@ -578,6 +586,19 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 
 def cmd_integrations(args: argparse.Namespace) -> int:
+    if args.replay is not None:
+        if args.probe or args.hostguard_policy is not None:
+            return _failure(args, "replay cannot run capability probes", 2)
+        from .operation_log import replay
+        report = replay(args.replay, args.projection or "summary")
+        if getattr(_emit, "jsonl", False) and "records" in report:
+            for record in report["records"]:
+                _emit(record, as_json=True)
+        else:
+            _emit(report, as_json=args.json)
+        return 0
+    if args.projection is not None:
+        return _failure(args, "--projection requires --replay", 2)
     try:
         report = integrations.report(probes=args.probe, root=args.root, timeout=args.timeout,
                                      hostguard_policy=args.hostguard_policy)
@@ -704,6 +725,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
             max_depth=args.depth, include_manual=args.include_manual, image_roots=args.image_root,
             allow_hidden_processes=args.allow_hidden_processes, allow_unreceipted=args.allow_unreceipted,
         )
+        event_commands.completed(result)
         _emit(result, as_json=args.json)
         return 0 if result["passed"] else 1
     root = checked_path(args.path)
@@ -724,6 +746,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
     else:
         plan = storage.cleanup_workspace_plan if workspace else storage.cleanup_plan
         payload = plan(root, **options)
+    event_commands.completed(payload)
     _emit(payload, as_json=args.json)
     return 0 if payload.get("passed", True) else 1
 
@@ -737,6 +760,7 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     parser_type = _ReportParser if json_errors else argparse.ArgumentParser
     parser = parser_type(prog="fixmem", description="RAM/storage inspection and project .cache lifecycle")
     parser.add_argument("--version", action="version", version="fixmem " + __version__)
+    parser.add_argument("--json", action="store_true", help="Emit JSON for the selected command")
     parser.add_argument("--jsonl", action="store_true", help="Emit compact one-object-per-line JSON")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -809,6 +833,9 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     integrations_cmd.add_argument("--root", type=Path, default=Path("."), help="Storage or pressure scope")
     integrations_cmd.add_argument("--timeout", type=_timeout, default=4, help="Seconds per tool, default 4")
     integrations_cmd.add_argument("--hostguard-policy", type=Path, help="Required for hostguard check")
+    integrations_cmd.add_argument("--replay", type=Path, help="Validate and read a private fixmem.jsonl stream")
+    integrations_cmd.add_argument("--projection", choices=("summary", "planfile", "koru"),
+                                  help="Read-only replay format (default summary)")
     integrations_cmd.set_defaults(func=cmd_integrations)
 
     analyze_cmd = sub.add_parser("analyze", help="Statically find write operations referencing cache paths (read-only)")
@@ -907,6 +934,10 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
                        help="Also look here for disk images that use a base from the project; repeatable")
     clean.add_argument("--json", action="store_true")
     clean.set_defaults(func=cmd_clean)
+    for command in (clean, optimize_cmd, index_cmd, repro_cmd, observe_cmd):
+        command.add_argument("--event-log", type=Path, help="Append lifecycle events to an external fixmem.jsonl")
+        command.add_argument("--correlation-id", help="PLF number, ticket number or 32 lowercase hex digits")
+        command.add_argument("--idempotency-key", help="Deduplicate this request within the selected stream")
 
     cache = sub.add_parser("cache", help="Manage project .cache declarations")
     cache_sub = cache.add_subparsers(dest="cache_command", required=True)
@@ -1022,7 +1053,8 @@ def main(argv: list[str] | None = None) -> int:
             cleaned.append(token)
     options = cleaned[:cleaned.index("--")] if "--" in cleaned else cleaned
     machine = jsonl or "--json" in options
-    supervised = bool(options) and options[0] in {"observe", "repro"}
+    command = next((token for token in options if token != "--json"), None)
+    supervised = command in {"observe", "repro"}
     _emit.jsonl = jsonl
     parser = build_parser(json_errors=machine)
     try:
@@ -1037,6 +1069,18 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "resolver", None):
         args.resolver(args)
     try:
+        if getattr(args, "event_log", None) is not None:
+            with event_commands.recording(args):
+                return args.func(args)
+        if getattr(args, "correlation_id", None) is not None or getattr(args, "idempotency_key", None) is not None:
+            return _failure(args, "event request identifiers require --event-log", 2)
         return args.func(args)
+    except event_commands.ExportError as error:
+        response = {"schema": "fixmem.error/v1", "passed": False, "complete": False,
+                    "exitCode": 1, "error": str(error)}
+        if error.report is not None:
+            response["operationResult"] = error.report
+        _emit(response, as_json=args.json)
+        return 1
     except (OSError, ValueError, sqlite3.Error) as error:
         return _failure(args, str(error))
