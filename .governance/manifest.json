@@ -126,7 +126,16 @@
           "events/**",
           "error/**",
           "models/**",
-          "proto/**"
+          "proto/**",
+          "README.md",
+          "CHANGELOG.md",
+          ".wellmanifest/adoption.json",
+          "src/fixmem/contracts/cache-sources.json",
+          "src/fixmem/cachefile.py",
+          "tests/test_cache_contract.py",
+          ".github/workflows/native-acceptance.yml",
+          ".github/workflows/inventory-benchmark.yml",
+          ".governance/required-checks.json"
         ]
       },
       "interfaces": {
