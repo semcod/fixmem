@@ -94,7 +94,7 @@ def _candidate(path: str, kind: str, root: Path) -> dict[str, Any] | None:
     if kind == "file":
         if name == "CACHEDIR.TAG":
             parent = Path(path).parent.as_posix()
-            if parent == ".":
+            if parent == "." or not audit.has_cachedir_tag(absolute.parent):
                 return None
             return {
                 "path": parent, "kind": "directory", "suggestedPattern": parent,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sqlite3
 import stat
@@ -12,16 +11,27 @@ from typing import Any
 
 from . import observe
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 DEFAULT_MAX_FILES = observe.DEFAULT_MAX_FILES
 INDEX_RELATIVE_PATH = Path(".fixmem") / "index.sqlite3"
 
 
 def _connect(path: Path) -> sqlite3.Connection:
+    for parent in reversed(path.parents):
+        if parent.is_symlink():
+            raise ValueError(f"symlink in index directory: {parent}")
     path.parent.mkdir(parents=True, exist_ok=True)
     ignore = path.parent / ".gitignore"
+    for item in (ignore, path, *(Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal"))):
+        try:
+            mode = item.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"unsafe index file: {item}")
     if not ignore.exists():
-        ignore.write_text("*\n", encoding="utf-8")
+        with ignore.open("x", encoding="utf-8") as stream:
+            stream.write("*\n")
     connection = sqlite3.connect(str(path), timeout=30)
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute("PRAGMA synchronous=NORMAL")
@@ -36,10 +46,10 @@ def _connect(path: Path) -> sqlite3.Connection:
         "PRIMARY KEY (root, path))"
     )
     connection.execute(
-        "CREATE TABLE IF NOT EXISTS scan_state ("
-        "root TEXT PRIMARY KEY, generation INTEGER NOT NULL, stack TEXT NOT NULL, "
-        "started_at REAL NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS pending ("
+        "id INTEGER PRIMARY KEY, root TEXT NOT NULL, path TEXT NOT NULL)"
     )
+    connection.execute("CREATE INDEX IF NOT EXISTS pending_root ON pending(root, id)")
     columns = {row[1] for row in connection.execute("PRAGMA table_info(entries)")}
     if "generation" not in columns:
         connection.execute(
@@ -53,10 +63,6 @@ def _connect(path: Path) -> sqlite3.Connection:
     return connection
 
 
-def _signature(info: dict[str, Any]) -> tuple[Any, ...]:
-    return (info["kind"], int(info["size"]), int(info["mtimeNs"]), int(info["dev"]), int(info["ino"]))
-
-
 def _next_generation(connection: sqlite3.Connection, root: str) -> int:
     key = f"generation:{root}"
     row = connection.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
@@ -64,45 +70,53 @@ def _next_generation(connection: sqlite3.Connection, root: str) -> int:
     connection.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (key, str(generation))
     )
-    connection.commit()
     return generation
 
 
-def _scan_directory(root: Path, relative: str) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
-    current = root / relative if relative else root
-    entries: dict[str, dict[str, Any]] = {}
-    children: list[str] = []
-    errors: list[str] = []
-    try:
-        with os.scandir(current) as iterator:
-            items = sorted(iterator, key=lambda item: item.name)
-    except OSError as error:
-        return {}, [], [str(error)]
-    for entry in items:
-        try:
-            is_link = entry.is_symlink()
-            if entry.name in observe.OBSERVE_SKIP and not is_link and entry.is_dir(follow_symlinks=False):
-                continue
-            relative_path = entry.name if not relative else f"{relative}/{entry.name}"
+def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
+                    generation: int, reset: bool) -> tuple[int, int, int]:
+    """Stream a directory. The caller rolls back this unit on any read error."""
+    current = root / relative
+    if current.resolve() != current or not current.is_relative_to(root):
+        raise ValueError(f"unsafe checkpoint directory: {current}")
+    added = changed = reused = 0
+    now = time.time()
+    with os.scandir(current) as iterator:
+        for entry in iterator:
             info = entry.stat(follow_symlinks=False)
-        except OSError as error:
-            errors.append(str(error))
-            continue
-        if stat.S_ISLNK(info.st_mode):
-            kind = "symlink"
-        elif stat.S_ISDIR(info.st_mode):
-            kind = "directory"
-        elif stat.S_ISREG(info.st_mode):
-            kind = "file"
-        else:
-            kind = "other"
-        entries[relative_path] = {
-            "kind": kind, "size": info.st_size, "mtimeNs": info.st_mtime_ns,
-            "ino": info.st_ino, "dev": info.st_dev,
-        }
-        if kind == "directory":
-            children.append(relative_path)
-    return entries, children, errors
+            if stat.S_ISDIR(info.st_mode):
+                if entry.name in observe.OBSERVE_SKIP:
+                    continue
+                kind = "directory"
+            elif stat.S_ISLNK(info.st_mode):
+                kind = "symlink"
+            elif stat.S_ISREG(info.st_mode):
+                kind = "file"
+            else:
+                kind = "other"
+            path = entry.name if not relative else f"{relative}/{entry.name}"
+            key = (str(root), path)
+            if kind == "directory":
+                connection.execute("INSERT INTO pending(root,path) VALUES (?,?)", key)
+            signature = (kind, info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino)
+            old = None if reset else connection.execute(
+                "SELECT kind,size,mtime_ns,dev,ino FROM entries WHERE root=? AND path=?", key
+            ).fetchone()
+            if old == signature:
+                reused += 1
+                connection.execute("UPDATE entries SET generation=? WHERE root=? AND path=?",
+                                   (generation, *key))
+            else:
+                if old is None:
+                    added += 1
+                else:
+                    changed += 1
+                connection.execute(
+                    "INSERT OR REPLACE INTO entries "
+                    "(root,path,kind,size,mtime_ns,dev,ino,updated_at,generation) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)", (*key, *signature, now, generation)
+                )
+    return added, changed, reused
 
 
 def build_index(root: Path, *, db_path: Path | None = None, max_files: int = DEFAULT_MAX_FILES,
@@ -113,120 +127,75 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int = DEF
         raise ValueError(f"not a directory: {root}")
     if reset and resume:
         raise ValueError("--reset and --resume cannot be combined")
-    database = Path(db_path).expanduser().resolve() if db_path else root / INDEX_RELATIVE_PATH
+    database = Path(db_path).expanduser().absolute() if db_path else root / INDEX_RELATIVE_PATH
     started = time.time()
     deadline = time.monotonic() + max_seconds if max_seconds is not None else None
     connection = _connect(database)
     try:
-        state_row = connection.execute(
-            "SELECT generation, stack FROM scan_state WHERE root = ?", (str(root),)
-        ).fetchone()
-        if resume and state_row is not None:
-            generation = int(state_row[0])
-            stack = json.loads(state_row[1])
-            resumed = True
+        # Serialize writers. Only a committed directory may leave the queue.
+        connection.execute("BEGIN IMMEDIATE")
+        key = (str(root),)
+        pending_sql = "SELECT id,path FROM pending WHERE root=? ORDER BY id DESC LIMIT 1"
+        resumed = resume and connection.execute(pending_sql, key).fetchone() is not None
+        reset_key = f"reset:{root}"
+        if resumed:
+            generation = int(connection.execute(
+                "SELECT value FROM meta WHERE key=?", (f"generation:{root}",)
+            ).fetchone()[0])
+            reset = connection.execute(
+                "SELECT value FROM meta WHERE key=?", (reset_key,)
+            ).fetchone()[0] == "1"
         else:
-            if reset:
-                with connection:
-                    connection.execute("DELETE FROM entries WHERE root = ?", (str(root),))
-                    connection.execute("DELETE FROM scan_state WHERE root = ?", (str(root),))
             generation = _next_generation(connection, str(root))
-            stack = [""]
-            resumed = False
-        previous = {
-            row[0]: (row[1], int(row[2]), int(row[3]), int(row[4]), int(row[5]))
-            for row in connection.execute(
-                "SELECT path, kind, size, mtime_ns, dev, ino FROM entries WHERE root = ?",
-                (str(root),),
-            )
-        }
-        with connection:
-            connection.execute(
-                "INSERT OR REPLACE INTO scan_state(root, generation, stack, started_at) "
-                "VALUES(?, ?, ?, ?)",
-                (str(root), generation, json.dumps(stack), started),
-            )
+            connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (reset_key, str(int(reset))))
+            connection.execute("DELETE FROM pending WHERE root=?", key)
+            connection.execute("INSERT INTO pending(root,path) VALUES (?, '')", key)
         added = changed = reused = removed = scanned = 0
         errors: list[str] = []
-        truncated = False
-        stopped_reason: str | None = None
-        if max_files is not None and max_files <= 0:
-            truncated = True
-            stopped_reason = "max-files"
-        while stack and not truncated:
-            if deadline is not None and time.monotonic() >= deadline:
-                truncated = True
-                stopped_reason = "max-seconds"
-                break
-            current = stack.pop()
-            directory_entries, children, directory_errors = _scan_directory(root, current)
-            errors.extend(directory_errors)
-            stack.extend(children)
-            updates: list[tuple[Any, ...]] = []
-            touched: list[tuple[Any, ...]] = []
-            now = time.time()
-            for path, info in directory_entries.items():
-                scanned += 1
-                signature = _signature(info)
-                old = previous.get(path)
-                if old is None:
-                    added += 1
-                elif old != signature:
-                    changed += 1
-                else:
-                    reused += 1
-                if old != signature:
-                    updates.append((
-                        str(root), path, signature[0], signature[1], signature[2],
-                        signature[3], signature[4], now, generation,
-                    ))
-                else:
-                    touched.append((generation, str(root), path))
-                previous[path] = signature
-            with connection:
-                if updates:
-                    connection.executemany(
-                        "INSERT OR REPLACE INTO entries"
-                        "(root, path, kind, size, mtime_ns, dev, ino, updated_at, generation) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        updates,
-                    )
-                if touched:
-                    connection.executemany(
-                        "UPDATE entries SET generation = ? WHERE root = ? AND path = ?",
-                        touched,
-                    )
-                connection.execute(
-                    "INSERT OR REPLACE INTO scan_state(root, generation, stack, started_at) "
-                    "VALUES(?, ?, ?, ?)",
-                    (str(root), generation, json.dumps(stack), started),
-                )
-            if max_files is not None and (scanned > max_files or (scanned >= max_files and stack)):
-                truncated = True
+        stopped_reason = None
+        directories = 0
+        while row := connection.execute(pending_sql, key).fetchone():
+            if max_files is not None and scanned >= max_files:
                 stopped_reason = "max-files"
                 break
-        complete = False
-        if not truncated and not stack and not errors:
-            removed = connection.execute(
-                "SELECT COUNT(*) FROM entries WHERE root = ? AND generation != ?",
-                (str(root), generation),
-            ).fetchone()[0]
-            with connection:
-                connection.execute(
-                    "DELETE FROM entries WHERE root = ? AND generation != ?",
-                    (str(root), generation),
-                )
-                connection.execute("DELETE FROM scan_state WHERE root = ?", (str(root),))
-            complete = True
-        elif not truncated and not stack and errors:
-            stopped_reason = "unreadable"
-            with connection:
-                connection.execute("DELETE FROM scan_state WHERE root = ?", (str(root),))
-        elif truncated:
-            stopped_reason = stopped_reason or "truncated"
-        total = connection.execute(
-            "SELECT COUNT(*) FROM entries WHERE root = ?", (str(root),)
-        ).fetchone()[0]
+            if deadline is not None and time.monotonic() >= deadline:
+                stopped_reason = "max-seconds"
+                break
+            connection.execute("SAVEPOINT directory")
+            try:
+                counts = _scan_directory(connection, root, row[1], generation, reset)
+            except OSError as error:
+                connection.execute("ROLLBACK TO directory")
+                connection.execute("RELEASE directory")
+                errors.append(str(error))
+                stopped_reason = "unreadable"
+                break
+            added += counts[0]
+            changed += counts[1]
+            reused += counts[2]
+            scanned += sum(counts)
+            connection.execute("DELETE FROM pending WHERE id=?", (row[0],))
+            connection.execute("RELEASE directory")
+            directories += 1
+            # Keep durable progress even if the process exits between budget stops.
+            if directories == 1 or directories % 128 == 0:
+                connection.commit()
+                connection.execute("BEGIN IMMEDIATE")
+                latest = connection.execute(
+                    "SELECT value FROM meta WHERE key=?", (f"generation:{root}",)
+                ).fetchone()
+                if int(latest[0]) != generation:
+                    raise ValueError("index scan superseded by a newer generation")
+        pending = connection.execute("SELECT COUNT(*) FROM pending WHERE root=?", key).fetchone()[0]
+        truncated = stopped_reason in ("max-files", "max-seconds")
+        complete = not pending and not errors and not truncated
+        if complete:
+            deleted = connection.execute(
+                "DELETE FROM entries WHERE root=? AND generation!=?", (*key, generation)
+            )
+            removed = 0 if reset else deleted.rowcount
+        total = connection.execute("SELECT COUNT(*) FROM entries WHERE root=?", key).fetchone()[0]
+        connection.commit()
     finally:
         connection.close()
     return {
@@ -238,7 +207,7 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int = DEF
         "complete": complete,
         "truncated": truncated,
         "stoppedReason": stopped_reason,
-        "pendingDirectories": len(stack),
+        "pendingDirectories": pending,
         "errors": errors,
         "scanned": scanned,
         "added": added,

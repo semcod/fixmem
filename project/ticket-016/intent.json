@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-016",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Scan integrity, classification, discovery, allocator and roadmap",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "TODO.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

@@ -46,7 +46,7 @@ def cmd_storage(args: argparse.Namespace) -> int:
 
 def cmd_audit(args: argparse.Namespace) -> int:
     root = Path(args.path).resolve()
-    if _is_project_root(root):
+    if not args.include_nested and _is_project_root(root):
         report = audit.audit_project(root)
     else:
         report = audit.audit_workspace(root, max_depth=args.depth,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import time
 from pathlib import Path
 from typing import Any
 
@@ -45,12 +46,8 @@ def find_project_root(path: Path) -> Path:
     return start
 
 
-def _matches(path: str, pattern: str) -> bool:
-    return audit._matches_pattern(path, pattern)
-
-
 def classify_path(path: Path) -> dict[str, Any]:
-    path = Path(path).resolve()
+    path = Path(path).absolute()
     try:
         info = os.lstat(path)
     except OSError as error:
@@ -60,6 +57,11 @@ def classify_path(path: Path) -> dict[str, Any]:
         return {"schema": "fixmem.classification/v1", "path": str(path), "exists": True,
                 "kind": "symlink", "classification": "protected", "regenerable": False,
                 "reason": "Symlink target is never classified by link name"}
+    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+        return {"schema": "fixmem.classification/v1", "path": str(path), "exists": True,
+                "kind": "special", "classification": "protected", "regenerable": False,
+                "reason": "Special files are never sampled"}
+    path = path.resolve()
     xdg_info = xdg.classify_path(path)
     if xdg_info and xdg_info["xdgKind"] != "cache":
         return {
@@ -100,17 +102,12 @@ def classify_path(path: Path) -> dict[str, Any]:
         result.update({"schema": "fixmem.classification/v1", "path": str(path), "exists": True})
         result.update(storage.measure_path(path))
         return result
-    header = b""
-    try:
-        with path.open("rb") as stream:
-            header = stream.read(32)
-    except OSError:
-        pass
+    header = audit.regular_header(path, 32)
     kind = storage_rules.file_kind(path, header)
-    age_days = max(0.0, (os.stat(path).st_mtime_ns - os.stat(path).st_ctime_ns) / 86_400_000_000_000)
+    age_days = max(0.0, (time.time_ns() - info.st_mtime_ns) / 86_400_000_000_000)
     row = {
         "path": str(path), "kind": kind, "allocated_bytes": info.st_blocks * 512,
-        "link_count": info.st_nlink, "process_visibility": "complete",
+        "link_count": info.st_nlink, "process_visibility": "unverified",
         "open_pids": [], "active_swap": False, "sparse": info.st_blocks * 512 < info.st_size,
         "age_days": age_days,
     }
@@ -122,6 +119,7 @@ def classify_path(path: Path) -> dict[str, Any]:
         "kind": kind,
         "classification": decision["decision"],
         "rule_id": decision["rule_id"],
+        "process_visibility": row["process_visibility"], "age_days": age_days,
         "regenerable": decision["rule_id"] in {"CACHE_REVIEW", "GENERATED_OUTPUT"},
         "reasons": decision["reasons"],
         "next_step": decision["next_step"],
@@ -132,8 +130,8 @@ def classify_path(path: Path) -> dict[str, Any]:
 
 
 def explain_path(path: Path) -> dict[str, Any]:
-    target = Path(path).resolve()
-    root = find_project_root(target)
+    target = Path(path).absolute()
+    root = find_project_root(target.parent if target.is_symlink() else target)
     if target == root:
         relative = "."
     else:
@@ -145,12 +143,12 @@ def explain_path(path: Path) -> dict[str, Any]:
     cache_file = root / ".cache"
     validation = cachefile.validate_path(root)
     document = cachefile.load_cache(root) if validation["passed"] else None
-    matching = []
-    if document and relative != ".":
-        for entry in document["entries"]:
-            pattern = entry["pattern"]
-            if _matches(relative, pattern) or pattern.startswith(relative.rstrip("/") + "/"):
-                matching.append(entry)
+    matches = cachefile.match_entries(root, document) if document else []
+    matching = [item["entry"] for item in matches if item["path"] == relative]
+    coverage = audit.declaration_coverage(
+        relative, {item["path"] for item in matches},
+        [entry["pattern"] for entry in document["entries"]] if document else [],
+    )
     discovered = []
     try:
         for candidate in audit.discover_cache_candidates(root):
@@ -161,9 +159,9 @@ def explain_path(path: Path) -> dict[str, Any]:
     except OSError:
         pass
     blocked: list[str] = []
-    if target.exists() or target.is_symlink():
-        if target.is_symlink():
-            blocked.append("symlink")
+    if target.is_symlink():
+        blocked.append("symlink")
+    elif target.exists():
         if relative != "." and safety.is_protected_path(relative):
             blocked.append("protected-path")
         if xdg.is_durable_path(target):
@@ -188,8 +186,10 @@ def explain_path(path: Path) -> dict[str, Any]:
                 blocked.append(disk)
         except OSError:
             blocked.append("disk-image-unverified")
-    usage = storage.measure_path(target) if target.exists() else None
+    usage = storage.measure_path(target) if not target.is_symlink() and target.exists() else None
     classification = classify_path(target)
+    if classification.get("kind") == "special":
+        blocked.append("special-file")
     declared = bool(matching)
     return {
         "schema": "fixmem.path-explanation/v1",
@@ -200,6 +200,7 @@ def explain_path(path: Path) -> dict[str, Any]:
                       "findings": validation.get("findings", [])},
         "declared": declared,
         "matchingEntries": matching,
+        "coverage": coverage,
         "discovered": discovered,
         "classification": classification,
         "safety": {"blocked": bool(blocked), "reasons": sorted(set(blocked))},
@@ -234,10 +235,6 @@ def _project_coverage(report: dict[str, Any]) -> dict[str, Any]:
 def cache_coverage(path: Path, *, recursive: bool = False, max_depth: int = 4,
                    include_nested: bool = False) -> dict[str, Any]:
     root = Path(path).resolve()
-    if (root / ".cache").is_file() or (root / ".cache").is_symlink():
-        report = audit.audit_project(root)
-        return {"schema": "fixmem.cache-coverage/v1", "root": str(root),
-                "projects": [_project_coverage(report)], "projectCount": 1, "read_only": True}
     report = audit.audit_workspace(root, max_depth=max_depth, recursive=recursive,
                                     include_nested=include_nested)
     if report.get("schema") != "fixmem.workspace-cache-audit/v1":

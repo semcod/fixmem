@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import fnmatch
 import os
-from pathlib import Path, PurePosixPath
+import stat
+from pathlib import Path
 from typing import Any
 
 from . import cachefile, storage
@@ -104,46 +104,44 @@ SPECIAL_PATHS = {
 CACHEDIR_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 
 
-def has_cachedir_tag(directory: Path) -> bool:
-    """Recognize the standard CACHEDIR.TAG declaration inside a directory."""
-    tag = Path(directory) / "CACHEDIR.TAG"
+def regular_header(path: Path, size: int) -> bytes:
+    """Read only regular files, including when a link or FIFO replaces a file."""
     try:
-        with tag.open("rb") as stream:
-            head = stream.read(128)
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return b""
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            return os.read(fd, size) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+        finally:
+            os.close(fd)
     except OSError:
-        return False
-    return CACHEDIR_TAG_SIGNATURE in head
+        return b""
+
+
+def has_cachedir_tag(directory: Path) -> bool:
+    tag = Path(directory) / "CACHEDIR.TAG"
+    return regular_header(tag, len(CACHEDIR_TAG_SIGNATURE)) == CACHEDIR_TAG_SIGNATURE
 
 
 SKIP_DIRS = {
-    ".git", ".hg", ".svn", ".venv", "venv", "env", ".worktrees", ".subactor",
+    ".fixmem", ".ssh", ".gnupg", ".git", ".hg", ".svn", ".venv", "venv", "env", ".worktrees", ".subactor",
     "inputs", "heyasa-candidates", "heyasa-lab-images", "runs", "work",
     "project", ".planfile", ".koru", ".idea", ".benchmarks", ".github", ".vscode",
 }
 
 
-def _matches_pattern(path: str, pattern: str) -> bool:
-    try:
-        if PurePosixPath(path).match(pattern):
-            return True
-    except (ValueError, OSError):
-        pass
-    if fnmatch.fnmatchcase(path, pattern):
-        return True
-    if pattern.startswith("**/"):
-        return fnmatch.fnmatchcase(path, pattern[3:])
-    return False
-
-
-def _declared(path: str, declared_paths: set[str], patterns: list[str]) -> bool:
+def declaration_coverage(path: str, declared_paths: set[str], patterns: list[str]) -> str:
     if path in declared_paths:
-        return True
-    if any(_matches_pattern(path, pattern) for pattern in patterns):
-        return True
-    return any(pattern.startswith(path.rstrip("/") + "/") for pattern in patterns)
+        return "full"
+    prefix = path.rstrip("/") + "/"
+    if any(item.startswith(prefix) for item in declared_paths) or any(
+        pattern.startswith(prefix) for pattern in patterns
+    ):
+        return "partial"
+    return "none"
 
 
-def discover_cache_candidates(root: Path) -> list[dict[str, Any]]:
+def discover_cache_candidates(root: Path, *, include_hidden: bool = True) -> list[dict[str, Any]]:
     """Walk a project tree and return high-confidence cache candidates."""
     root = Path(root).resolve()
     candidates: list[dict[str, Any]] = []
@@ -195,7 +193,7 @@ def discover_cache_candidates(root: Path) -> list[dict[str, Any]]:
                     "reason": info["reason"], "confidence": "high",
                 })
                 continue
-            if name.startswith(".") and name not in KNOWN_DIRS:
+            if not include_hidden and name.startswith(".") and name not in KNOWN_DIRS:
                 continue
             keep.append(name)
         dirs[:] = keep
@@ -261,7 +259,7 @@ def dangerous_rules(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         pattern = entry.get("pattern", "")
         reason = risky_exact.get(pattern)
         if reason is None:
-            if pattern.endswith("/*") and pattern.count("/") == 0:
+            if pattern.endswith("/*") and pattern.count("/") == 1 and pattern != "**/*":
                 reason = "Top-level wildcard treats every child as disposable"
             elif pattern in {"**/*", "**"}:
                 reason = "Recursive wildcard treats all descendants as disposable"
@@ -285,6 +283,8 @@ def review_reason(candidate: dict[str, Any]) -> str | None:
     path = str(candidate.get("path", ""))
     pattern = str(candidate.get("suggestedPattern", ""))
     name = Path(path).name
+    if candidate.get("coverage") == "partial":
+        return "Only descendants are declared. Review before widening coverage."
     if candidate.get("source") == "cachedir-tag":
         return "CACHEDIR.TAG declares cache; verify the owning application can recreate it before writing"
     if candidate.get("confidence") == "low":
@@ -297,7 +297,7 @@ def review_reason(candidate: dict[str, Any]) -> str | None:
     return None
 
 
-def audit_project(root: Path) -> dict[str, Any]:
+def audit_project(root: Path, *, include_hidden: bool = True) -> dict[str, Any]:
     root = Path(root).resolve()
     path = root / ".cache"
     cache_status = cachefile.validate_path(root)
@@ -309,9 +309,10 @@ def audit_project(root: Path) -> dict[str, Any]:
         patterns = [entry["pattern"] for entry in document["entries"]]
         declared_paths = {match["path"] for match in cachefile.match_entries(root, document)}
     discovered = []
-    for candidate in discover_cache_candidates(root):
+    for candidate in discover_cache_candidates(root, include_hidden=include_hidden):
         candidate = dict(candidate)
-        candidate["declared"] = _declared(candidate["path"], declared_paths, patterns)
+        candidate["coverage"] = declaration_coverage(candidate["path"], declared_paths, patterns)
+        candidate["declared"] = candidate["coverage"] == "full"
         candidate["suggestedEntry"] = {
             "pattern": candidate["suggestedPattern"],
             "kind": candidate["kind"],
@@ -399,13 +400,13 @@ def write_cache_suggestions(root: Path, *, project: str | None = None,
 
 
 def audit_workspace(root: Path, *, max_depth: int = 4, recursive: bool = False,
-                    include_nested: bool = False) -> dict[str, Any]:
+                    include_nested: bool = False, include_hidden: bool = True) -> dict[str, Any]:
     root = Path(root).resolve()
-    if (root / ".cache").is_file() or (root / ".cache").is_symlink():
-        return audit_project(root)
+    if not include_nested and ((root / ".cache").is_file() or (root / ".cache").is_symlink()):
+        return audit_project(root, include_hidden=include_hidden)
     projects = storage.discover_projects(root, max_depth=max_depth, require_cache=not recursive,
                                          include_nested=include_nested)
-    results = [audit_project(project) for project in projects]
+    results = [audit_project(project, include_hidden=include_hidden) for project in projects]
     return {
         "schema": "fixmem.workspace-cache-audit/v1",
         "root": str(root),

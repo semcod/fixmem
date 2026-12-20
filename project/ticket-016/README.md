@@ -1,0 +1,8 @@
+Address FM-001 through FM-010, bound index memory (FM-011), and track remaining 0.2.7+ requests including FM-012 in TODO.md. No cleanup or publication.
+
+Based on c384e26 after PR #14. The new SQLite queue replaces v2 JSON
+checkpoints. The first resume of a v2 database starts a fresh generation
+and retains inventory rows until a successful scan. Limits apply between
+directories. An unreadable directory stays pending until retried.
+The index rejects existing symlinks before opening SQLite. This preflight
+does not guarantee protection from concurrent replacement of SQLite paths.
