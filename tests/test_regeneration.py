@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import cachefile, cli, optimize, regeneration, repro, safety
+from fixmem import audit, cachefile, cli, correlation, diagnostics, optimize, regeneration, repro, safety
 
 
 class RegenerationTests(unittest.TestCase):
@@ -97,6 +97,9 @@ class RegenerationTests(unittest.TestCase):
                        self.command[-1].replace("'data'", "'edit'")):
             report = repro.run_repro(self.project, [".pytest_cache"], [sys.executable, "-c", source])
             self.assertTrue(report["allRegenerated"])
+            self.assertEqual(report["outputChecks"], [
+                {"path": ".pytest_cache", "status": "different", "contentSha256": None}
+            ])
             self.assertFalse(report["passed"])
             self.assertFalse(report["contentVerified"])
             self.assertIsNone(report["contentSha256"])
@@ -106,10 +109,71 @@ class RegenerationTests(unittest.TestCase):
         report = repro.run_repro(self.project, ["new"], [sys.executable, "-c",
                                  "from pathlib import Path; Path('new').touch()"])
         self.assertFalse(report["contentVerified"])
+        self.assertEqual(report["outputChecks"][0]["status"], "no-original")
         report = repro.run_repro(self.project, [".pytest_cache", "__pycache__"],
                                  [*self.command[:-1], self.command[-1] + "; Path('__pycache__').mkdir()"])
         self.assertTrue(report["allRegenerated"])
         self.assertFalse(report["contentVerified"])
+        self.assertEqual([item["status"] for item in report["outputChecks"]], ["matched", "different"])
+        self.assertTrue(all(item["contentSha256"] is None for item in report["outputChecks"]))
+        self.assertFalse(correlation.correlate(self.project, [report]).paths)
+
+    def test_multi_output_verification_is_atomic_and_never_charged_per_path(self):
+        names = [".pytest_cache", "__pycache__"]
+        build = self.command[-1] + "; " + self.command[-1].replace(".pytest_cache", "__pycache__")
+        report = repro.run_repro(self.project, names, [sys.executable, "-c", build])
+        self.assertTrue(report["contentVerified"], report["stderr"])
+        self.assertEqual([item["status"] for item in report["outputChecks"]], ["matched", "matched"])
+        self.assertTrue(all(len(item["contentSha256"]) == 64 for item in report["outputChecks"]))
+        self.assertIsNone(report["contentSha256"])
+        self.assertIsNone(regeneration.sample(report))
+        self.assertEqual(self.plan(report)["measuredCandidates"], 0)
+        with patch("fixmem.provenance.git_states", return_value={}), \
+                patch("subprocess.Popen", side_effect=AssertionError("producer rerun")):
+            result = audit.audit_project(self.project, evidence_reports=[report])
+            self.assertEqual({row["path"] for row in result["discovered"] if row["regenerationVerified"]},
+                             set(names))
+            for name in names:
+                row = diagnostics.classify_path(self.project / name, evidence_reports=[report])
+                self.assertTrue(row["regenerationVerified"])
+                self.assertFalse(row["automatic_delete"])
+                marker = next(item for item in row["evidence"] if item["source"] == "repro")
+                self.assertEqual(marker["timingScope"], "command")
+                self.assertEqual(marker["outputCount"], 2)
+        checks = report["outputChecks"]
+        for invalid in (None, [], list(reversed(checks)), checks[:1],
+                        [checks[0], dict(checks[1], status="different")],
+                        [dict(checks[0], contentSha256=None), checks[1]]):
+            with self.subTest(checks=invalid):
+                self.assertFalse(correlation.correlate(self.project, [dict(report, outputChecks=invalid)]).paths)
+        with patch.object(regeneration, "DigestBudget", return_value=regeneration.DigestBudget(bytes_left=4)):
+            self.assertFalse(correlation.correlate(self.project, [report]).paths)
+        (self.project / "__pycache__" / "state").write_text("stale")
+        row = diagnostics.classify_path(self.project / ".pytest_cache", evidence_reports=[report])
+        self.assertFalse(row["regenerationVerified"])
+        self.assertEqual(row["evidenceSummary"]["ignored"]["stale-reproduction"], 1)
+
+    def test_single_output_legacy_digest_and_contradictory_checks(self):
+        report = self.verify()
+        checks = report.pop("outputChecks")
+        self.assertIsNotNone(regeneration.sample(report))
+        for rows in ([dict(checks[0], contentSha256="0" * 64)], [], None, [dict(checks[0], status="missing")]):
+            self.assertIsNone(regeneration.sample(dict(report, outputChecks=rows)))
+
+    def test_equal_bytes_without_executable_status_do_not_verify_a_program(self):
+        state = self.project / ".pytest_cache" / "state"
+        state.chmod(0o700)
+        missing_mode = self.verify()
+        self.assertTrue(missing_mode["allRegenerated"])
+        self.assertFalse(missing_mode["contentVerified"])
+        self.assertEqual(missing_mode["outputChecks"][0]["status"], "different")
+        command = [*self.command[:-1], self.command[-1] + "; (p/'state').chmod(0o755)"]
+        report = repro.run_repro(self.project, [".pytest_cache"], command)
+        self.assertTrue(report["contentVerified"])
+        self.assertEqual(self.plan(report)["measuredCandidates"], 1)
+        state.chmod(0o600)
+        self.assertEqual(self.plan(report)["measuredCandidates"], 0)
+        self.assertFalse(correlation.correlate(self.project, [report]).paths)
 
     def test_symlink_parents_cannot_redirect_removal(self):
         outside = self.root / "outside"

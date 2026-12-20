@@ -572,8 +572,8 @@ def cmd_repro(args: argparse.Namespace) -> int:
         if limits := report["workerCgroup"]:
             print(f"worker cgroup: memory={limits['memoryMaxBytes']} B, tasks={limits['tasksMax']}, "
                   f"empty after exit={limits['emptyAfterExit']}")
-        for item in report["regenerated"]:
-            print(f"  {item['path']}: {'regenerated' if item['regenerated'] else 'missing'}")
+        for item in report["outputChecks"]:
+            print(f"  {item['path']}: {item['status']}")
         if report["sandboxPath"]:
             print(f"sandbox kept at {report['sandboxPath']}")
         if report["stdout"]:

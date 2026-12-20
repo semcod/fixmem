@@ -41,6 +41,8 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 - [ ] Attribute writes to specific processes when several writers are active.
 - [x] FM-012 uses measured command times from explicit, content-matched
       single-path reproduction reports with a labelled heuristic fallback.
+- [x] Explain differences for every output and revalidate multi-output
+      builds as a group when evidence is reused.
 - [ ] Add OS-level isolation for untrusted builds and account for downloads,
       network availability, missing dependencies and toolchain changes.
 - [x] Bind execution to exactly the approved optimizer selection under

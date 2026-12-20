@@ -120,12 +120,23 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
                 raise ValueError("reproduction inputs changed during copy")
         result = run()
         outputs = []
+        statuses = []
         budget = DigestBudget(max_copy_bytes, max_entries)
-        for path in checked:
+        for path, original in zip(checked, originals):
             try:
-                outputs.append(_digest(work, path, budget))
+                output = _digest(work, path, budget)
             except (ValueError, OSError):
-                outputs.append(None)
+                output = None
+                status = "unreadable"
+            else:
+                if original is None:
+                    status = "no-original"
+                elif output is None:
+                    status = "missing"
+                else:
+                    status = "matched" if output == original else "different"
+            outputs.append(output)
+            statuses.append(status)
         if keep_sandbox:
             with pinned_directory(base, create=True) as parent:
                 name = "repro-" + secrets.token_hex(12)
@@ -149,6 +160,8 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
         "isolation": "bubblewrap", "executable": executable,
         "inputs": evidence, "inputsUnchanged": stable, "originalsUnchanged": unchanged,
         "contentVerified": passed, "contentSha256": originals[0] if passed and len(checked) == 1 else None,
+        "outputChecks": [{"path": path, "status": status, "contentSha256": digest if passed else None}
+                         for path, status, digest in zip(paths, statuses, originals)],
         "root": str(root), "command": list(command), "removePaths": paths,
         "removed": [{"path": str(path), "removed": bool(digest)} for path, digest in zip(checked, originals)],
         "regenerated": [{"path": str(path), "regenerated": bool(digest)} for path, digest in zip(checked, outputs)],

@@ -28,7 +28,7 @@ class DigestBudget:
 def fingerprint(path: Path, *, dir_fd: int | None = None, max_bytes: int = 128 << 20,
                 max_entries: int = 100_000, check_budget=None, budget: DigestBudget | None = None,
                 mount: int | None = None) -> str:
-    """Compare names, node types and bytes, excluding timestamps and ownership."""
+    """Compare names, node types, executable status and bytes, excluding timestamps and ownership."""
     digest = hashlib.sha256()
     if budget is None:
         budget = DigestBudget(max_bytes, max_entries)
@@ -66,7 +66,10 @@ def fingerprint(path: Path, *, dir_fd: int | None = None, max_bytes: int = 128 <
                 raise ValueError("hard-linked files cannot prove reproduction")
             if before.st_size > budget.bytes_left:
                 raise ValueError("fingerprint byte limit exceeded")
-            digest.update(b"F" + before.st_size.to_bytes(8, "big"))
+            # Keep the existing tag for ordinary files. The worker preserves
+            # whether a file is executable, without copying privileged modes.
+            tag = b"X" if before.st_mode & 0o111 else b"F"
+            digest.update(tag + before.st_size.to_bytes(8, "big"))
             flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
             with os.fdopen(os.open(item, flags, dir_fd=parent), "rb") as stream:
                 mounts.require_mount(stream.fileno(), mount)
@@ -124,16 +127,28 @@ def read_report(path: Path) -> dict[str, Any]:
     return report
 
 
-def sample(report: dict[str, Any]) -> tuple[str, str, str, float] | None:
+def _digest_string(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def verified_outputs(report: dict[str, Any]) -> tuple[str, dict[str, str], float] | None:
+    """Parse one complete run. The caller must still check live inputs and outputs."""
     if not isinstance(report, dict):
         return None
     paths = report.get("removePaths")
-    if not isinstance(paths, list) or len(paths) != 1 or not isinstance(paths[0], str):
+    if (not isinstance(paths, list) or not 1 <= len(paths) <= 1024
+            or not all(isinstance(path, str) and 1 <= len(path) <= 512 for path in paths)):
         return None
-    path = paths[0]
+    targets = {Path(path) for path in paths}
+    if len(targets) != len(paths):
+        return None
+    for raw in paths:
+        path = Path(raw)
+        if (not path.parts or path.is_absolute() or ".." in path.parts or path.as_posix() != raw
+                or "\x00" in raw or any(parent in targets for parent in path.parents)):
+            return None
     root = report.get("root")
     elapsed = report.get("durationSeconds")
-    digest = report.get("contentSha256")
     # Reject durations outside the range of a signed 64-bit nanosecond clock.
     if (report.get("schema") != "fixmem.reproduce/v1" or not isinstance(root, str)
             or report.get("passed") is not True or report.get("timedOut") is not False
@@ -141,23 +156,49 @@ def sample(report: dict[str, Any]) -> tuple[str, str, str, float] | None:
             or report.get("error") is not None or report.get("isolation") != "bubblewrap"
             or report.get("allRegenerated") is not True or report.get("projectReadOnly") is not True
             or report.get("inputsUnchanged") is not True or report.get("originalsUnchanged") is not True
-            or report.get("contentVerified") is not True or not isinstance(digest, str)
-            or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
-            or report.get("removed") != [{"path": path, "removed": True}]
-            or report["removed"][0]["removed"] is not True
-            or report.get("regenerated") != [{"path": path, "regenerated": True}]
-            or report["regenerated"][0]["regenerated"] is not True
+            or report.get("contentVerified") is not True
             or type(elapsed) not in (int, float) or not 0 < elapsed <= (2**63 - 1) / 1e9):
         return None
-    return root, path, digest, float(elapsed)
+    for field in ("removed", "regenerated"):
+        rows = report.get(field)
+        if (rows != [{"path": path, field: True} for path in paths]
+                or any(row[field] is not True for row in rows)):
+            return None
+    digest = report.get("contentSha256")
+    checks = report.get("outputChecks")
+    if len(paths) == 1 and "outputChecks" not in report:
+        # Legacy single-output reports already carried a matching digest.
+        return (root, {paths[0]: digest}, float(elapsed)) if _digest_string(digest) else None
+    if not isinstance(checks, list) or len(checks) != len(paths):
+        return None
+    digests = {}
+    for path, check in zip(paths, checks):
+        if (not isinstance(check, dict) or check.get("path") != path or check.get("status") != "matched"
+                or not _digest_string(check.get("contentSha256"))):
+            return None
+        digests[path] = check["contentSha256"]
+    if digest != (digests[paths[0]] if len(paths) == 1 else None):
+        return None
+    return root, digests, float(elapsed)
 
 
-def project_fingerprint(root: Path, relative: str, *, check_budget=None) -> str:
+def sample(report: dict[str, Any]) -> tuple[str, str, str, float] | None:
+    """Only a single-output run establishes an individual regeneration cost."""
+    run = verified_outputs(report)
+    if run is None or len(run[1]) != 1:
+        return None
+    root, digests, elapsed = run
+    path, digest = next(iter(digests.items()))
+    return root, path, digest, elapsed
+
+
+def project_fingerprint(root: Path, relative: str, *, check_budget=None,
+                        budget: DigestBudget | None = None) -> str:
     path = Path(relative)
     if not path.parts or path.is_absolute() or ".." in path.parts or path.as_posix() != relative:
         raise ValueError("invalid reproduction path")
     with pinned_directory(root) as project, pinned_directory(path.parent, project) as parent:
-        return fingerprint(Path(path.name), dir_fd=parent, check_budget=check_budget,
+        return fingerprint(Path(path.name), dir_fd=parent, check_budget=check_budget, budget=budget,
                            mount=mounts.descriptor_mount(project))
 
 

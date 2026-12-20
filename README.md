@@ -121,8 +121,10 @@ Use reports from a trusted source. They are unsigned.
 of at most 1 MiB each from `analyze`, `observe` or `repro`. The Python
 functions also accept `evidence_reports`. A source location is a hint,
 observation associates a change with a command interval, and reproduction
-checks the current contents against a successful isolated single-target
-report. Only the last sets `regenerationVerified`. Output names found
+checks the current contents against a successful isolated report. If the
+command rebuilt several paths, every output must still match, including
+when classifying just one of them. Only a verified reproduction sets
+`regenerationVerified`. Output names found
 only through these reports receive `evidenceOnly` and `cleanup: never`.
 Evidence imports never run the reported command or permit `--write`.
 See [validation and limits](docs/scan-integrity-016.md#correlated-output-evidence).
@@ -275,9 +277,14 @@ output comparison each default to 128 MiB and 100000 entries per pass,
 shared by all targets. `--keep-sandbox` exports regular files after execution
 under `--sandbox-root` (default `.fixmem`). The command never sees that host path.
 
-`allRegenerated` reports reappearance. `passed` and `contentVerified` require
-a successful command, stable inputs and matching original names, types and
-bytes for every target. Comparison excludes timestamps, ownership and permissions.
+`allRegenerated` reports reappearance. `outputChecks` distinguishes a match
+from a changed, missing or unreadable output and from a missing original.
+`passed` and `contentVerified` require a successful command, stable inputs
+and matching original names, types, executable status and bytes for every
+target. Comparison excludes timestamps, ownership and other permissions.
+Only a fully successful run produces reusable output digests. Diagnostics
+recheck the complete group under one shared limit. Its recorded duration
+applies to the whole command.
 After the command, `originalsUnchanged` reports a second check of the
 live project identity and output contents. Command timing excludes copying
 and comparison.
