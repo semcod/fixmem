@@ -82,3 +82,9 @@ regeneration paths. Reproduce remaining failures on isolated fixtures before
 fixing them. Record per-ID status, commands and limitations under docs.
 Keep published integrations, CI rollout and release authority in the
 existing Planfile workstreams. No changes to host settings or user data.
+
+For FM-401, FM-402 and FM-404, exercise the optional read-only sibling
+protocols, aggregate pressure and local event export against the acceptance
+criteria. Keep the existing default CLI behavior. PLF-001 and PLF-004 retain
+their rollout and external adoption work. No posting events to another
+service, unattended daemon, approval grant or application to a host.

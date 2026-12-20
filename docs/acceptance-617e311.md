@@ -59,7 +59,7 @@ implied. The operator should quiesce other writers.
 
 ### Measured single-directory inventory
 
-Linux x86-64, CPython 3.12.13, ticket code `9b4f330`, 20 December 2026.
+Linux x86-64, CPython 3.12.13, ticket code `c13a655`, 20 December 2026.
 Each fixture held N empty regular files in one directory and one declaration.
 No real project was traversed by these benchmark runs. The private databases
 and numbered fixtures were removed, and absence was checked afterwards.
@@ -69,9 +69,9 @@ uncontrolled filesystem caching and other host activity.
 
 | Files | Cold seconds | Warm seconds | Cold peak bytes | Warm peak bytes | Database bytes | Scenario peak KiB |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 0.058898 | 0.038638 | 26,255,360 | 26,087,424 | 180,224 | 27,452 |
-| 100,000 | 1.763955 | 1.537801 | 28,307,456 | 28,413,952 | 12,447,744 | 29,368 |
-| 1,000,000 | 21.665971 | 15.244359 | 28,323,840 | 28,246,016 | 128,487,424 | 31,712 |
+| 1,000 | 0.036076 | 0.026296 | 26,329,088 | 26,152,960 | 180,224 | 27,132 |
+| 100,000 | 1.281759 | 1.198326 | 28,381,184 | 28,430,336 | 12,447,744 | 30,008 |
+| 1,000,000 | 19.623884 | 13.379720 | 28,401,664 | 28,196,864 | 128,487,424 | 31,828 |
 
 The cold and warm columns measure full traversals in different interpreters.
 The event refresh requires a continuous Linux watcher. After one creation,
@@ -81,11 +81,11 @@ that the live and indexed audit agreed on all N matches.
 
 | Indexed entries | Checkpoint count | Remaining at resume | Event refresh seconds | Indexed audit seconds |
 | ---: | ---: | ---: | ---: | ---: |
-| 1,002 | 501 | 501 | 0.043784 | 0.022956 |
-| 100,002 | 50,001 | 50,001 | 0.103806 | 1.643924 |
-| 1,000,002 | 500,001 | 500,001 | 0.031049 | 12.869557 |
+| 1,002 | 501 | 501 | 0.030122 | 0.014281 |
+| 100,002 | 50,001 | 50,001 | 0.066976 | 1.239775 |
+| 1,000,002 | 500,001 | 500,001 | 0.033408 | 12.056108 |
 
-The local receipts are `016-criteria-perf-v1-{1000,100000,1000000}.jsonl`
+The local receipts are `016-criteria-perf-v2-{1000,100000,1000000}.jsonl`
 under the primary checkout's ignored `.subactor/recovery/` directory.
 Run from the ticket worktree using an existing private fixture parent.
 
