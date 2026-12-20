@@ -5,25 +5,53 @@ SHA-256 `8b0a7cd4703f22ff41992e37771346afc01427508ea0c17efd773920910aae89`.
 The reviewed upstream revision is `617e311ce7095c59c3bdb62a1e72e885801c7a62`.
 Ticket 016 already contained local changes through `24b36d9` when this
 checklist arrived. See [the earlier validation log](scan-integrity-016.md).
-Version 0.2.6 remains unpublished from this worktree.
+The tested implementation is `6a652bad0b4fd778d09ae6dd674f6c47d2fc8c8b`
+on `ticket/016-scan-integrity`. Its working version remains 0.2.6.
+The archives are for local testing only.
+
+**35 of 41 cases passed locally.** All 18 bugs were reproduced on the
+audited code and passed on the candidate. The remaining six cases have
+specific limits.
+
+| Scope | Passed | Partial | Still needed |
+| --- | ---: | ---: | --- |
+| Safety | 11 | 1 | Native macOS and Windows checks for FM-111 |
+| Discovery | 13 | 1 | An agreed declaration location for FM-213 |
+| Resource use | 7 | 1 | Native benchmark coverage for FM-306 |
+| Integration and release | 4 | 3 | Published schema revision, approved release and native E2E for FM-403, FM-406 and FM-407 |
 
 **Pass** means the acceptance case ran locally on Linux. **Partial** means
-some required behavior or platform still needs verification. **Open** means
-the acceptance case remains outstanding. Removal and reproduction tests
-only use disposable fixtures with controlled commands. No real project was
-cleaned. Test names below refer to files under `tests/`.
+some required behavior or platform still needs verification. Removal and
+reproduction tests used disposable fixtures with controlled commands.
+No real project was cleaned. Test names below refer to files under `tests/`.
+The supplied checklist and the `VERSION` file were left unchanged.
 
-### Before and after all 18 reported bugs
+## Operator impact
+
+* Update cleanup automation before adopting these changes. Obtain a fresh
+  preview using the same options, review its `planId` and pass it to
+  `clean --apply --yes --expect-plan PLAN_ID`. Python callers must supply
+  `expected_plan_id` and `confirmed=True`. A missing or stale ID blocks
+  the operation.
+* Use `--include-hidden` for unfamiliar hidden directories in audit and
+  reconcile. Imported evidence remains read-only. Ignoring a file in Git
+  or reproducing it once does not give permission to remove it.
+* Run trusted producers only. `observe` executes on the host. `repro`
+  requires unprivileged Linux isolation and refuses to start without it.
+  Add `--require-cgroup` when aggregate limits are required.
+
+## Before and after all 18 reported bugs
 
 `test_audited_behaviour.py` calls the same entry points with the same
 fixtures on both versions. All 18 probes produced **assertion failures**
 on `617e311`, with zero import errors, unexpected exceptions or skips.
-All 18 passed with the candidate implementation at `9d79511`. Both runs
+All 18 passed at `9d79511` and again at `6a652ba`. Both sides
 used Linux and /usr/bin/python3 with isolated imports. The old code only
 ran inside a disposable user and network namespace. The candidate ran on
 disposable local fixtures with its own inner reproduction isolation.
-Local receipts are `016-criteria-baseline-red2.log` and
-`016-criteria-baseline-fixed2.log` in the ignored recovery directory.
+Local receipts are `016-criteria-baseline-red2.log`,
+`016-criteria-baseline-fixed2.log` and `016-criteria-baseline-6a652ba.log`
+in the ignored recovery directory.
 
 | Probe | Observed on the audited revision |
 | --- | --- |
@@ -120,6 +148,26 @@ unsupported variants require inspection. Preserve all files on refusal.
 | FM-213 | Partial | `test_reconcile_acceptance` and `test_declaration_policy` preserve an existing directory and report CACHE-DIRECTORY-CONFLICT. The live `wellmanifest/cache/spec/CACHE.md` only specifies root `.cache`. A second location needs upstream agreement. |
 | FM-214 | Pass | `test_writer_trace` and `test_watch` exercise an actual forked child writing and deleting a transient file. The PID matches the recorded child. Missing strace, timeout, record limits, external paths, credential paths and the default without tracing are covered. Linux write syscalls only. |
 
+### Two unfamiliar destinations in one build
+
+A disposable Git repository ignored `runtime/indexes/custom-vectors` and
+`.custom-engine/generated`. Its Python producer imported
+`RUNTIME = Path("runtime") / "indexes"` from `settings.py` and used a
+literal environment default for the other path. On `501f39d` a suffix
+filter dropped the first static write. The test in `test_project_settings`
+now covers typed path expressions, an aliased constructor, joined paths
+and excluded secret names in both live and indexed analysis.
+
+The wheel on Python 3.12 and the sdist on 3.10 ran the producer under
+`observe --trace-writes` and verified both outputs together under
+`repro --require-cgroup`. The two observed writes were 7 and 6 bytes.
+Using the same inventory and evidence, `audit` and `explain` agreed on
+the three sources of evidence for each directory. Both remained
+`cleanup: never`. Adding the first output to Git changed its classification
+to protected. Editing the second invalidated its reproduction proof.
+No declaration was created. Local receipts are
+`016-criteria-flow-6a652ba-wheel.log` and `016-criteria-flow-6a652ba-sdist.log`.
+
 ### Additional portable safety checks
 
 The Windows build of CPython 3.13.17 ran under Wine 10.0 in a private Linux
@@ -143,7 +191,7 @@ aliases and individual filesystem operations.
 
 ### Measured single-directory inventory
 
-Linux x86-64, CPython 3.12.13, ticket code `c13a655`, 20 December 2026.
+Linux x86-64, CPython 3.12.13, ticket code `6a652ba`, 20 December 2026.
 Each fixture held N empty regular files in one directory and one declaration.
 No real project was traversed by these benchmark runs. The private databases
 and numbered fixtures were removed, and absence was checked afterwards.
@@ -153,9 +201,9 @@ uncontrolled filesystem caching and other host activity.
 
 | Files | Cold seconds | Warm seconds | Cold peak bytes | Warm peak bytes | Database bytes | Scenario peak KiB |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 0.036076 | 0.026296 | 26,329,088 | 26,152,960 | 180,224 | 27,132 |
-| 100,000 | 1.281759 | 1.198326 | 28,381,184 | 28,430,336 | 12,447,744 | 30,008 |
-| 1,000,000 | 19.623884 | 13.379720 | 28,401,664 | 28,196,864 | 128,487,424 | 31,828 |
+| 1,000 | 0.046474 | 0.069047 | 26,259,456 | 26,238,976 | 184,320 | 27,152 |
+| 100,000 | 1.571874 | 1.516218 | 28,499,968 | 28,246,016 | 12,644,352 | 30,524 |
+| 1,000,000 | 20.867776 | 16.231894 | 28,360,704 | 28,536,832 | 130,584,576 | 31,680 |
 
 The cold and warm columns measure full traversals in different interpreters.
 The event refresh requires a continuous Linux watcher. After one creation,
@@ -163,13 +211,47 @@ one deletion and one edit it inspected four entries, including the parent.
 A separate full scan reused every row. The timings below include a check
 that the live and indexed audit agreed on all N matches.
 
-| Indexed entries | Checkpoint count | Remaining at resume | Event refresh seconds | Indexed audit seconds |
-| ---: | ---: | ---: | ---: | ---: |
-| 1,002 | 501 | 501 | 0.030122 | 0.014281 |
-| 100,002 | 50,001 | 50,001 | 0.066976 | 1.239775 |
-| 1,000,002 | 500,001 | 500,001 | 0.033408 | 12.056108 |
+| Indexed entries | Checkpoint count | Remaining at resume | Event refresh seconds | Indexed audit seconds | Live audit seconds |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,002 | 501 | 501 | 0.054924 | 0.050416 | 0.013224 |
+| 100,002 | 50,001 | 50,001 | 0.031797 | 0.438489 | 0.866878 |
+| 1,000,002 | 500,001 | 500,001 | 0.040280 | 3.772662 | 6.896266 |
 
-The local receipts are `016-criteria-perf-v2-{1000,100000,1000000}.jsonl`
+On `0efe44e` the million-file audit took 15.687886 s with the inventory
+and 6.831439 s live. Profiling a separate 60,000-file fixture showed
+60,034 calls to `lstat` and 120,016 calls to the child iterator. The
+new run made 34 and 60,015 respectively. It reuses stored file types,
+checks the parent again after enumeration and restricts built-in discovery
+queries to relevant names when no custom hints need the full listing.
+SQLite used a covering index for both profiled queries on a new database.
+Existing schema 7 databases can keep their previous index.
+
+The new million-file database used 2 MiB more space. Full traversal times
+varied. On `0efe44e` cold and warm scans took 19.062519 s and 14.169618 s.
+On `34a587a` they took 21.659237 s and 14.736635 s. The slower run on
+`501f39d` took 42.237288 s and 17.927642 s with 23.85 s and 17.09 s
+of CPU time. Its audit took 4.903300 s with the inventory and 9.610986 s
+live. The final index workers used 20.41 s and 16.02 s of CPU time.
+At 1,000 files live audit was faster. Audit latency excludes index
+construction.
+
+The covering index also caused a regression in the calculation of
+created, modified and deleted paths. Refreshing four entries took
+0.031031 s on `0efe44e` and 0.430199 s on `34a587a`. The latter query
+plan read the whole root repeatedly. The two joins used about 1.68 million
+SQLite VM instructions on a separate fixture with 60,000 files.
+`501f39d` restricts lookups to the changed generation and matching path.
+Its refresh took 0.051327 s. An independent full scan then reused all
+1,000,002 rows. A separate SQL probe kept the changes fixed and varied
+the number of unchanged rows across 100, 10,000 and 60,000. The queries
+took 203 instructions at every size with default statistics.
+After `ANALYZE` the count remained independent of size at 219 or 279
+across four SQLite versions. The committed `test_watch` regression permits
+under 10,000 instructions for 10,000 unchanged rows with either index layout.
+
+The local receipts are `016-criteria-perf-v6-{1000,100000,1000000}.jsonl`
+and the comparison runs use `v3`, `v4` and `v5` in the same filenames. The
+instruction counts are in `016-criteria-event-work-501f39d.log`, also
 under the primary checkout's ignored `.subactor/recovery/` directory.
 Run from the ticket worktree using an existing private fixture parent.
 
@@ -214,6 +296,29 @@ blocks even for a short-lived child. A timed observation can stop its own
 POSIX process group. A detached process can outlive that group. The optional
 isolated worker has separate namespace, copy, output and cgroup controls.
 
+### Offline workspace audit
+
+The five installed wheels ran in separate Linux namespaces with only
+the loopback interface and an empty disposable workspace. A parent
+project had a declaration and a nested project had none. The first
+audit stopped after three entries. Each interpreter resumed generation
+1, processed the remaining twelve entries and reported both projects.
+An independent read using `--inventory` returned the same project records.
+Enabling `--include-hidden --analyze` found `.custom-engine/generated`
+with a valid marker and kept it under review. The source canary was
+never executed, no child declaration was created and unknown files in
+both projects retained their contents. The five results are recorded
+in `016-criteria-offline-02.log`.
+
+```sh
+fixmem audit "$fixture" --recursive --include-nested --incremental \
+    --max-entries 3 --timeout 30s --memory-budget 64MiB --json
+fixmem audit "$fixture" --recursive --include-nested --incremental \
+    --timeout 30s --memory-budget 64MiB --resume --json
+```
+
+The first command intentionally returns status 1 at the entry limit.
+
 ### Fleet experiment
 
 The existing CLI workflow in `test_e2e.py` created 104 local Git repositories
@@ -224,23 +329,24 @@ negative check-ignore result. The fix resolves the executable before limiting
 the helper and uses a distinct launch failure code. Both `test_git_listing`
 and a fresh fleet ran successfully with the original budget.
 
-In `016-criteria-fleet-02.log`, the cold worker measured 733 entries in
-0.112488 s with 26,365,952 bytes peak RSS and 958,464 bytes of storage I/O.
-The independent warm worker reused 733 entries in 0.088786 s with
-26,484,736 bytes peak RSS and 286,720 bytes of storage I/O. A separate
-audit stopped at 313 entries and resumed the remaining 420 in 3.675 s.
+In `016-criteria-fleet-final.log`, the cold worker measured 733 entries in
+0.139551 s with 26,476,544 bytes peak RSS and 958,464 bytes of storage I/O.
+The independent warm worker reused 733 entries in 0.109033 s with
+26,497,024 bytes peak RSS and 286,720 bytes of storage I/O. A separate
+audit stopped at 313 entries and resumed the remaining 420 in 4.080 s.
 Reusing the completed inventory gave the same 104 project reports.
 The mismatched plan removed zero paths. The reviewed fixture plan
 removed 102 caches. One nested secret and one tracked file blocked two
 declared caches. All 315 control files, including declarations, unknown
 binaries, tracked and protected data, were byte-identical after apply.
 
-A second run under `strace` verified the outcome and counted 507,380
+A second run under `strace` verified the outcome and counted 610,555
 selected system calls across the entire test including Python startup,
 Git setup, helper processes, checks, receipts and fixture teardown. Of
-these, 14,974 were getdents64, 129,754 openat and 1,060 fsync. The counts
-include unsuccessful probes for absent files. The timings above are
-from the untraced run.
+these, 17,325 were getdents64, 147,977 openat and 1,060 fsync. The counts
+include 83,640 unsuccessful calls, among them checks for absent files.
+The timings above are from the untraced run. The separate trace summary
+is `016-criteria-fleet-final-syscalls.txt`.
 
 ```sh
 export FIXMEM_FLEET_METRICS=1
@@ -264,7 +370,7 @@ strace -f -qq -c -e trace=%file,getdents64,fsync,fdatasync -U calls,errors,name 
 
 ### Optional local probes
 
-The probe run in `016-criteria-adapters-wheel.log` used a disposable
+The probe run in `016-criteria-adapters-6a652ba.log` used a disposable
 root, installed fixos 2.8.0, fixswap 0.9.83, hostguard 0.1.0, Wellman
 0.25.0 and the example `wellmanifest/hostguard/examples/linux-host.hostguard.json`.
 The sibling fixswap wheel has SHA-256
@@ -338,3 +444,103 @@ cache pack. The matching pack in the local Wellman working tree was
 uncommitted. The candidate byte hashes are reproducible locally. Keep
 the adoption record pending until the standard owner publishes a verifiable
 revision and the release workflow can run the corresponding checker.
+
+### Distribution and version checks
+
+The local 0.2.6 candidate from `6a652ba` passed verification in ten
+clean virtual environments. Each of CPython 3.10.20, 3.11.15, 3.12.13,
+3.13.12 and 3.14.4 installed a wheel and an sdist independently.
+Each installation passed 25 CLI calls, 250 in total. The checks include
+version and API, protected unknown data, a trusted reproduction under
+cgroup limits, checkpoint and resume, inventory reuse, verified optimization, pressure,
+event replay and both projections. The installed workflow only previews
+cleanup. The CLI on the real ticket checkout also ran with `--dry-run`.
+It reported zero candidates and 512 skips for incomplete process visibility.
+
+| Local artifact | SHA-256 |
+| --- | --- |
+| `fixmem-0.2.6-py3-none-any.whl` | `5df25f9960711381397630e6c5b1261a3d5ae20995bfd6bc5d172074a940a570` |
+| `fixmem-0.2.6.tar.gz` | `b94549ebd5a9d97724699e3c0dc652d51ef16ff3077e912fedb80f2f86ff553e` |
+
+All interpreters and build tools were available locally. Two additional
+PyYAML 6.0.5 wheels for Python 3.11 and 3.14 were downloaded from the
+URLs in `uv.lock` and checked against its exact sizes and SHA-256 values.
+The installation steps then ran offline. The verification compares 54
+installed files with source, including all three event contract files,
+verifies wheel RECORD entries and checks the
+console entry point without the source tree on the import path.
+
+```sh
+set -eu
+unset PYTHONPATH
+export TMPDIR="$(realpath ../../.subactor/recovery)"
+artifacts="$(mktemp -d "$TMPDIR/016-dist-XXXXXXXX")"
+dependencies="$TMPDIR/016-criteria-lang-deps"
+uv build --offline --out-dir "$artifacts"
+for version in 3.10 3.11 3.12 3.13 3.14
+do
+    for package in "$artifacts"/*.whl "$artifacts"/*.tar.gz
+    do
+        environment="$artifacts/env-$version-${package##*.}"
+        uv venv --offline --python "$version" "$environment"
+        uv pip install --offline --find-links "$dependencies" --python "$environment/bin/python" "$package"
+        FIXMEM_TEST_CGROUP=1 "$environment/bin/python" -I tests/verify_distribution.py \
+            --artifacts "$artifacts" --scratch "$TMPDIR"
+    done
+done
+```
+
+In the first expanded installation run, a fixture used an unsupported
+correlation ID. The CLI now reports the allowed format before creating
+an empty log. The corrected fixture uses `ticket-016`. Separate copies
+with changed VERSION, package metadata, lockfile, badge, release heading
+or inconsistent adoption state were rejected. So was a short revision.
+The verifier's additional `--require-cache-revision` check currently fails
+on the pending adoption. Release approval, CI evidence and comparison
+with published hashes remain separate steps.
+
+## Local validation matrix
+
+The complete suite used pytest 9.2.0, PyYAML 6.0.5 and Linux cgroup checks.
+Each row represents one full suite run on `6a652ba`. The last two columns
+count separate invocations of the installed command in isolated virtual
+environments. Durations include fixture setup and teardown. Some suites
+ran concurrently, so durations are unsuitable for comparing interpreters.
+
+| CPython | Passed | Subtests passed | Skipped | Suite seconds | Wheel CLI | Sdist CLI |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3.10.20 | 538 | 510 | 3 | 125.15 | 25 | 25 |
+| 3.11.15 | 538 | 510 | 3 | 151.24 | 25 | 25 |
+| 3.12.13 | 538 | 510 | 3 | 134.39 | 25 | 25 |
+| 3.13.12 | 538 | 510 | 3 | 156.79 | 25 | 25 |
+| 3.14.4 | 538 | 510 | 3 | 124.12 | 25 | 25 |
+
+Two skips in each suite require explicit external contract sources.
+The separate runs above passed all four cache tests and all 14 event
+tests. The last skip needs native Windows junctions. Linux and Wine
+results leave that check open. An earlier run exposed a test that
+intercepted every subprocess while checking that Git never started.
+It now intercepts the Git helper specifically so the independent
+SQLite recovery check remains active.
+
+Run these commands from the ticket worktree. Set `PYTHON` to an interpreter
+with pytest and PyYAML. The 3.11 and 3.14 runs also disabled pytest's
+cache provider while sharing the checkout.
+
+```sh
+TMPDIR="$(realpath ../../.pytest_cache)" PYTHONPATH="$PWD/src" \
+    FIXMEM_TEST_CGROUP=1 "${PYTHON:-.venv/bin/python}" -m pytest -q -rs
+git diff --name-only --diff-filter=AM origin/main...HEAD -- '*.py' | \
+    xargs ruff check --isolated --no-cache --select F
+uv lock --check --offline
+git diff --check origin/main...HEAD
+wellman check
+```
+
+Ruff's F checks, the offline lockfile check and Git's whitespace
+check passed. Local Wellman 0.25.0 returned status 1. The repository
+lacks `.governance/manifest.json` (`GOV-MANIFEST-MISSING`) and the
+worktree checker reported `GOV-WORKTREE-OVERLAP-001` for tickets 004
+and 008 on `README.md`, `src/fixmem/cli.py` and `src/fixmem/diagnostics.py`.
+Existing worktrees were left intact. Governance adoption, release
+approval and independent CI remain pending. No package was published.
