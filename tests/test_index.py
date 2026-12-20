@@ -71,6 +71,51 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(reset["removed"], 0)
         self.assertEqual(reset["rootEntries"], reset["scanned"])
 
+    def test_time_budget_saves_checkpoint_and_resume_completes(self):
+        stopped = index.build_index(self.root, max_seconds=0)
+        self.assertTrue(stopped["truncated"])
+        self.assertFalse(stopped["complete"])
+        self.assertEqual(stopped["stoppedReason"], "max-seconds")
+        self.assertFalse(stopped["resumed"])
+        self.assertGreaterEqual(stopped["pendingDirectories"], 1)
+        resumed = index.build_index(self.root, resume=True, max_seconds=10)
+        self.assertTrue(resumed["resumed"])
+        self.assertTrue(resumed["complete"])
+        self.assertFalse(resumed["truncated"])
+        self.assertGreater(resumed["rootEntries"], 0)
+
+    def test_file_budget_checkpoint_resumes_pending_directories(self):
+        stopped = index.build_index(self.root, max_files=1)
+        self.assertTrue(stopped["truncated"])
+        self.assertEqual(stopped["stoppedReason"], "max-files")
+        self.assertGreater(stopped["pendingDirectories"], 0)
+        resumed = index.build_index(self.root, resume=True)
+        self.assertTrue(resumed["resumed"])
+        self.assertTrue(resumed["complete"])
+        self.assertGreater(resumed["rootEntries"], stopped["rootEntries"])
+
+    def test_reset_and_resume_are_exclusive(self):
+        with self.assertRaises(ValueError):
+            index.build_index(self.root, reset=True, resume=True)
+
+    def test_cli_resume_flow(self):
+        env = {"PYTHONPATH": str(ROOT / "src")}
+        stopped = subprocess.run(
+            [sys.executable, "-m", "fixmem", "index", str(self.root),
+             "--max-seconds", "0", "--json"],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
+        self.assertEqual(json.loads(stopped.stdout)["stoppedReason"], "max-seconds")
+        resumed = subprocess.run(
+            [sys.executable, "-m", "fixmem", "index", str(self.root), "--resume", "--json"],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        payload = json.loads(resumed.stdout)
+        self.assertTrue(payload["resumed"])
+        self.assertTrue(payload["complete"])
+
     def test_cli_index_and_incomplete_exit_code(self):
         env = {"PYTHONPATH": str(ROOT / "src")}
         first = subprocess.run(

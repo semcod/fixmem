@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-015",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Index checkpoint/resume, time budget and safe generation-based row pruning",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

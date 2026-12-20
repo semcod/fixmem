@@ -299,7 +299,8 @@ def cmd_observe(args: argparse.Namespace) -> int:
 def cmd_index(args: argparse.Namespace) -> int:
     report = index.build_index(
         Path(args.path), db_path=Path(args.db) if args.db else None,
-        max_files=args.max_files, reset=args.reset,
+        max_files=args.max_files, reset=args.reset, resume=args.resume,
+        max_seconds=args.max_seconds,
     )
     if args.json:
         _emit(report, as_json=True)
@@ -438,7 +439,10 @@ def build_parser() -> argparse.ArgumentParser:
     index_cmd.add_argument("path", nargs="?", default=".")
     index_cmd.add_argument("--db", help="Override index database path (.fixmem/index.sqlite3)")
     index_cmd.add_argument("--max-files", type=int, default=index.DEFAULT_MAX_FILES)
-    index_cmd.add_argument("--reset", action="store_true", help="Rebuild entries for this root")
+    index_cmd.add_argument("--max-seconds", type=float, help="Stop cleanly after this scan budget")
+    index_mode = index_cmd.add_mutually_exclusive_group()
+    index_mode.add_argument("--reset", action="store_true", help="Rebuild entries for this root")
+    index_mode.add_argument("--resume", action="store_true", help="Resume a checkpointed scan")
     index_cmd.add_argument("--json", action="store_true")
     index_cmd.set_defaults(func=cmd_index)
 
