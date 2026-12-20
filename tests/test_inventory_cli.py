@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import accounting, cachefile, cli, index, open_inventory, safety
+from fixmem import accounting, cachefile, cli, index, open_inventory, profiles, safety
 from fixmem.inventory import open_snapshot
 
 
@@ -109,6 +109,43 @@ class SnapshotCommands(unittest.TestCase):
             self.assertIn("refresh inventory", self.invoke("scan", self.root, status=1))
         (self.root / "new-directory").mkdir()
         self.assertIn("listing has changed", self.invoke("discover", self.root, status=1))
+
+    def test_in_place_declaration_edit_invalidates_indexed_diagnostics(self):
+        manifest = self.root / ".cache"
+        original = manifest.stat()
+        manifest.write_text(manifest.read_text().replace('"test"', '"edit"'))
+        os.utime(manifest, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(original.st_size, manifest.stat().st_size)
+        for args in (["audit", self.root], ["classify", self.output], ["cache", "coverage", self.root],
+                     ["scan", self.root], ["optimize", self.root, "--target-free", "1"]):
+            with self.subTest(command=args[0]):
+                self.assertIn("refresh inventory", self.invoke(*args, status=1))
+
+    def test_policy_is_bound_to_report_and_generation_and_restart_on_resume(self):
+        self.assertEqual(self.report["profileVersion"], profiles.PROFILE_VERSION)
+        self.assertRegex(self.report["policySha256"], r"^[0-9a-f]{64}$")
+        self.path.write_text(json.dumps(dict(self.report, policySha256="0" * 64)))
+        self.assertIn("policy", self.invoke("audit", self.root, status=1))
+        self.path.write_text(json.dumps(self.report))
+        with patch.object(profiles, "PROFILE_VERSION", "test-change"):
+            self.assertIn("policy", self.invoke("audit", self.root, status=1))
+            cut = index.build_index(self.root, max_files=1)
+            self.assertFalse(cut["complete"])
+        fresh = index.build_index(self.root, resume=True)
+        self.assertTrue(fresh["complete"])
+        self.assertTrue(fresh["restartedAfterChange"])
+        self.assertGreater(fresh["generation"], cut["generation"])
+
+    def test_in_place_nested_config_change_invalidates_workspace_report(self):
+        nested = self.root / "library"
+        nested.mkdir()
+        settings = nested / "package.json"
+        settings.write_text('{"jest":{"cacheDirectory":"unit"}}')
+        (nested / "unit").mkdir()
+        cachefile.write_cache(nested, [])
+        self.path.write_text(json.dumps(index.build_index(self.root)))
+        settings.write_text('{"jest":{"cacheDirectory":"logs"}}')
+        self.assertIn("refresh inventory", self.invoke("audit", self.root, "--recursive", "--include-nested", status=1))
 
     def test_busy_or_uncheckpointed_database_is_rejected(self):
         with index._writer(self.database):

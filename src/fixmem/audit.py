@@ -387,6 +387,8 @@ def _measure_undeclared(reports, inventory):
 
 def _project_findings(root, include_hidden, inventory, evidence_reports, analyze, profile_rules,
                       nested_roots=frozenset()):
+    if inventory is not None:
+        inventory.check_project(root)
     if analyze:
         from .analysis import analyze_project
         analysis = analyze_project(root, inventory=inventory, nested_roots=nested_roots,

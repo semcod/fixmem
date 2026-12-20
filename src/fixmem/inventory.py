@@ -59,6 +59,33 @@ class Inventory:
         ).fetchone()
         if expected != (directory_stamp(self.root),):
             raise StaleListing("inventory root listing has changed, refresh inventory")
+        self.check_project(self.root)
+
+    def check_project(self, project: Path) -> None:
+        """Check only the direct policy inputs, including in-place changes."""
+        from . import profiles, storage
+
+        self.check_budget()
+        names = {".cache", ".gitignore", *storage.PROJECT_MARKERS} - {".git"}
+        names.update(marker for _, _, markers, *_ in profiles.TECHNOLOGIES for marker in markers)
+        paths = {(project / name).relative_to(self.root).as_posix(): name for name in sorted(names)}
+        placeholders = ",".join("?" for _ in paths)
+        known = {paths[row[0]]: row[1:] for row in self.connection.execute(
+            "SELECT path,dev,ino,size,mtime_ns,ctime_ns FROM entries WHERE root=? "
+            f"AND path IN ({placeholders})", (str(self.root), *paths))}
+        try:
+            with pinned_directory(project) as directory:
+                for name in paths.values():
+                    try:
+                        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    except FileNotFoundError:
+                        current = None
+                    else:
+                        current = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+                    if current != known.get(name):
+                        raise StaleListing(f"policy input changed, refresh inventory: {project / name}")
+        except OSError as error:
+            raise StaleListing(f"policy unavailable, refresh inventory: {project}") from error
 
     def children(self, directory: Path, kind: str) -> Iterator[str]:
         """Iterate direct child names from a completed generation in lexical order."""
@@ -268,6 +295,11 @@ def _reader(report: dict[str, Any], budget: ScanBudget | None, *, immutable: boo
                                  (f"generation:{root}", f"complete:{root}")))
         if any(values.get(f"{name}:{root}") != str(generation) for name in ("generation", "complete")):
             raise ValueError("incomplete or superseded inventory generation")
+        from . import profiles
+        policy = profiles.inventory_policy()
+        if (report.get("profileVersion") != profiles.PROFILE_VERSION or report.get("policySha256") != policy
+                or db.execute("SELECT value FROM meta WHERE key=?", (f"policy:{root}",)).fetchone() != (policy,)):
+            raise StaleListing("inventory policy changed, refresh inventory")
         reason = None
         if budget is not None:
             def check_sql() -> int:

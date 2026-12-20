@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import InventoryWatch, events, index, observe, open_inventory
+from fixmem import InventoryWatch, events, index, observe, open_inventory, profiles
 
 
 class WatchTests(unittest.TestCase):
@@ -45,6 +45,15 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(full["rootEntries"], report["rootEntries"])
         self.assertEqual(self.snapshot(full), before)
         self.assertEqual(full["reused"], full["scanned"])
+
+    def test_refresh_rescans_when_profile_changes_between_generations(self):
+        watch = self.live()
+        with patch.object(profiles, "PROFILE_VERSION", "revised"):
+            result = watch.refresh()
+            self.assertFalse(result["incremental"])
+            self.assertEqual(result["watchFallback"], "baseline-changed")
+            self.assertEqual(result["profileVersion"], "revised")
+            self.compare_full(result)
 
     def test_deep_change_uses_no_directory_walk(self):
         watch = self.live()

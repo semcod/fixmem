@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import index, index_store, observe
+from . import index, index_store, observe, profiles
 from .budget import ScanBudget
 from .events import Events
 from .fileio import pinned_directory
@@ -95,7 +95,7 @@ class InventoryWatch:
         prefix = str(self.root).rstrip("/") + "/"
         relevant = {name: mid for name, mid in mounts.items()
                     if name.startswith(prefix) or self.root.is_relative_to(name)}
-        return generation, source.st_dev, source.st_ino, file_id, relevant
+        return generation, source.st_dev, source.st_ino, file_id, relevant, profiles.inventory_policy()
 
     def prepare(self, db: sqlite3.Connection, generation: int, mounts: dict[str, int],
                 budget: ScanBudget) -> bool:

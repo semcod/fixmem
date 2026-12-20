@@ -308,7 +308,12 @@ fixmem scan ./workspace --include-nested --inventory inventory.json --json
 Save the report outside the scanned tree. The JSON refers to the local
 SQLite database. The CLI acquires a shared lock, rejects incomplete,
 superseded or unrelated generations and reads the database without writing
-sidecars. Run `index` again after changes. Timestamp checks on directory
+sidecars. Each generation records `profileVersion` and `policySha256`.
+Refresh older reports with `index`. A changed built-in policy invalidates
+the report and restarts a pending scan or active watch. Project checks
+compare device, inode, size, mtime and ctime for declarations and
+configuration, including those in nested projects. Additional profile files
+are evaluated on each request. Run `index` again after changes. Timestamp checks on directory
 listings cannot detect all in-place edits inside a measured subtree.
 Classification still reads headers and configuration, and planning still
 checks live safety conditions. Inventory reuse never enables an apply.

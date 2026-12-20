@@ -156,7 +156,11 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
                 return [current]
         return found
 
-    return sorted(walk(root, 0), key=lambda path: path.parts)
+    projects = sorted(walk(root, 0), key=lambda path: path.parts)
+    if inventory is not None:
+        for project in projects:
+            inventory.check_project(project)
+    return projects
 
 def _measure_reports(results, key, *, inventory=None, extra=()):
     groups = {Path(result["root"]): [Path(result["root"]) / item["path"] for item in result[key]]
@@ -316,6 +320,8 @@ def scan_project(root: Path, *, inventory: Inventory | None = None) -> dict[str,
 
 
 def _scan_entries(root: Path, inventory: Inventory | None) -> dict[str, Any]:
+    if inventory is not None:
+        inventory.check_project(root)
     try:
         document = cachefile.load_cache(root)
         matched = cachefile.match_entries(root, document, inventory=inventory)
@@ -393,6 +399,9 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
 
 
 def _finish_plans(plans, inventory):
+    if inventory is not None:
+        for plan in plans:
+            inventory.check_project(Path(plan["root"]))
     manual = (Path(plan["root"]) / row["path"] for plan in plans for row in plan["skipped"]
               if row["reason"] == "manual-review")
     totals = _measure_reports(plans, "candidates", inventory=inventory, extra=manual)

@@ -81,6 +81,8 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
             "reviewRequired": False, **xdg_info,
         }
     root = find_project_root(path, boundary=inventory.root if inventory else None)
+    if inventory is not None:
+        inventory.check_project(root)
     relative = path.relative_to(root).as_posix()
     retention = cachefile.retention_reason(root, relative)
     protected = safety.is_protected_path(relative if relative != "." else path.name)

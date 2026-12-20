@@ -10,7 +10,7 @@ from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import index_store, observe
+from . import index_store, observe, profiles
 from .budget import ScanBudget
 from .fileio import checked_path, pinned_directory
 from .inventory import directory_signature, directory_stamp
@@ -261,6 +261,8 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
     if database.name in {".cache", ".gitignore", ".fixmem", "cleanup.lock"}:
         raise ValueError("reserved index database path")
     started = time.time()
+    policy = profiles.inventory_policy()
+    policy_key = f"policy:{root}"
     mounts = _mount_ids()
     temporary = watch.temporary if watch else None
     with (nullcontext(temporary) if temporary else _writer(database)) as connection:
@@ -308,7 +310,8 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
             previous_stamp = connection.execute(
                 "SELECT value FROM meta WHERE key=?", (stamp_key if report_only else pending_stamp,)
             ).fetchone()
-            restarted = previous_stamp != (root_stamp,)
+            previous_policy = connection.execute("SELECT value FROM meta WHERE key=?", (policy_key,)).fetchone()
+            restarted = previous_stamp != (root_stamp,) or previous_policy != (policy,)
             if not restarted and first is not None:
                 pending_path = _queued_path(connection, root, first[1])
                 try:
@@ -325,6 +328,7 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
             report_only = ready = False
             connection.execute("DELETE FROM meta WHERE key IN (?,?)", (ready_key, f"audit-pending:{root}"))
             generation = _next_generation(connection, str(root))
+            connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (policy_key, policy))
             connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (pending_stamp, root_stamp))
             connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (reset_key, str(int(reset))))
             index_store.restart(connection, str(root))
@@ -423,6 +427,8 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
         "root": str(root),
         "database": None if temporary else str(database),
         "databaseId": database_id,
+        "profileVersion": profiles.PROFILE_VERSION,
+        "policySha256": policy,
         "generation": generation,
         "resumed": resumed,
         "resumedReport": report_only,

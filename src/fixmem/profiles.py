@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import stat
 from collections.abc import Sequence
@@ -14,6 +16,15 @@ from .fileio import linked
 from .regeneration import read_json_report
 
 PROFILE_VERSION = "fixmem.profiles/v1"
+
+
+def inventory_policy() -> str:
+    """Fingerprint built-in recognition rules. Supplied profiles are evaluated live."""
+    data = {"version": PROFILE_VERSION, "directories": KNOWN_DIRS, "files": KNOWN_FILES,
+            "special": {"/".join(key): value for key, value in SPECIAL_PATHS.items()},
+            "technologies": TECHNOLOGIES, "protected": sorted(safety.PROTECTED_PARTS)}
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
 
 # name, revision, accepted project markers, exact directory, category, possible producer.
 # These signals never grant a cleanup policy. External profiles may supply globs.
