@@ -203,17 +203,35 @@ def validate_document(document: object, source: str = ".cache") -> list[dict[str
 class DeclarationDirectory(ValueError):
     """A project already uses .cache as a storage directory."""
 
+    code = "CACHE-DIRECTORY-CONFLICT"
 
-def _check_file(path: Path) -> None:
+    def __init__(self, path: Path):
+        self.path = path
+        self.message = f"directory occupies declaration path: {path}"
+        super().__init__(f"{self.code}: {self.message}")
+
+    def finding(self) -> dict[str, str]:
+        return finding(self.code, self.message, str(self.path))
+
+
+def declaration_kind(path: Path) -> str | None:
+    """Inspect an occupied declaration name without following links or opening it."""
     try:
         info = path.lstat()
     except FileNotFoundError:
-        return
+        return None
     if linked(info):
-        raise ValueError(f"refusing linked or special declaration: {path}")
+        return "link"
     if stat.S_ISDIR(info.st_mode):
-        raise DeclarationDirectory(f"directory occupies declaration path: {path}")
-    if not stat.S_ISREG(info.st_mode):
+        return "directory"
+    return "file" if stat.S_ISREG(info.st_mode) else "special"
+
+
+def _check_file(path: Path) -> None:
+    kind = declaration_kind(path)
+    if kind == "directory":
+        raise DeclarationDirectory(path)
+    if kind in {"link", "special"}:
         raise ValueError(f"refusing linked or special declaration: {path}")
 
 
@@ -271,8 +289,7 @@ def validated_snapshot(path: Path) -> tuple[dict[str, Any], dict[str, Any] | Non
         document, digest = _read_document(target)
         findings = validate_document(document, str(target))
     except DeclarationDirectory as error:
-        return {"passed": False, "file": str(target),
-                "findings": [finding("CACHE-DIRECTORY-CONFLICT", str(error), str(target))]}, None, None
+        return {"passed": False, "file": str(target), "findings": [error.finding()]}, None, None
     except (OSError, ValueError) as error:
         result = {"passed": False, "file": str(target), "findings": [finding("CACHE-001", str(error), str(target))]}
         return result, None, None
@@ -291,6 +308,9 @@ def default_entries(profile: str = "generic") -> list[dict[str, Any]]:
 @contextmanager
 def declaration_lock(root: Path):
     """Lock the stable directory inode across read, merge and atomic replacement."""
+    # Report storage conflicts even where writers are unavailable. Writers
+    # check again under the lock before reading or publishing a replacement.
+    _check_file(root / ".cache")
     try:
         import fcntl
     except ImportError as error:

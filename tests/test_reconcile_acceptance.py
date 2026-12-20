@@ -12,12 +12,107 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import audit, cachefile, cli, diagnostics, observe
+from fixmem import audit, cachefile, cli, diagnostics, fileio, index, observe, open_inventory, safety, storage
 
 
 def rule(pattern):
     return {"pattern": pattern, "kind": "any", "disposition": "generated",
             "cleanup": "manual", "reason": "explicit operator review"}
+
+
+class WorkspaceConflictTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.healthy = self.root / "a-healthy"
+        self.problem = self.root / "z-project"
+        for project in (self.healthy, self.problem):
+            (project / ".pytest_cache").mkdir(parents=True)
+            (project / ".pytest_cache/state").write_bytes(b"untouched")
+        self.declaration = self.healthy / ".cache"
+        self.contents = b'{"schema":"wellmanifest.cache/v1","entries":[]}\n'
+        self.declaration.write_bytes(self.contents)
+        self.storage = self.problem / ".cache"
+        self.storage.mkdir()
+        (self.storage / "private").write_bytes(b"operator data")
+        (self.storage / "pyproject.toml").touch()
+        (self.storage / ".cache").write_bytes(self.contents)
+        visible = patch.object(safety, "open_paths", return_value=(set(), 0))
+        visible.start()
+        self.addCleanup(visible.stop)
+
+    def invoke(self, *args, status):
+        with redirect_stdout(io.StringIO()) as output:
+            result = cli.main(["--jsonl", *map(str, args)])
+        self.assertEqual(result, status, output.getvalue()[:1000])
+        self.assertIn("CACHE-DIRECTORY-CONFLICT", output.getvalue())
+        self.assertNotIn(str(self.storage / "private"), output.getvalue())
+        return json.loads(output.getvalue())
+
+    def assert_preserved(self):
+        self.assertEqual(self.declaration.read_bytes(), self.contents)
+        self.assertEqual((self.storage / "private").read_bytes(), b"operator data")
+        self.assertEqual((self.storage / ".cache").read_bytes(), self.contents)
+        for project in (self.healthy, self.problem):
+            self.assertEqual((project / ".pytest_cache/state").read_bytes(), b"untouched")
+            self.assertFalse((project / ".fixmem").exists())
+
+    def test_conflict_visible_in_mixed_workspace_with_and_without_manifest(self):
+        for manifest in (False, True):
+            if manifest:
+                (self.problem / "pyproject.toml").touch()
+            with self.subTest(manifest=manifest):
+                for action in ("validate", "verify"):
+                    report = self.invoke("cache", action, self.root, "--recursive", status=1)
+                    self.assertEqual(report["projectCount"], 2)
+                    self.assertFalse(report["passed"])
+                    self.assertEqual(self.invoke("cache", action, self.storage, "--recursive", status=1)["file"],
+                                     str(self.storage))
+                for args in (("discover",), ("audit",), ("cache", "coverage")):
+                    report = self.invoke(*args, self.root, "--recursive", "--include-nested", status=0)
+                    self.assertEqual(report["projectCount"], 2)
+                    project = report["projects"][1]
+                    self.assertEqual(project["root"], str(self.problem))
+                    self.assertTrue(project.get("cacheFile", project)["directoryConflict"])
+                self.assertFalse(self.invoke("scan", self.root, status=1)["passed"])
+                self.assertFalse(self.invoke("clean", self.root, "--dry-run", status=1)["passed"])
+                self.assertFalse(self.invoke("optimize", self.root, "--target-free", "1", status=1)["complete"])
+                self.assert_preserved()
+
+    def test_known_conflict_blocks_earlier_writes_and_approved_workspace_cleanup(self):
+        (self.problem / "pyproject.toml").touch()
+        (self.healthy / "pyproject.toml").touch()
+        for args in (("audit", self.root, "--write"), ("cache", "reconcile", self.root, "--apply", "--yes")):
+            with self.subTest(command=args[0]):
+                result = self.invoke(*args, "--recursive", "--include-nested", status=1)
+                self.assertFalse(result["passed"])
+                self.assert_preserved()
+        plan = storage.cleanup_workspace_plan(self.root)
+        self.assertFalse(plan["passed"])
+        receipt = storage.apply_workspace_cleanup(self.root, confirmed=True, expected_plan_id=plan["planId"])
+        self.assertFalse(receipt["passed"])
+        self.assertEqual(receipt["removed"], 0)
+        self.assert_preserved()
+
+    def test_isolated_directory_and_container_are_distinct(self):
+        self.assertFalse(self.invoke("cache", "validate", self.problem, "--recursive", status=1)["passed"])
+        self.assertFalse(self.invoke("cache", "init", self.problem, "--force", status=1)["passed"])
+        (self.root / ".cache").mkdir()
+        self.assertEqual(storage.discover_projects(self.root), [self.healthy, self.problem])
+        self.assert_preserved()
+
+    @unittest.skipUnless(fileio.PINNED_READS, "requires a persistent inventory")
+    def test_live_and_indexed_conflict_discovery_agree(self):
+        report = index.build_index(self.root)
+        self.assertTrue(report["complete"])
+        with open_inventory(report) as saved:
+            for inventory in (None, saved):
+                result = audit.audit_workspace(self.root, inventory=inventory, recursive=True, include_nested=True)
+                self.assertFalse(result["passed"])
+                self.assertEqual(result["projectCount"], 2)
+                self.assertTrue(result["projects"][1]["cacheFile"]["directoryConflict"])
+        self.assert_preserved()
 
 
 class ReconcileAcceptanceTests(unittest.TestCase):

@@ -406,6 +406,8 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
     related = correlation.correlate(root, evidence_reports, inventory=inventory)
     path = root / ".cache"
     cache_status, document, revision = cachefile.validated_snapshot(root)
+    occupied = os.path.lexists(path)
+    conflict = any(item["code"] == cachefile.DeclarationDirectory.code for item in cache_status["findings"])
     patterns: list[str] = []
     checks = []
     issues = []
@@ -457,8 +459,8 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
             candidate["protection"] = protection
             candidate["evidence"].append({"source": ".cache", "reason": protection})
         reason = protection or review_reason(candidate)
-        if path.is_dir() and not path.is_symlink():
-            reason = "Directory occupies declaration path"
+        if occupied and not cache_status["passed"]:
+            reason = "Directory occupies declaration path" if conflict else "Invalid declaration"
         if not candidate["declared"] and candidate["suggestedPattern"] in patterns:
             reason = "Existing declaration needs manual review"
         candidate["reviewRequired"] = reason is not None
@@ -481,9 +483,9 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
         "root": str(root),
         "complete": not analyze or analysis["complete"],
         "cacheFile": {
-            "path": str(path), "exists": path.exists() or path.is_symlink(),
+            "path": str(path), "exists": occupied,
             "sha256": revision,
-            "directoryConflict": not path.is_symlink() and path.is_dir(),
+            "directoryConflict": conflict,
             "valid": cache_status["passed"], "findings": cache_status.get("findings", []),
         },
         "compose": mounts.report(root),
@@ -522,7 +524,7 @@ def write_cache_suggestions(root: Path, *, project: str | None = None,
         report = audit_project(root, nested_roots=nested_roots, include_hidden=include_hidden)
         state = report["cacheFile"]
         if state["directoryConflict"]:
-            raise cachefile.DeclarationDirectory(f"directory occupies declaration path: {root / '.cache'}")
+            raise cachefile.DeclarationDirectory(root / ".cache")
         if state["exists"] and not state["valid"]:
             raise ValueError("existing .cache is invalid, fix it before merging suggestions")
         if expected_sha256 is not UNCHECKED and expected_sha256 != state["sha256"]:
@@ -584,7 +586,7 @@ def audit_workspace(root: Path, *, max_depth: int = 4, recursive: bool = False,
                     analyze: bool = False, profile_rules: profiles.Rules = ()) -> dict[str, Any]:
     root = Path(root).resolve()
 
-    if not include_nested and ((root / ".cache").is_file() or (root / ".cache").is_symlink()):
+    if not include_nested and storage._has_cache(root):
         return audit_project(root, include_hidden=include_hidden, inventory=inventory,
                              evidence_reports=evidence_reports, analyze=analyze, profile_rules=profile_rules)
     projects = storage.discover_projects(root, max_depth=max_depth, require_cache=not recursive,

@@ -42,6 +42,7 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Include occupied declaration paths in workspace reports. Refuse a batch of declaration updates before the first merge when the preview already contains an invalid document or a storage conflict.
 - Allow private observation to compare full listings without enabling persistent index writes on path-only systems. Measure the Windows working set and use a conservative peak for macOS scan budgets.
 - Refuse unsupported benchmark writes before creating a fixture. The opt-in driver uses the same RSS units as the worker processes.
 - Read Windows file identities with a direct metadata lookup so a regular child stays on the correct volume. Treat reparse points as links in snapshots.

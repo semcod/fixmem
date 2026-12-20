@@ -224,6 +224,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
         raise ValueError("--write is incompatible with report-only budgets, inventories or evidence")
     root = checked_path(args.path)
     report = _audit_report(root, args)
+    # Check every known obstruction before the first merge. The locked
+    # write still verifies each declaration against its preview.
+    for item in report.get("projects", [report]):
+        state = item["cacheFile"]
+        if state["exists"] and not state["valid"]:
+            problem = state["findings"][0]
+            return _failure(args, f"{problem['code']}: {problem['message']} (no declarations written)")
     if report.get("schema") == "fixmem.workspace-cache-audit/v1":
         projects = [Path(item["root"]) for item in report["projects"]]
         boundaries = frozenset(projects)
@@ -280,7 +287,7 @@ def cmd_cache_validate(args: argparse.Namespace) -> int:
     except (OSError, ValueError):
         _emit(cachefile.validate_path(Path(args.path).absolute()), as_json=args.json)
         return 1
-    if args.recursive and root.is_dir() and not _is_project_root(root):
+    if args.recursive and root.name != ".cache" and root.is_dir() and not _is_project_root(root):
         projects = storage.discover_projects(root, max_depth=args.depth, require_cache=True)
         results = []
         for project in projects:
@@ -324,8 +331,6 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
     projects = [root] if not args.include_nested and _is_project_root(root) else storage.discover_projects(
         root, max_depth=args.depth, require_cache=not args.recursive, include_nested=args.include_nested
     )
-    if not projects and (root / ".cache").is_dir():
-        projects = [root]
     boundaries = frozenset(projects)
     reports = []
     changed = 0
@@ -695,15 +700,20 @@ def _discover_report(root, args, inventory):
     root = root.resolve()
     projects = storage.discover_projects(root, max_depth=args.depth, require_cache=not args.recursive,
                                          include_nested=args.include_nested, inventory=inventory)
+    rows = []
+    for project in projects:
+        path = project / ".cache"
+        kind = cachefile.declaration_kind(path)
+        row = {"root": str(project), "hasCache": kind in {"file", "link"}}
+        if kind == "directory":
+            row.update(directoryConflict=True, findings=[cachefile.DeclarationDirectory(path).finding()])
+        rows.append(row)
     return {
         "schema": "fixmem.discovery/v1",
         "root": str(root),
         "recursive": args.recursive,
         "includeNested": args.include_nested,
-        "projects": [
-            {"root": str(project), "hasCache": (project / ".cache").is_file() or (project / ".cache").is_symlink()}
-            for project in projects
-        ],
+        "projects": rows,
         "projectCount": len(projects),
         "read_only": True,
     }

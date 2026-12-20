@@ -89,8 +89,13 @@ lock the project and recheck the original bytes just before replacement.
 Creation refuses to overwrite an existing name. Editors ignoring advisory
 locks can still race the final comparison and rename. Avoid simultaneous
 manual edits. A directory occupying `.cache` produces
-`CACHE-DIRECTORY-CONFLICT` and stays intact. The current standard provides
-only the repository-root `.cache` location.
+`CACHE-DIRECTORY-CONFLICT` and stays intact. Workspace validation and
+verification include conflicts in discovered projects and at leaf
+directories. A storage directory on a grouping folder without a project
+marker does not mask the projects below it. A known invalid declaration
+blocks the entire previewed batch before the first merge. Later external
+edits can still interrupt a batch after earlier projects were written.
+The current standard provides only the repository-root `.cache` location.
 
 Discovered filenames are literal. A directory named `unit[1]` becomes
 `unit[[]1]` in a suggested pattern, so it cannot match `unit1`. Only

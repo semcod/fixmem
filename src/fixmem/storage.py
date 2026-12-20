@@ -84,35 +84,19 @@ def has_project_marker(path: Path) -> bool:
     return False
 
 
-def _is_project_directory(path: Path) -> bool:
-    cache = path / ".cache"
-    try:
-        if cache.is_file() or cache.is_symlink():
-            return True
-    except OSError:
-        pass
-    return has_project_marker(path)
-
-
-def _has(path: Path, name: str) -> bool:
-    try:
-        return os.path.lexists(path / name)
-    except OSError:
-        return False
-
-
 def _has_cache(path: Path) -> bool:
-    cache = path / ".cache"
-    return cache.is_file() or cache.is_symlink()
+    return cachefile.declaration_kind(path / ".cache") not in (None, "directory")
 
 
 def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = True,
                       include_nested: bool = False, inventory: Inventory | None = None) -> list[Path]:
     """Find project roots.
 
-    With ``require_cache=True`` only directories with a regular .cache are
-    returned.  With ``require_cache=False`` Git repositories and projects with
-    common manifests are included even when they have no .cache yet.  A folder
+    An occupied declaration path is included even when it cannot be
+    validated. A storage directory on a workspace container does not
+    hide the projects grouped beneath it.
+    With ``require_cache=False`` Git repositories and projects with
+    common manifests are included even when they have no .cache yet. A folder
     with a manifest that only groups such projects is not a project itself.
     ``include_nested`` also returns projects inside a project or repository
     (monorepos) instead of stopping at the outer root.
@@ -123,9 +107,11 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
 
     def walk(current: Path, depth: int) -> list[Path]:
         found: list[Path] = []
-        has_cache = _has_cache(current)
+        kind = cachefile.declaration_kind(current / ".cache")
+        conflict = kind == "directory"
+        has_cache = kind is not None and not conflict
         is_git = safety.has_git_repository_marker(current)
-        if has_cache:
+        if has_cache or (conflict and is_git):
             found.append(current)
             if not include_nested:
                 return found
@@ -149,7 +135,12 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
                 if linked(info) or not stat.S_ISDIR(info.st_mode):
                     raise OSError(f"project directory changed during discovery: {entry}")
                 found += walk(entry, depth + 1)
-        if not require_cache and not has_cache and not is_git and _is_project_directory(current):
+        if conflict and not is_git:
+            # A bare .cache on a grouping directory (for example a home
+            # directory) must not make all its descendants unmanageable.
+            if not found or has_project_marker(current):
+                found.insert(0, current)
+        elif not require_cache and not has_cache and not is_git and has_project_marker(current):
             if include_nested:
                 found.insert(0, current)
             elif not any(safety.has_git_repository_marker(item) or _has_cache(item) for item in found):

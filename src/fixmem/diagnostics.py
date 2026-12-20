@@ -23,9 +23,8 @@ PROJECT_MARKERS = (
 
 
 def _has_project_marker(path: Path) -> bool:
-    cache = path / ".cache"
     try:
-        if cache.is_file() or cache.is_symlink():
+        if storage._has_cache(path):
             return True
     except OSError:
         pass
@@ -403,7 +402,7 @@ def verify_cache(path: Path, *, recursive: bool = False, max_depth: int = 4) -> 
         root = checked_path(path)
     except (OSError, ValueError):
         return cachefile.validate_path(Path(path).absolute())
-    if recursive and root.is_dir() and not ((root / ".cache").is_file() or (root / ".cache").is_symlink()):
+    if recursive and root.name != ".cache" and root.is_dir() and not storage._has_cache(root):
         projects = storage.discover_projects(root, max_depth=max_depth, require_cache=True)
         results = []
         for project in projects:
