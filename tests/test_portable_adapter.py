@@ -37,7 +37,7 @@ class PortableAdapterTests(unittest.TestCase):
             "cleanup": "after-success", "reason": "test",
         }
 
-    def test_portable_removal_without_dir_fd(self):
+    def test_path_only_cleanup_cannot_safely_remove_a_tree(self):
         outside = self.root / "outside"
         outside.mkdir()
         (outside / "keep").write_text("keep")
@@ -48,8 +48,9 @@ class PortableAdapterTests(unittest.TestCase):
         self.declare(self.rule("out"))
         with mock.patch.object(storage, "_HAS_DIR_FD", False):
             receipt = storage.apply_cleanup(self.root, confirmed=True)
-        self.assertTrue(receipt["passed"], receipt)
-        self.assertFalse(out.exists())
+        self.assertFalse(receipt["passed"], receipt)
+        self.assertEqual(receipt["status"], "cleanup-backend-unsupported")
+        self.assertEqual((out / "nested/file").read_text(), "x")
         self.assertTrue((outside / "keep").exists())
 
     def test_portable_removal_rejects_symlink_swap(self):
@@ -69,7 +70,7 @@ class PortableAdapterTests(unittest.TestCase):
         self.assertIn(error, {"symlink", "path changed after plan"})
         self.assertTrue((outside / "keep").exists())
 
-    def test_portable_parent_swapped_during_listing(self):
+    def test_pinned_parent_swapped_during_listing_keeps_both_trees(self):
         outside = self.root / "outside"
         outside.mkdir()
         (outside / "keep").write_text("safe")
@@ -87,8 +88,7 @@ class PortableAdapterTests(unittest.TestCase):
                     nested.symlink_to(outside, target_is_directory=True)
                 yield row
 
-        with mock.patch.object(storage, "_HAS_DIR_FD", False), \
-                mock.patch.object(storage.CheckedTree, "children", swap):
+        with mock.patch.object(storage.CheckedTree, "children", swap):
             self.assertEqual(storage._remove(self.root, item), "directory-changed")
         self.assertTrue(nested.is_symlink())
         self.assertEqual((self.root / "saved/keep").read_text(), "local")

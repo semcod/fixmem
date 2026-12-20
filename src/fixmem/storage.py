@@ -9,6 +9,7 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import sys
 import time
 from collections.abc import Sequence
 from contextlib import closing, nullcontext
@@ -426,6 +427,14 @@ def _finish_plans(plans, inventory):
     return totals
 
 
+def _mount_problem(root: Path, path: Path, table: dict[str, int], ordered: list[str]) -> str | None:
+    if not table and sys.platform == "linux":
+        return "mount-unverified"
+    if safety._covered(str(path), ordered) or mounts.identity(root, table) != mounts.identity(path, table):
+        return "foreign-mount"
+    return None
+
+
 class CandidateChecks:
     """Live per-project checks shared by cleanup plans and path explanations."""
 
@@ -437,7 +446,8 @@ class CandidateChecks:
         self.image_roots = image_roots
         self.images: safety.DiskImages | None = None
         self.volumes = compose.inspect(root)
-        self.mount_points = sorted(mounts.snapshot())
+        self.mount_table = mounts.snapshot()
+        self.mount_points = sorted(self.mount_table)
 
     def check(self, relative: str, entries: list[dict[str, Any]], *, include_manual: bool = False,
               record: bool = False) -> tuple[str | None, dict[str, Any] | None]:
@@ -453,8 +463,9 @@ class CandidateChecks:
             return "kind-mismatch", None
         if any(os.path.lexists(self.root / parent / ".cache") for parent in Path(relative).parents if parent.parts):
             return "nested-declaration", None
-        if safety._covered(str(path), self.mount_points):
-            return "foreign-mount", None
+        boundary = _mount_problem(self.root, path, self.mount_table, self.mount_points)
+        if boundary:
+            return boundary, None
         try:
             before = path.lstat()
             with (closing(CheckedTree()) if record else nullcontext()) as manifest:
@@ -500,6 +511,8 @@ def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
     skipped: list[dict[str, Any]] = []
     warnings: list[str] = []
     opened, hidden = process_snapshot if process_snapshot is not None else safety.open_paths()
+    if not _HAS_DIR_FD:
+        warnings.append("cleanup-backend-unsupported: descriptor-relative removal is unavailable")
     if hidden and not allow_hidden_processes:
         warnings.append(f"open-file verification incomplete ({hidden} processes or visibility gaps), cleanup is blocked")
         warnings.append("open-files-unverified: install permissions or run as the owner to verify open files")
@@ -551,6 +564,7 @@ def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
         "schema": "fixmem.cleanup-plan/v1",
         "root": str(root),
         "passed": True,
+        "applySupported": _HAS_DIR_FD,
         "candidates": kept,
         "skipped": skipped,
         "warnings": warnings,
@@ -592,6 +606,8 @@ class _CleanupLock:
         self._fallback_identity: os.stat_result | None = None
 
     def acquire(self) -> str | None:
+        if not _HAS_DIR_FD:
+            return "cleanup-backend-unsupported"
         try:
             import fcntl
         except ImportError:
@@ -668,10 +684,23 @@ def _observation(info: os.stat_result, tree_digest: str, updates: LinkUpdates | 
             "treeSha256": tree_digest}
 
 
-def _empty_directory_fd(descriptor: int, manifest: CheckedTree, relative: str = "") -> str | None:
+def _still_named(path: Path, descriptor: int) -> bool:
+    """Do not follow a pinned directory if it has moved out of the selected tree."""
+    try:
+        with pinned_directory(path) as live:
+            return (os.path.samestat(os.fstat(live), os.fstat(descriptor))
+                    and mounts.descriptor_mount(live) == mounts.descriptor_mount(descriptor))
+    except (OSError, ValueError):
+        return False
+
+
+def _empty_directory_fd(descriptor: int, manifest: CheckedTree, relative: str = "", *,
+                        target: Path) -> str | None:
     """Visit only the names checked in the last live validation pass."""
     device = os.fstat(descriptor).st_dev
     for name, metadata in manifest.children(relative):
+        if not _still_named(target, descriptor):
+            return "directory-changed"
         info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
         if stamp(info, manifest.links) != metadata or safety.protected_name(name):
             return "directory-changed"
@@ -683,10 +712,11 @@ def _empty_directory_fd(descriptor: int, manifest: CheckedTree, relative: str = 
                     return "directory-changed"
                 if mounts.descriptor_mount(child) != mounts.descriptor_mount(descriptor):
                     return "foreign-mount"
-                problem = _empty_directory_fd(child, manifest, os.path.join(relative, name))
+                problem = _empty_directory_fd(child, manifest, os.path.join(relative, name), target=target / name)
                 if problem:
                     return problem
-            if not os.path.samestat(info, os.stat(name, dir_fd=descriptor, follow_symlinks=False)):
+            if (not _still_named(target, descriptor)
+                    or not os.path.samestat(info, os.stat(name, dir_fd=descriptor, follow_symlinks=False))):
                 return "directory-changed"
             os.rmdir(name, dir_fd=descriptor)
         elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
@@ -699,66 +729,21 @@ def _empty_directory_fd(descriptor: int, manifest: CheckedTree, relative: str = 
 _HAS_DIR_FD = (
     hasattr(os, "supports_dir_fd")
     and all(function in os.supports_dir_fd for function in (os.open, os.stat, os.unlink, os.rmdir))
+    and os.scandir in os.supports_fd
     and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
 )
 
 
-def _portable_identity(path: Path, expected: os.stat_result) -> bool:
-    # Path-only systems cannot make this check atomic with the next operation.
-    current = path.lstat()
-    return (path.parent.resolve() == path.parent and os.path.samestat(current, expected)
-            and stat.S_IFMT(current.st_mode) == stat.S_IFMT(expected.st_mode)
-            and not getattr(current, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-
-
-def _empty_directory_portable(path: Path, expected: os.stat_result,
-                              manifest: CheckedTree, relative: str = "") -> str | None:
-    if not _portable_identity(path, expected):
-        return "directory-changed"
-    for name, metadata in manifest.children(relative):
-        if not _portable_identity(path, expected):
-            return "directory-changed"
-        child = path / name
-        info = child.lstat()
-        if stamp(info, manifest.links) != metadata or safety.protected_name(name):
-            return "directory-changed"
-        if info.st_dev != expected.st_dev:
-            return "foreign-mount"
-        if stat.S_ISDIR(info.st_mode):
-            problem = _empty_directory_portable(child, info, manifest, os.path.join(relative, name))
-            if problem:
-                return problem
-        elif not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
-            return "special-file"
-        if not _portable_identity(path, expected) or not _portable_identity(child, info):
-            return "directory-changed"
-        if stat.S_ISDIR(info.st_mode):
-            os.rmdir(child)
-        else:
-            if stamp(child.lstat()) != stamp(info):
-                return "directory-changed"
-            manifest.links.unlink(child, info)
-    return None
-
-
-def _remove_portable(path: Path, current: os.stat_result, manifest: CheckedTree) -> str | None:
-    if not _portable_identity(path, current) or stamp(path.lstat()) != stamp(current):
-        return "path changed after plan"
-    if stat.S_ISDIR(current.st_mode):
-        problem = _empty_directory_portable(path, current, manifest)
-        if problem:
-            return problem
-        if not _portable_identity(path, current):
-            return "directory-changed"
-        os.rmdir(path)
-    else:
-        manifest.links.unlink(path, current)
-    return None
-
-
 def _remove_fd(root: Path, relative: str, current: os.stat_result, manifest: CheckedTree) -> str | None:
     parent_fd, name = _open_parent_fd(root, relative)
+    target = root / relative
     try:
+        with pinned_directory(root) as project:
+            if (os.fstat(project).st_dev != current.st_dev
+                    or mounts.descriptor_mount(project) != mounts.descriptor_mount(parent_fd)):
+                return "foreign-mount"
+        if not _still_named(target.parent, parent_fd):
+            return "directory-changed"
         if stamp(os.stat(name, dir_fd=parent_fd, follow_symlinks=False)) != stamp(current):
             return "path changed after plan"
         if stat.S_ISDIR(current.st_mode):
@@ -767,10 +752,11 @@ def _remove_fd(root: Path, relative: str, current: os.stat_result, manifest: Che
                     return "path changed after plan"
                 if mounts.descriptor_mount(directory) != mounts.descriptor_mount(parent_fd):
                     return "foreign-mount"
-                problem = _empty_directory_fd(directory, manifest)
+                problem = _empty_directory_fd(directory, manifest, target=target)
                 if problem:
                     return problem
-            if not os.path.samestat(current, os.stat(name, dir_fd=parent_fd, follow_symlinks=False)):
+            if (not _still_named(target.parent, parent_fd)
+                    or not os.path.samestat(current, os.stat(name, dir_fd=parent_fd, follow_symlinks=False))):
                 return "directory-changed"
             os.rmdir(name, dir_fd=parent_fd)
         else:
@@ -795,7 +781,11 @@ def _remove(root: Path, item: dict[str, Any], updates: LinkUpdates | None = None
             return "symlink"
         if not stat.S_ISDIR(current.st_mode) and not stat.S_ISREG(current.st_mode):
             return "special-file"
-        if current.st_dev != path.parent.lstat().st_dev or safety._covered(str(path), sorted(mounts.snapshot())):
+        table = mounts.snapshot()
+        boundary = _mount_problem(root, path, table, sorted(table))
+        if boundary:
+            return boundary
+        if current.st_dev != path.parent.lstat().st_dev:
             return "foreign-mount"
         with closing(CheckedTree(updates)) as manifest:
             tool_cache = safety.is_tool_cache(path, item["disposition"])
@@ -809,7 +799,7 @@ def _remove(root: Path, item: dict[str, Any], updates: LinkUpdates | None = None
                 if problem:
                     return problem
             if not _HAS_DIR_FD:
-                return _remove_portable(path, current, manifest)
+                return "cleanup-backend-unsupported"
             return _remove_fd(root, relative, current, manifest)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
         return str(error) or "unreadable-content"
@@ -833,7 +823,7 @@ def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool =
             "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "root": str(root),
             "dry_run": False,
-            "status": "locked",
+            "status": "cleanup-backend-unsupported" if lock_error == "cleanup-backend-unsupported" else "locked",
             "passed": False,
             "error": lock_error,
             "planned": [], "removed": [], "failed": [], "skipped": [], "warnings": [],

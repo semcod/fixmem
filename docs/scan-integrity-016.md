@@ -276,11 +276,13 @@ include publication and show its cost. Staging and replacing rows adds
 write traffic even on an unchanged tree. The final transaction can exceed
 cooperative limits. Further work should reduce that cost.
 
-Linux tests force the portable fallback and replace a nested directory with
-a link while listing its children. The fallback rejects changed identities,
-reparse points and special files. It leaves concurrent additions for a new
-plan. Path-only checks still have a race between validation and deletion.
-Native macOS and Windows validation remains open.
+Subsequent FM-111 testing exposed a race in a moved parent during
+descriptor-relative removal. The updated checks compare the parent of
+each operation with its current name. A simulated platform without
+descriptor-relative removal can still plan but cannot apply. A Linux
+test also mounts a read-only fixture below a project in a private namespace.
+Even though both have the same device ID, the nested candidate stays
+protected. Native macOS and Windows validation remains open.
 
 ## Unknown write destinations
 

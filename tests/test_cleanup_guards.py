@@ -157,7 +157,7 @@ class CleanupGuardTests(unittest.TestCase):
         (self.root / "out").mkdir()
         self.declare(rule("out"))
 
-        def interrupted(descriptor, device):
+        def interrupted(descriptor, device, **kwargs):
             written = list((self.root / ".fixmem/receipts").glob("*.json"))
             self.assertEqual(json.loads(written[0].read_text())["status"], "started")
             raise KeyboardInterrupt

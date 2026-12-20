@@ -26,6 +26,7 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Exclude paths below bind mounts, recheck moved parent directories and refuse removal on systems with only path-based operations.
 - Share observed process use across classification and explanation, including open descendants and incomplete visibility.
 - Count source exclusions and parse errors, and detect an empty file replaced during a read.
 - Check pending directory membership before resuming the index and attach inotify watches through pinned directory descriptors.

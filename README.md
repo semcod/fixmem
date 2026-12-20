@@ -469,9 +469,13 @@ Read-only matching and measurement have path-based fallbacks. Where the
 system does not expose allocated blocks, fixmem reports logical bytes and
 credits zero bytes toward a free-space goal. Declaration updates, indexing
 and protected receipts require the corresponding directory descriptors or
-file locks. Removal uses descriptor-based `O_NOFOLLOW` traversal where
-available. Path-only checks cannot prevent every concurrent replacement.
-Use that fallback only with exclusive access to the project.
+file locks. Removal requires descriptor-relative traversal and deletion.
+Where these are unavailable the plan reports `applySupported: false`
+and apply fails with `cleanup-backend-unsupported`. On Linux a mount
+between the project root and a selected path blocks that selection, even
+on the same device. Keep other writers out of the selected trees while
+applying a plan. Rechecking directory identities reduces the window for
+concurrent replacements and cannot eliminate every filesystem race.
 
 The receipt under `.fixmem/receipts/` is written before the first removal and completed at the end, so an interrupted run leaves the list of planned paths. If the receipt cannot be persisted, cleanup fails closed with `status: receipt-failed` unless the operator explicitly passes `--allow-unreceipted`; an optional `FIXMEM_EMERGENCY_DIR` provides a fallback journal on another filesystem. A receipt reports `status` (`finished`, `finished-unreceipted`, `completed-with-errors`, `interrupted`, `receipt-failed`, `receipt-update-failed`, `plan-mismatch`, `locked`) and `passed`; cleanup exits non-zero when any removal fails or a plan does not match.
 

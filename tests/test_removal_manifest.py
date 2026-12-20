@@ -106,6 +106,10 @@ class RemovalManifestTests(unittest.TestCase):
                 item = storage.cleanup_plan(self.root)["candidates"][0]
                 with patch.object(os, "unlink", create):
                     self.assertIsNotNone(storage._remove(self.root, item))
+                if not native:
+                    self.assertTrue(self.leaf.exists())
+                    self.assertFalse(late.exists())
+                    continue
                 self.assertEqual(late.read_bytes(), b"keep")
                 self.assertFalse(self.leaf.exists())
                 late.unlink()
@@ -129,7 +133,8 @@ class RemovalManifestTests(unittest.TestCase):
                             yield row
 
                     with patch.object(CheckedTree, "children", replace):
-                        self.assertEqual(storage._remove(self.root, item), "directory-changed")
+                        reason = "directory-changed" if native else "cleanup-backend-unsupported"
+                        self.assertEqual(storage._remove(self.root, item), reason)
                     self.assertTrue(self.leaf.exists())
                     self.leaf.unlink()
                     self.leaf.write_text("before")

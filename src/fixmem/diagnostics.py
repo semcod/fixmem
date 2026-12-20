@@ -318,6 +318,8 @@ def explain_path(path: Path, *, inventory: Inventory | None = None,
         blocked.append(classification["reason"])
     if classification.get("kind") == "special":
         blocked.append("special-file")
+    if not storage._HAS_DIR_FD:
+        blocked.append("cleanup-backend-unsupported")
     if document:
         retention = cachefile.retention_reason(root, relative, include_manual=False)
         if retention:
