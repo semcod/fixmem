@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -68,7 +69,8 @@ class ObserveTests(unittest.TestCase):
 
     def test_cli_observe_and_exit_code(self):
         script = "from pathlib import Path; Path('.pytest_cache').mkdir()"
-        env = {"PYTHONPATH": str(ROOT / "src")}
+        env = {key: value for key, value in os.environ.items() if not key.startswith("FIXMEM_")}
+        env["PYTHONPATH"] = str(ROOT / "src")
         result = subprocess.run(
             [sys.executable, "-m", "fixmem", "observe", "--json", str(self.root), "--",
              sys.executable, "-c", script],
