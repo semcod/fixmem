@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
-    __version__, analysis, audit, cachefile, diagnostics, index, integrations,
+    __version__, analysis, audit, cachefile, correlation, diagnostics, index, integrations,
     memory, observe, optimize, regeneration, repro, storage, xdg,
 )
 from .budget import BudgetExceeded, ScanBudget
@@ -70,7 +70,15 @@ def _resource_options(parser: argparse.ArgumentParser) -> None:
                         help="Process storage reads and writes on Linux, e.g. 32MiB")
 
 
+def _evidence_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--evidence", action="append", type=Path, default=[], metavar="FILE",
+                        help="Attach an analyze, observe or repro JSON report for review (repeatable)")
+
+
 def _audit_options(parser: argparse.ArgumentParser) -> None:
+    _evidence_option(parser)
+    parser.add_argument("--analyze", action="store_true", help="Include static write evidence without running code")
+    parser.add_argument("--exclude-hidden", action="store_true", help="Skip unknown hidden directories")
     _resource_options(parser)
     parser.add_argument("--incremental", action="store_true", help="Update and read .fixmem/index.sqlite3")
     parser.add_argument("--resume", action="store_true", help="Resume a checkpointed inventory")
@@ -80,12 +88,14 @@ def _audit_options(parser: argparse.ArgumentParser) -> None:
 
 
 def _audit_report(root: Path, args: argparse.Namespace, inventory: Inventory | None = None) -> dict[str, Any]:
+    options = dict(inventory=inventory, analyze=args.analyze, include_hidden=not args.exclude_hidden,
+                   evidence_reports=correlation.read_reports(args.evidence))
     if not args.include_nested and _is_project_root(root, inventory=inventory):
-        return audit.audit_project(root, inventory=inventory)
+        return audit.audit_project(root, **options)
     report = audit.audit_workspace(root, max_depth=args.depth, recursive=args.recursive,
-                                   include_nested=args.include_nested, inventory=inventory)
+                                   include_nested=args.include_nested, **options)
     if report.get("schema") == "fixmem.workspace-cache-audit/v1" and not report["projectCount"]:
-        return audit.audit_project(root, inventory=inventory)
+        return audit.audit_project(root, **options)
     return report
 
 
@@ -123,6 +133,8 @@ def _incremental_audit(root: Path, args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_audit(args: argparse.Namespace) -> int:
     root = Path(args.path).resolve()
+    if args.write and (args.analyze or args.evidence or args.exclude_hidden):
+        raise ValueError("evidence and filtered audits are report-only, run --write separately on live data")
     if args.incremental or args.resume:
         if args.write:
             raise ValueError("incremental audit is report-only, run --write separately on live data")
@@ -256,7 +268,8 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
 
 
 def cmd_classify(args: argparse.Namespace) -> int:
-    results = [diagnostics.classify_path(Path(raw)) for raw in args.paths]
+    reports = correlation.read_reports(args.evidence)
+    results = [diagnostics.classify_path(Path(raw), evidence_reports=reports) for raw in args.paths]
     payload = {"schema": "fixmem.classification-report/v1", "results": results, "read_only": True}
     if args.json:
         _emit(payload, as_json=True)
@@ -267,7 +280,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
 
 
 def cmd_explain(args: argparse.Namespace) -> int:
-    payload = diagnostics.explain_path(Path(args.path))
+    payload = diagnostics.explain_path(Path(args.path), evidence_reports=correlation.read_reports(args.evidence))
     _emit(payload, as_json=args.json)
     return 0
 
@@ -372,7 +385,8 @@ def _observe_tokens(args: argparse.Namespace) -> tuple[Path, list[str], bool, in
 def cmd_observe(args: argparse.Namespace) -> int:
     path, command, as_json, max_files, timeout, max_seconds, max_memory_mb = _observe_tokens(args)
     report = observe.run_observe(path, command, max_files=max_files, timeout=timeout,
-                                 max_seconds=max_seconds, max_memory_mb=max_memory_mb)
+                                 max_seconds=max_seconds, max_memory_mb=max_memory_mb,
+                                 command_stdout=2 if as_json else None)
     if as_json:
         _emit(report, as_json=True)
     else:
@@ -638,11 +652,13 @@ def build_parser() -> argparse.ArgumentParser:
     classify = sub.add_parser("classify", help="Classify files and directories without changing them")
     classify.add_argument("paths", nargs="+")
     classify.add_argument("--json", action="store_true")
+    _evidence_option(classify)
     classify.set_defaults(func=cmd_classify)
 
     explain = sub.add_parser("explain", help="Explain declaration, classification and safety for a path")
     explain.add_argument("path")
     explain.add_argument("--json", action="store_true")
+    _evidence_option(explain)
     explain.set_defaults(func=cmd_explain)
 
     repro_cmd = sub.add_parser("repro", help="Check regeneration in a project copy using a trusted command")
@@ -808,7 +824,8 @@ def build_parser() -> argparse.ArgumentParser:
     cache_suggest.add_argument("--depth", type=int, default=4)
     cache_suggest.add_argument("--recursive", action="store_true")
     cache_suggest.add_argument("--json", action="store_true")
-    cache_suggest.set_defaults(func=cmd_audit, write=False)
+    _audit_options(cache_suggest)
+    cache_suggest.set_defaults(func=cmd_audit, write=False, include_nested=False)
 
     reconcile = cache_sub.add_parser("reconcile", help="Show or apply missing .cache entries")
     reconcile.add_argument("path", nargs="?", default=".")

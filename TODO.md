@@ -34,7 +34,8 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 
 ### Provenance and regeneration
 
-- [ ] Identify producers using filesystem events and static analysis of writes.
+- [x] Correlate likely producers from static writes, observed changes and verified rebuilds.
+- [ ] Attribute writes to specific processes when several writers are active.
 - [x] FM-012 uses measured command times from explicit, content-matched
       single-path reproduction reports with a labelled heuristic fallback.
 - [ ] Add OS-level isolation for untrusted builds and account for downloads,
@@ -59,8 +60,9 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
       each supported platform.
 - [x] FM-206 report unknown literal write destinations as evidence. Resolve
       simple Python assignments and Path expressions.
-- [ ] Resolve configuration and dynamic paths and correlate source locations
-      with discovery, observe and repro.
+- [x] Resolve simple dynamic paths and conditional environment defaults.
+      Correlate sources with discovery, observe and repro.
+- [ ] Model control flow, imported settings and nonliteral build configuration.
 - [x] Detect conflicting or redundant declarations and a .cache directory
       occupying the declaration path.
 - [x] FM-104–107 persist directory errors, stage generations and lock the database.

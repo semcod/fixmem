@@ -10,16 +10,23 @@ from pathlib import Path
 from statistics import median
 from typing import Any, Iterable
 
-from .fileio import regular_header
+from .fileio import pinned_directory, regular_header
 
 REPORT_LIMIT = 1024 * 1024
 
 
-def fingerprint(path: Path, *, dir_fd: int | None = None) -> str:
+def fingerprint(path: Path, *, dir_fd: int | None = None, max_bytes: int = 128 << 20,
+                max_entries: int = 100_000, check_budget=None) -> str:
     """Compare names, node types and bytes, excluding timestamps and ownership."""
     digest = hashlib.sha256()
 
     def visit(item: Path, parent: int | None, relative: Path) -> None:
+        nonlocal max_entries, max_bytes
+        if check_budget is not None:
+            check_budget(boundary=False)
+        max_entries -= 1
+        if max_entries < 0:
+            raise ValueError("fingerprint entry limit exceeded")
         before = os.stat(item, dir_fd=parent, follow_symlinks=False)
         name = os.fsencode(relative)
         digest.update(len(name).to_bytes(8, "big") + name)
@@ -29,11 +36,21 @@ def fingerprint(path: Path, *, dir_fd: int | None = None) -> str:
             try:
                 if not os.path.samestat(before, os.fstat(fd)):
                     raise ValueError("directory changed while reading")
-                for child in sorted(os.listdir(fd)):
+                names = []
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        if check_budget is not None:
+                            check_budget(boundary=False)
+                        if len(names) >= max_entries:
+                            raise ValueError("fingerprint entry limit exceeded")
+                        names.append(entry.name)
+                for child in sorted(names):
                     visit(Path(child), fd, relative / child)
             finally:
                 os.close(fd)
         elif stat.S_ISREG(before.st_mode):
+            if before.st_size > max_bytes:
+                raise ValueError("fingerprint byte limit exceeded")
             digest.update(b"F" + before.st_size.to_bytes(8, "big"))
             flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
             with os.fdopen(os.open(item, flags, dir_fd=parent), "rb") as stream:
@@ -41,6 +58,11 @@ def fingerprint(path: Path, *, dir_fd: int | None = None) -> str:
                 if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
                     raise ValueError("file changed while reading")
                 for block in iter(lambda: stream.read(128 * 1024), b""):
+                    if check_budget is not None:
+                        check_budget(boundary=False)
+                    max_bytes -= len(block)
+                    if max_bytes < 0:
+                        raise ValueError("fingerprint byte limit exceeded")
                     digest.update(block)
         else:
             raise ValueError("unsupported file type in reproduction target")
@@ -52,20 +74,36 @@ def fingerprint(path: Path, *, dir_fd: int | None = None) -> str:
     return digest.hexdigest()
 
 
-def read_report(path: Path) -> dict[str, Any]:
+def _object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        value[key] = item
+    return value
+
+
+def read_json_report(path: Path) -> dict[str, Any]:
     raw = regular_header(path, REPORT_LIMIT + 1)
     if not raw or len(raw) > REPORT_LIMIT:
-        raise ValueError(f"expected a nonempty regular repro report up to 1 MiB: {path}")
+        raise ValueError(f"expected a nonempty regular report up to 1 MiB: {path}")
     try:
-        report = json.loads(raw)
+        report = json.loads(raw, object_pairs_hook=_object)
     except (ValueError, RecursionError) as error:
-        raise ValueError(f"invalid repro JSON: {path}") from error
-    if not isinstance(report, dict) or report.get("schema") != "fixmem.reproduce/v1":
+        raise ValueError(f"invalid report JSON: {path}") from error
+    if not isinstance(report, dict):
+        raise ValueError(f"expected a JSON object: {path}")
+    return report
+
+
+def read_report(path: Path) -> dict[str, Any]:
+    report = read_json_report(path)
+    if report.get("schema") != "fixmem.reproduce/v1":
         raise ValueError(f"not a fixmem reproduction report: {path}")
     return report
 
 
-def _sample(report: dict[str, Any]) -> tuple[str, str, str, float] | None:
+def sample(report: dict[str, Any]) -> tuple[str, str, str, float] | None:
     if not isinstance(report, dict):
         return None
     paths = report.get("removePaths")
@@ -78,7 +116,9 @@ def _sample(report: dict[str, Any]) -> tuple[str, str, str, float] | None:
     # Reject durations outside the range of a signed 64-bit nanosecond clock.
     if (report.get("schema") != "fixmem.reproduce/v1" or not isinstance(root, str)
             or report.get("passed") is not True or report.get("timedOut") is not False
-            or report.get("exitCode") != 0 or report.get("error") is not None
+            or type(report.get("exitCode")) is not int or report["exitCode"] != 0
+            or report.get("error") is not None or report.get("isolation") != "bubblewrap"
+            or report.get("allRegenerated") is not True or report.get("projectReadOnly") is not True
             or report.get("contentVerified") is not True or not isinstance(digest, str)
             or report.get("removed") != [{"path": path, "removed": True}]
             or report.get("regenerated") != [{"path": path, "regenerated": True}]
@@ -87,17 +127,25 @@ def _sample(report: dict[str, Any]) -> tuple[str, str, str, float] | None:
     return root, path, digest, float(elapsed)
 
 
+def project_fingerprint(root: Path, relative: str, *, check_budget=None) -> str:
+    path = Path(relative)
+    if not path.parts or path.is_absolute() or ".." in path.parts or path.as_posix() != relative:
+        raise ValueError("invalid reproduction path")
+    with pinned_directory(root / path.parent) as parent:
+        return fingerprint(Path(path.name), dir_fd=parent, check_budget=check_budget)
+
+
 def apply_timings(candidates: list[dict[str, Any]], reports: Iterable[dict[str, Any]],
                   warnings: list[str]) -> None:
     """Update costs only after live cleanup checks have admitted each candidate."""
     samples: dict[tuple[str, str], list[tuple[str, float]]] = {}
     rejected = 0
     for report in reports:
-        sample = _sample(report)
-        if sample is None:
+        measurement = sample(report)
+        if measurement is None:
             rejected += 1
             continue
-        root, path, digest, elapsed = sample
+        root, path, digest, elapsed = measurement
         samples.setdefault((root, path), []).append((digest, elapsed))
     for item in candidates:
         item["regenerationCostSource"] = "heuristic"
@@ -105,7 +153,7 @@ def apply_timings(candidates: list[dict[str, Any]], reports: Iterable[dict[str, 
         if not timings:
             continue
         try:
-            current = fingerprint(Path(item["absolutePath"]))
+            current = project_fingerprint(Path(item["projectRoot"]), item["path"])
         except (OSError, ValueError, RecursionError):
             rejected += len(timings)
             continue

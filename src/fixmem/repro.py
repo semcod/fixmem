@@ -29,10 +29,10 @@ def _safe_relative(value: str) -> PurePosixPath:
     return path
 
 
-def _digest(fd, path):
+def _digest(fd, path, max_bytes, max_entries):
     try:
         with pinned_directory(path.parent, fd) as parent:
-            return fingerprint(Path(path.name), dir_fd=parent)
+            return fingerprint(Path(path.name), dir_fd=parent, max_bytes=max_bytes, max_entries=max_entries)
     except FileNotFoundError:
         return None
 
@@ -77,7 +77,14 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
     root = Path(root).absolute()
     if not command or not remove_paths:
         raise ValueError("repro requires --remove PATH and a command after --")
+    if max_copy_bytes < 0 or max_entries < 1:
+        raise ValueError("invalid repro byte or entry limit")
     checked = [_safe_relative(item) for item in remove_paths]
+    if len(checked) > 1024:
+        raise ValueError("repro output limit exceeded")
+    targets = set(checked)
+    if len(targets) != len(checked) or any(set(item.parents) & targets for item in targets):
+        raise ValueError("duplicate or overlapping reproduction targets")
     base = Path(sandbox_root).expanduser().absolute() if sandbox_root else root / ".fixmem"
     if base.is_relative_to(root) and not base.is_relative_to(root / ".fixmem"):
         raise ValueError("sandbox root inside the project must be under .fixmem/")
@@ -91,13 +98,13 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
                     pass
             except FileNotFoundError:
                 pass
-            originals = [_digest(project, path) for path in checked]
+            originals = [_digest(project, path, max_copy_bytes, max_entries) for path in checked]
             _copy(project, work, set(checked), [max_copy_bytes, max_entries])
         result = run()
         outputs = []
         for path in checked:
             try:
-                outputs.append(_digest(work, path))
+                outputs.append(_digest(work, path, max_copy_bytes, max_entries))
             except (ValueError, OSError):
                 outputs.append(None)
         if keep_sandbox:

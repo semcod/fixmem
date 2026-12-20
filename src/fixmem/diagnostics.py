@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import audit, cachefile, compose, provenance, safety, storage, storage_rules, xdg
+from . import audit, cachefile, compose, correlation, provenance, safety, storage, storage_rules, xdg
 from .inventory import Inventory
 
 PROJECT_MARKERS = (
@@ -38,17 +38,13 @@ def find_project_root(path: Path) -> Path:
     path = Path(path).resolve()
     start = path if path.is_dir() else path.parent
     for ancestor in (start, *start.parents):
-        if ((ancestor / ".cache").is_file() or (ancestor / ".cache").is_symlink()
-                or (ancestor / ".git").exists()
-                or any((ancestor / name).is_file() for name in compose.FILES)):
-            return ancestor
-    for ancestor in (start, *start.parents):
         if _has_project_marker(ancestor):
             return ancestor
     return start
 
 
-def classify_path(path: Path, *, inventory: Inventory | None = None) -> dict[str, Any]:
+def classify_path(path: Path, *, inventory: Inventory | None = None,
+                  evidence_reports: correlation.Reports = ()) -> dict[str, Any]:
     path = Path(path).absolute()
     if any(part.is_symlink() for part in reversed(path.parents)):
         return {"schema": "fixmem.classification/v1", "path": str(path), "exists": None,
@@ -85,7 +81,9 @@ def classify_path(path: Path, *, inventory: Inventory | None = None) -> dict[str
                 "classification": "protected", "cleanup": "never", "reason": protection,
                 "evidence": [{"source": ".cache" if protection == retention else "compose", "reason": protection}],
                 "regenerable": False, "regenerationVerified": False, "automatic_delete": False}
-    hints = provenance.producers(root).get(path.relative_to(root).as_posix(), [])
+    hints = provenance.producers(root).get(relative, [])
+    related = correlation.correlate(root, evidence_reports, only=relative, inventory=inventory)
+    outputs = related.paths.get(relative, ())
     state = provenance.git_states([path]).get(path, "unknown")
     source = None
     if path.name in audit.KNOWN_DIRS or path.name in audit.KNOWN_FILES or path.name.endswith((".pyc", ".pyo", ".egg-info")):
@@ -126,9 +124,18 @@ def classify_path(path: Path, *, inventory: Inventory | None = None) -> dict[str
         if xdg_info and xdg_info["xdgKind"] == "cache" and result["classification"] == "unknown":
             result = {"kind": "directory", **xdg_info}
         result.update({"schema": "fixmem.classification/v1", "path": str(path), "exists": True})
-        result.update(provenance.describe(path, hints, state, source))
+        result.update(provenance.describe(path, hints, state, source, outputs))
+        result.update(automatic_delete=False, evidenceSummary=related.summary())
+        if result["regenerationVerified"]:
+            result.update(regenerable=True, reviewRequired=True,
+                          reason="Current contents match a supplied isolated reproduction report")
+            if result["classification"] == "unknown":
+                result.update(classification="generated", cleanup="never")
+        elif outputs and result["classification"] == "unknown":
+            result["reason"] = "Possible producer identified, regeneration unverified"
         if state in {"tracked", "unverified"} or result["category"] == "evidence":
-            result.update(classification="protected", regenerable=False, cleanup="never", reviewRequired=True)
+            result.update(classification="protected", regenerable=False, cleanup="never", reviewRequired=True,
+                          reason="Git status or evidence retention requires protection")
         usage = inventory.measure(path) if inventory is not None else None
         if usage is not None:
             result["inventoryGeneration"] = inventory.generation
@@ -144,7 +151,8 @@ def classify_path(path: Path, *, inventory: Inventory | None = None) -> dict[str
         "age_days": age_days,
     }
     decision = storage_rules.decide_file(row)
-    evidence = provenance.describe(path, hints, state, source)
+    evidence = provenance.describe(path, hints, state, source, outputs)
+    evidence["evidenceSummary"] = related.summary()
     if state in {"tracked", "unverified"} or evidence["category"] == "evidence":
         decision.update(decision="protected", rule_id="TRACKED_OR_EVIDENCE",
                         reasons=["Git status or evidence retention requires protection"],
@@ -158,7 +166,9 @@ def classify_path(path: Path, *, inventory: Inventory | None = None) -> dict[str
         "classification": decision["decision"],
         "rule_id": decision["rule_id"],
         "process_visibility": row["process_visibility"], "age_days": age_days,
-        "regenerable": decision["rule_id"] in {"CACHE_REVIEW", "GENERATED_OUTPUT"},
+        "regenerable": decision["decision"] != "protected" and (
+            evidence["regenerationVerified"] or decision["rule_id"] in {"CACHE_REVIEW", "GENERATED_OUTPUT"}),
+        "cleanup": "never", "reviewRequired": True,
         "reasons": decision["reasons"],
         "next_step": decision["next_step"],
         "automatic_delete": False,
@@ -167,9 +177,10 @@ def classify_path(path: Path, *, inventory: Inventory | None = None) -> dict[str
     }
 
 
-def explain_path(path: Path) -> dict[str, Any]:
+def explain_path(path: Path, *, inventory: Inventory | None = None,
+                 evidence_reports: correlation.Reports = ()) -> dict[str, Any]:
     target = Path(path).absolute()
-    classification = classify_path(target)
+    classification = classify_path(target, inventory=inventory, evidence_reports=evidence_reports)
     if classification.get("reason") == "symlink-ancestor":
         return {"schema": "fixmem.path-explanation/v1", "path": str(target),
                 "projectRoot": None, "relativePath": None, "cacheFile": None, "declared": False,
@@ -189,7 +200,7 @@ def explain_path(path: Path) -> dict[str, Any]:
     cache_file = root / ".cache"
     validation = cachefile.validate_path(root)
     document = cachefile.load_cache(root) if validation["passed"] else None
-    matches = cachefile.match_entries(root, document) if document else []
+    matches = cachefile.match_entries(root, document, inventory=inventory) if document else []
     matches = [item for item in matches if audit.valid_match(root, item)]
     matching = [item["entry"] for item in matches if item["path"] == relative]
     coverage = audit.declaration_coverage(
@@ -198,7 +209,7 @@ def explain_path(path: Path) -> dict[str, Any]:
     )
     discovered = []
     try:
-        for candidate in audit.discover_cache_candidates(root):
+        for candidate in audit.discover_cache_candidates(root, inventory=inventory, evidence_reports=evidence_reports):
             candidate_path = candidate["path"]
             if (candidate_path == relative or relative.startswith(candidate_path.rstrip("/") + "/")
                     or candidate_path.startswith(relative.rstrip("/") + "/")):
@@ -233,7 +244,11 @@ def explain_path(path: Path) -> dict[str, Any]:
                 blocked.append(disk)
         except OSError:
             blocked.append("disk-image-unverified")
-    usage = storage.measure_path(target) if not target.is_symlink() and target.exists() else None
+    usage = None
+    if not target.is_symlink() and target.exists():
+        usage = inventory.measure(target) if inventory is not None else None
+        if usage is None:
+            usage = storage.measure_path(target)
     if classification.get("reason") in {"compose-bind", "compose-unverified", "retained-declaration",
                                          "invalid-declaration"}:
         blocked.append(classification["reason"])

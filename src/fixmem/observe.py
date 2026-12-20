@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import audit
+from . import audit, correlation
 
 OBSERVE_SKIP = {".git", ".hg", ".svn", ".fixmem", ".subactor", ".worktrees"}
 DEFAULT_MAX_FILES = 200_000
@@ -180,7 +180,7 @@ def classify_created(created: list[str], after: dict[str, Any], root: Path) -> l
 
 def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_MAX_FILES,
                 timeout: float | None = None, max_seconds: float | None = None,
-                max_memory_mb: float | None = None) -> dict[str, Any]:
+                max_memory_mb: float | None = None, command_stdout=None) -> dict[str, Any]:
     root = Path(root).resolve()
     if not command:
         raise ValueError("observe requires a command after --")
@@ -198,7 +198,8 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
         error: str | None = None
         returncode: int | None = None
         try:
-            completed = subprocess.run(list(command), cwd=root, timeout=timeout, check=False)
+            completed = subprocess.run(list(command), cwd=root, timeout=timeout, check=False,
+                                       stdout=command_stdout)
             returncode = completed.returncode
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -240,6 +241,7 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
         "incremental": after["incremental"],
         "filesystemEvents": after["filesystemEvents"],
         "watchFallback": after["watchFallback"],
+        **correlation.observation_stamps(root, created, modified),
         "created": created,
         "modified": modified,
         "deleted": deleted,

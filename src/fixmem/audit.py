@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from . import cachefile, compose, provenance, storage
+from . import cachefile, compose, correlation, provenance, storage
 from .fileio import regular_header
 from .inventory import Inventory
 from .profiles import KNOWN_DIRS, KNOWN_FILES, SPECIAL_PATHS
@@ -47,11 +47,19 @@ def _configured(relative: str, kind: str) -> dict[str, Any]:
 
 
 def discover_cache_candidates(root: Path, *, include_hidden: bool = True,
-                              inventory: Inventory | None = None) -> list[dict[str, Any]]:
-    """Walk a project tree and return high-confidence cache candidates."""
+                              inventory: Inventory | None = None,
+                              evidence_reports: correlation.Reports = ()) -> list[dict[str, Any]]:
+    """Walk a project and attach current evidence without approving removal."""
     root = Path(root).resolve()
+    related = correlation.correlate(root, evidence_reports, inventory=inventory)
+    return _discover(root, include_hidden, inventory, related)
+
+
+def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
+              related: correlation.Correlation) -> list[dict[str, Any]]:
     hints = provenance.producers(root)
     candidates: list[dict[str, Any]] = []
+    ancestors = {parent.as_posix() for name in related.paths for parent in Path(name).parents}
     tree = inventory.walk(root) if inventory is not None else os.walk(root, followlinks=False)
     for current, dirs, files in tree:
         current_path = Path(current)
@@ -63,10 +71,10 @@ def discover_cache_candidates(root: Path, *, include_hidden: bool = True,
                 continue
             relative = (Path(rel_dir) / name).as_posix() if rel_dir != "." else name
             if name in SKIP_DIRS:
-                if name == "work":
-                    # Suggest work/* only when no more specific declared pattern exists.
+                if name == "work" and relative not in ancestors and relative not in related.paths:
+                    # Prefer direct output evidence over a generic workspace glob.
                     candidates.append({
-                        "path": relative, "suggestedPattern": "work/*", "kind": "directory",
+                        "path": relative, "suggestedPattern": f"{relative}/*", "kind": "directory",
                         "disposition": "temporary", "cleanup": "manual",
                         "reason": "Build workspace directory may contain disposable data; inspect before cleanup",
                         "confidence": "low",
@@ -149,11 +157,28 @@ def discover_cache_candidates(root: Path, *, include_hidden: bool = True,
         if any(parent.as_posix() in unique for parent in Path(item["path"]).parents):
             continue
         unique[item["path"]] = item
+    for name in sorted(related.paths):
+        if name in unique:
+            continue
+        if not include_hidden and any(part.startswith(".") for part in Path(name).parts):
+            continue
+        if name in ancestors and all(row["source"] == "observe" for row in related.paths[name]):
+            continue  # Creating an enclosing directory does not establish a producer for the tree.
+        if any(parent.as_posix() in unique and not unique[parent.as_posix()].get("evidenceOnly")
+               for parent in Path(name).parents):
+            continue
+        unique[name] = {
+            "path": name, "suggestedPattern": name, "kind": related.kinds[name],
+            "disposition": "evidence", "cleanup": "never", "confidence": "low",
+            "source": "output-evidence", "evidenceOnly": True,
+            "reason": "Output mentioned by a supplied report. Retain until explicitly reviewed.",
+        }
     states = provenance.git_states([root / name for name in unique])
     for name, item in unique.items():
         path = root / name
-        source = None if item.get("source") == "manifest" else item.get("source", "profile")
-        item.update(provenance.describe(path, hints.get(name, []), states.get(path, "unknown"), source))
+        source = None if item.get("source") in {"manifest", "output-evidence"} else item.get("source", "profile")
+        item.update(provenance.describe(path, hints.get(name, []), states.get(path, "unknown"),
+                                        source, related.paths.get(name, ())))
         if item["category"] == "evidence":
             item.update(disposition="evidence", cleanup="never")
     return list(unique.values())
@@ -204,6 +229,8 @@ def review_reason(candidate: dict[str, Any]) -> str | None:
     path = str(candidate.get("path", ""))
     pattern = str(candidate.get("suggestedPattern", ""))
     name = Path(path).name
+    if candidate.get("evidenceOnly"):
+        return "Producer evidence alone does not authorize a declaration or cleanup"
     if candidate.get("gitStatus") == "unverified":
         return "Git status could not be verified"
     if candidate.get("gitStatus") == "tracked":
@@ -276,8 +303,14 @@ def _check_matches(root: Path, document: dict[str, Any], inventory: Inventory | 
 
 
 def audit_project(root: Path, *, include_hidden: bool = True,
-                  inventory: Inventory | None = None) -> dict[str, Any]:
+                  inventory: Inventory | None = None, evidence_reports: correlation.Reports = (),
+                  analyze: bool = False) -> dict[str, Any]:
     root = Path(root).resolve()
+    if analyze:
+        from .analysis import analyze_project
+        analysis = analyze_project(root, inventory=inventory)
+        evidence_reports = (*evidence_reports, analysis)
+    related = correlation.correlate(root, evidence_reports, inventory=inventory)
     path = root / ".cache"
     cache_status = cachefile.validate_path(root)
     document = None
@@ -293,7 +326,7 @@ def audit_project(root: Path, *, include_hidden: bool = True,
         inventory.check_budget()
     mounts = compose.inspect(root)
     discovered = []
-    for candidate in discover_cache_candidates(root, include_hidden=include_hidden, inventory=inventory):
+    for candidate in _discover(root, include_hidden, inventory, related):
         if inventory is not None:
             inventory.check_budget(boundary=False)
         candidate = dict(candidate)
@@ -306,6 +339,8 @@ def audit_project(root: Path, *, include_hidden: bool = True,
             "cleanup": candidate["cleanup"],
             "reason": candidate["reason"],
         }
+        if candidate.get("evidenceOnly"):
+            candidate["suggestedEntry"] = None
         protection = mounts.reason(root / candidate["path"])
         if protection:
             candidate["protection"] = protection
@@ -348,6 +383,9 @@ def audit_project(root: Path, *, include_hidden: bool = True,
             "valid": cache_status["passed"], "findings": cache_status.get("findings", []),
         },
         "compose": mounts.report(root),
+        "evidenceSummary": related.summary(),
+        **({"analysis": {name: analysis[name] for name in
+                         ("complete", "errors", "filesScanned", "stoppedReason", "summary")}} if analyze else {}),
         "declaredPatterns": patterns,
         "declarationChecks": checks,
         "declarationIssues": issues,
@@ -385,6 +423,8 @@ def _suggestions_locked(root: Path, project: str | None, include_review: bool) -
     skipped_review = []
     seen: set[str] = set()
     for item in report["undeclared"]:
+        if item.get("evidenceOnly"):
+            continue
         entry = dict(item["suggestedEntry"])
         if entry["pattern"] in seen:
             continue
@@ -421,13 +461,19 @@ def _suggestions_locked(root: Path, project: str | None, include_review: bool) -
 
 def audit_workspace(root: Path, *, max_depth: int = 4, recursive: bool = False,
                     include_nested: bool = False, include_hidden: bool = True,
-                    inventory: Inventory | None = None) -> dict[str, Any]:
+                    inventory: Inventory | None = None, evidence_reports: correlation.Reports = (),
+                    analyze: bool = False) -> dict[str, Any]:
     root = Path(root).resolve()
+
+    def inspect(project):
+        return audit_project(project, include_hidden=include_hidden, inventory=inventory,
+                             evidence_reports=evidence_reports, analyze=analyze)
+
     if not include_nested and ((root / ".cache").is_file() or (root / ".cache").is_symlink()):
-        return audit_project(root, include_hidden=include_hidden, inventory=inventory)
+        return inspect(root)
     projects = storage.discover_projects(root, max_depth=max_depth, require_cache=not recursive,
                                          include_nested=include_nested, inventory=inventory)
-    results = [audit_project(project, include_hidden=include_hidden, inventory=inventory) for project in projects]
+    results = [inspect(project) for project in projects]
     return {
         "schema": "fixmem.workspace-cache-audit/v1",
         "root": str(root),

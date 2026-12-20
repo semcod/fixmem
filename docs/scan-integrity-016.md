@@ -301,3 +301,36 @@ the full-disk emergency path, linked receipt directories and repeated receipt
 writes in the same second. Declaration and receipt writes pin the parent
 directory, retry short writes and replace only after a successful file sync.
 An unreadable process descriptor makes process visibility incomplete.
+
+## Correlated output evidence
+
+The CLI accepts explicit JSON reports. A project can also run static analysis
+in the current audit. An indexed audit uses the same generation for source
+directory listings. Reading the source and hashing a reproduction target
+still requires live access. Evidence remains scoped to the exact project root.
+
+- Static writes carry a source digest, operation, file and line. Deletion
+  calls are excluded from producer evidence. Literal environment defaults
+  are labelled as conditional. Complex control flow and runtime configuration
+  can change the destination.
+- A successful, complete observation supplies a bounded list of identities.
+  The join rechecks device, inode, ctime, size and type. Changes to a parent
+  directory alone do not attribute its children to the command. Other processes
+  may have written during the same interval. Earlier reports without identities
+  cannot establish a current observation.
+- Single-output reports must record a successful Bubblewrap run. Fixmem
+  reopens the current output under pinned directories and compares the tree
+  digest. Input sources, toolchain availability and future network access can
+  still change. The report is an operator assertion about a past execution.
+  The importer does not authenticate it.
+- Output identity sampling covers up to 4,096 created or modified paths.
+  The join checks up to 4,096 source and observation rows per project and
+  reports discarded evidence in evidenceSummary. The default content check
+  visits at most 100,000 nodes and 128 MiB of file contents per target.
+  Unverified or stale reports cannot enable deletion or change a declaration.
+
+The regression scenario builds runtime/custom-index, observes its creation,
+verifies its bytes in isolation and changes its contents. The same saved
+reproduction report then fails verification. Additional cases include
+a second project with the same relative output, stale source text,
+protected paths, malformed reports and a program that prints to stdout.

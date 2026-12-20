@@ -127,12 +127,16 @@ def git_states(paths: list[Path]) -> dict[Path, str]:
 
 
 def describe(path: Path, hints: list[dict[str, str]], state: str,
-             source: str | None = None) -> dict[str, Any]:
+             source: str | None = None, output_evidence=()) -> dict[str, Any]:
     evidence = list(hints)
     if source:
         evidence.append({"source": source, "category": profiles.category(path.name)})
     category = evidence[0]["category"] if evidence else "unknown"
     if any(item["category"] == "evidence" for item in evidence):
         category = "evidence"
+    verified = any(row["source"] == "repro" for row in output_evidence)
+    if verified and category == "unknown":
+        category = "generated"
+    evidence.extend(output_evidence)
     return {"profileVersion": profiles.PROFILE_VERSION, "category": category,
-            "gitStatus": state, "evidence": evidence, "regenerationVerified": False}
+            "gitStatus": state, "evidence": evidence, "regenerationVerified": verified}
