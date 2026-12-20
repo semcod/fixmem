@@ -1,0 +1,54 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from fixmem import safety, storage  # noqa: E402
+
+
+class WorkspaceSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        for name in ("one", "two", "three"):
+            project = self.root / name
+            job = project / "work" / "job"
+            job.mkdir(parents=True)
+            (job / "result.json").write_text('{"passed": true}')
+            (project / ".cache").write_text(json.dumps({
+                "schema": "wellmanifest.cache/v1",
+                "entries": [{
+                    "pattern": "work/job", "kind": "directory", "disposition": "temporary",
+                    "cleanup": "after-success", "reason": "test",
+                }],
+            }) + "\n")
+
+    def test_workspace_plan_takes_one_process_snapshot(self):
+        with mock.patch.object(safety, "open_paths", return_value=(set(), 0)) as opened:
+            plan = storage.cleanup_workspace_plan(self.root)
+        self.assertEqual(opened.call_count, 1)
+        self.assertEqual(plan["projectCount"], 3)
+        self.assertTrue(plan["passed"])
+
+    def test_workspace_apply_takes_one_process_snapshot(self):
+        with mock.patch.object(safety, "open_paths", return_value=(set(), 0)) as opened:
+            receipt = storage.apply_workspace_cleanup(self.root, confirmed=True)
+        self.assertEqual(opened.call_count, 1)
+        self.assertTrue(receipt["passed"])
+        self.assertEqual(receipt["removed"], 3)
+        for name in ("one", "two", "three"):
+            self.assertFalse((self.root / name / "work" / "job").exists())
+
+    def test_workspace_plan_shares_git_index(self):
+        (self.root / ".git").mkdir()
+        with mock.patch.object(safety, "open_paths", return_value=(set(), 0)), \
+                mock.patch.object(safety, "git_tracked_paths", return_value=set()) as tracked:
+            plan = storage.cleanup_workspace_plan(self.root)
+        self.assertEqual(plan["projectCount"], 3)
+        self.assertEqual(tracked.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

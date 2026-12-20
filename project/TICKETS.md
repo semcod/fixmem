@@ -19,3 +19,4 @@ Ticket storage is local file-based for the initial scaffold.
 | ticket-014 | application | IN_PROGRESS | Usable optimize for a normal user |
 | ticket-013 | application | IN_PROGRESS | Incremental SQLite inventory index |
 | ticket-015 | application | IN_PROGRESS | Index checkpoint, resume and scan time budget |
+| ticket-017 | application | IN_PROGRESS | Shared process snapshot and Git index across workspace plans |
