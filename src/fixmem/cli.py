@@ -159,7 +159,10 @@ def cmd_audit(args: argparse.Namespace, *, inventory: Inventory | None = None) -
         report = _audit_report(root, args, inventory)
     if args.write:
         if report.get("schema") == "fixmem.workspace-cache-audit/v1":
-            written = [audit.write_cache_suggestions(Path(item["root"]), include_review=getattr(args, "include_review", False)) for item in report.get("projects", [])]
+            projects = [Path(item["root"]) for item in report["projects"]]
+            boundaries = frozenset(projects)
+            written = [audit.write_cache_suggestions(project, include_review=args.include_review,
+                                                      nested_roots=boundaries) for project in projects]
         else:
             written = [audit.write_cache_suggestions(root, project=args.project, include_review=getattr(args, "include_review", False))]
         report = {"audit": report, "written": written, "read_only": False}
@@ -241,13 +244,14 @@ def cmd_cache_validate(args: argparse.Namespace) -> int:
 
 def cmd_cache_reconcile(args: argparse.Namespace) -> int:
     root = Path(args.path).resolve()
-    projects = [root] if _is_project_root(root) else storage.discover_projects(
-        root, max_depth=args.depth, require_cache=not args.recursive
+    projects = [root] if not args.include_nested and _is_project_root(root) else storage.discover_projects(
+        root, max_depth=args.depth, require_cache=not args.recursive, include_nested=args.include_nested
     )
+    boundaries = frozenset(projects)
     reports = []
     changed = 0
     for project in projects:
-        report = audit.audit_project(project)
+        report = audit.audit_project(project, nested_roots=boundaries)
         entry = {
             "root": str(project),
             "missingCacheFile": not report["cacheFile"]["exists"],
@@ -263,7 +267,8 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
                 print("refusing --apply without --yes")
                 return 2
             if entry["undeclared"]:
-                entry["written"] = audit.write_cache_suggestions(project, include_review=args.include_review)
+                entry["written"] = audit.write_cache_suggestions(project, include_review=args.include_review,
+                                                                nested_roots=boundaries)
                 changed += int(entry["written"]["added"] > 0)
         reports.append(entry)
     payload = {
@@ -879,6 +884,8 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile.add_argument("path", nargs="?", default=".")
     reconcile.add_argument("--depth", type=int, default=4)
     reconcile.add_argument("--recursive", action="store_true")
+    reconcile.add_argument("--include-nested", action="store_true",
+                           help="Use separate declarations for nested projects")
     mode = reconcile.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=False)
     mode.add_argument("--apply", action="store_true")

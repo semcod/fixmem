@@ -128,7 +128,7 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
             found.append(current)
             if not include_nested:
                 return found
-        elif is_git and depth and require_cache:
+        elif is_git and depth and require_cache and not include_nested:
             return []
         elif is_git and (depth or not require_cache):
             if not require_cache:

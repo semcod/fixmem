@@ -300,6 +300,10 @@ override an evidence, durable or protected ancestor. A retained child also
 prevents cleanup of its parent. A directory named `.cache` is reported as
 a conflict and preserved, even with `--force`. Repeating a merge with no
 changes preserves the declaration file and its modification time.
+Use `--recursive --include-nested` on `audit` or `cache reconcile` to
+keep each subproject's suggestions in its own declaration. The preview
+and the live recheck under the write lock use the same project boundaries,
+including projects identified only by their manifest.
 
 When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projects with a regular `.cache` (up to `--depth`, default 4) and process all of them together. Workspace cleanup planning takes one process/open-file snapshot and shares one Git index across all projects instead of repeating the work per project. Each project writes its own receipt under `.fixmem/receipts/`; matched directories are removed recursively with their contents, while symlinks, durable/protected/evidence entries and non-matching files are never touched.
 

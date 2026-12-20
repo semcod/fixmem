@@ -273,9 +273,10 @@ def _check_matches(root: Path, document: dict[str, Any], inventory: Inventory | 
 
 def audit_project(root: Path, *, include_hidden: bool = True,
                   inventory: Inventory | None = None, evidence_reports: correlation.Reports = (),
-                  analyze: bool = False, profile_rules: profiles.Rules = ()) -> dict[str, Any]:
+                  analyze: bool = False, profile_rules: profiles.Rules = (),
+                  nested_roots: frozenset[Path] = frozenset()) -> dict[str, Any]:
     report = _project_findings(Path(root).resolve(), include_hidden, inventory, evidence_reports, analyze,
-                               profile_rules)
+                               profile_rules, nested_roots)
     _measure_undeclared([report], inventory)
     return report
 
@@ -390,14 +391,16 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
 
 
 def write_cache_suggestions(root: Path, *, project: str | None = None,
-                             include_review: bool = False) -> dict[str, Any]:
+                             include_review: bool = False,
+                             nested_roots: frozenset[Path] = frozenset()) -> dict[str, Any]:
     root = Path(root).resolve()
     with cachefile.declaration_lock(root):
-        return _suggestions_locked(root, project, include_review)
+        return _suggestions_locked(root, project, include_review, nested_roots)
 
 
-def _suggestions_locked(root: Path, project: str | None, include_review: bool) -> dict[str, Any]:
-    report = audit_project(root)
+def _suggestions_locked(root: Path, project: str | None, include_review: bool,
+                        nested_roots: frozenset[Path]) -> dict[str, Any]:
+    report = audit_project(root, nested_roots=nested_roots)
     if report["cacheFile"]["directoryConflict"]:
         raise cachefile.DeclarationDirectory(f"directory occupies declaration path: {root / '.cache'}")
     entries = []
