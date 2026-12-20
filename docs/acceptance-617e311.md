@@ -35,3 +35,13 @@ a precondition for starting. A late I/O error or an uncooperative writer may
 interrupt work after successful operations. The receipt and progress file
 show that boundary. No rollback or instantaneous filesystem snapshot is
 implied. The operator should quiesce other writers.
+
+## P1. Identification and declarations
+
+| ID | Status | What the test establishes |
+| --- | --- | --- |
+| FM-201 | Pass | `test_reconcile_acceptance` checks root, recursive and top-level wildcards, narrower nested rules, suffixes and escaped characters. Top-level recursive variants were missing. |
+| FM-202 | Pass | The `runtime/indexes/search/*` fixture reports partial coverage of the directory, none for sibling vectors and full for the search result. Audit agrees with explain. |
+| FM-203 | Pass | `test_scan_integrity`, `test_nested_writes` and `test_accounting` exercise a declared parent, nested roots, explicit depth, shared hardlinks and non-duplicated totals. |
+| FM-204 | Pass | `test_diagnostic_sources` checks the elapsed time since an mtime set 30 days ago. Future timestamps clamp to zero. |
+| FM-205 | Pass | `test_scan_integrity`, `test_observe` and `test_reconcile_acceptance` check a signature at byte zero, an invalid prefix and a linked marker via both marker and directory detection. |

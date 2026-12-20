@@ -1,0 +1,162 @@
+"""Reviewed declaration diffs and no-clobber checks using disposable projects."""
+
+import hashlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from fixmem import audit, cachefile, cli, diagnostics, observe
+
+
+def rule(pattern):
+    return {"pattern": pattern, "kind": "any", "disposition": "generated",
+            "cleanup": "manual", "reason": "explicit operator review"}
+
+
+class ReconcileAcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        (self.root / "pyproject.toml").write_text("[tool.fixture]\n")
+        self.declaration = self.root / ".cache"
+        self.edited = (json.dumps({"schema": cachefile.SCHEMA, "entries": [rule("operator")]}) + "\n").encode()
+
+    def reconcile(self, *args, status=0):
+        with redirect_stdout(io.StringIO()) as output:
+            result = cli.main(["cache", "reconcile", str(self.root), *args, "--json"])
+        self.assertEqual(result, status, output.getvalue())
+        return json.loads(output.getvalue())
+
+    def test_wildcard_boundaries(self):
+        broad = {"*", "**", "**/*", "*/*", "runtime/*", "runtime/**", "out/?*", "tmp/**/*"}
+        specific = {"runtime/indexes/*", "runtime/indexes", "runtime/*.idx", "**/__pycache__",
+                    "out/[*]", "**/*.pyc", "literal[?]"}
+        self.assertEqual({row["pattern"] for row in audit.dangerous_rules(
+            [rule(p) for p in broad | specific])}, broad)
+
+    def test_descendant_rule_does_not_hide_unrelated_data(self):
+        folder = self.root / "runtime/indexes"
+        (folder / "search").mkdir(parents=True)
+        (folder / "search/docs").touch()
+        (folder / "vectors").touch()
+        (folder / "CACHEDIR.TAG").write_bytes(audit.CACHEDIR_TAG_SIGNATURE + b"\n")
+        cachefile.write_cache(self.root, [rule("runtime/indexes/search/*")])
+        report = audit.audit_project(self.root)
+        candidate, = [row for row in report["undeclared"] if row["path"] == "runtime/indexes"]
+        self.assertEqual(candidate["coverage"], "partial")
+        self.assertFalse(candidate["safeToWrite"])
+        self.assertEqual(diagnostics.explain_path(folder)["coverage"], "partial")
+        self.assertEqual(diagnostics.explain_path(folder / "vectors")["coverage"], "none")
+        self.assertEqual(diagnostics.explain_path(folder / "search/docs")["coverage"], "full")
+
+    def test_symlink_tag_is_never_an_observation(self):
+        data = self.root / "valid-signature"
+        data.write_bytes(audit.CACHEDIR_TAG_SIGNATURE)
+        folder = self.root / "other"
+        folder.mkdir()
+        (folder / "CACHEDIR.TAG").symlink_to(data)
+        self.assertFalse(audit.has_cachedir_tag(folder))
+        self.assertIsNone(observe._candidate("other/CACHEDIR.TAG", "file", self.root))
+        self.assertIsNone(observe._candidate("other", "directory", self.root))
+
+    def test_preview_hash_and_diff_are_exact_and_idempotent(self):
+        cachefile.write_cache(self.root, [rule("handwritten")])
+        (self.root / ".pytest_cache").mkdir()
+        (self.root / "build").mkdir()
+        (self.root / "unknown").write_text("protected")
+        expected = hashlib.sha256(self.declaration.read_bytes()).hexdigest()
+        preview = self.reconcile()
+        project, = preview["projects"]
+        self.assertEqual(project["baseSha256"], expected)
+        self.assertEqual(project["unmatchedPatterns"], ["handwritten"])
+        self.assertEqual([row["pattern"] for row in project["diff"]["added"]], [".pytest_cache"])
+        result = self.reconcile("--apply", "--yes", "--expect-plan", preview["planId"])
+        self.assertEqual(result["projects"][0]["written"]["diff"], project["diff"])
+        self.assertEqual(cachefile.load_cache(self.root)["entries"][0], rule("handwritten"))
+        self.assertEqual((self.root / "unknown").read_text(), "protected")
+        self.assertEqual(self.reconcile()["projects"][0]["diff"], {"added": [], "removed": []})
+        before = self.declaration.stat()
+        self.assertEqual(self.reconcile("--apply", "--yes")["changedProjects"], 0)
+        self.assertEqual(before, self.declaration.stat())
+
+    def test_changed_manifest_or_flags_reject_preview(self):
+        (self.root / "__pycache__").mkdir()
+        preview = self.reconcile()
+        for change in (["--include-review"], []):
+            if not change:
+                self.declaration.write_bytes(self.edited)
+            with self.subTest(change=change):
+                failed = self.reconcile("--apply", "--yes", "--expect-plan", preview["planId"], *change, status=1)
+                self.assertIn("plan", failed["error"])
+        self.assertEqual(self.declaration.read_bytes(), self.edited)
+
+    def test_exact_overlap_keeps_manual_rules_and_lists_exclusive_matches(self):
+        (self.root / "runtime").mkdir()
+        for path in ("runtime/a", "runtime/b"):
+            (self.root / path).touch()
+        manual = [rule("runtime/*"), rule("runtime/a")]
+        cachefile.write_cache(self.root, manual)
+        project, = self.reconcile()["projects"]
+        first, second = project["declarationChecks"]
+        self.assertEqual(first["exclusiveMatches"], 1)
+        self.assertEqual(first["exclusiveExamples"], ["runtime/b"])
+        self.assertEqual(second["exclusiveMatches"], 0)
+        self.assertEqual(project["declarationIssues"][0]["type"], "redundant")
+        self.assertFalse(project["diff"]["removed"])
+        self.assertEqual(cachefile.load_cache(self.root)["entries"], manual)
+
+    def test_edit_during_locked_audit_fails_without_overwriting(self):
+        cachefile.write_cache(self.root, [])
+        (self.root / "__pycache__").mkdir()
+        original = audit.audit_project
+
+        def edit(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.declaration.write_bytes(self.edited)
+            return result
+
+        with patch.object(audit, "audit_project", side_effect=edit), self.assertRaisesRegex(ValueError, "changed"):
+            audit.write_cache_suggestions(self.root)
+        self.assertEqual(self.declaration.read_bytes(), self.edited)
+
+    def test_editor_wins_while_temporary_file_is_synced(self):
+        (self.root / "__pycache__").mkdir()
+        sync = os.fsync
+
+        def edit(fd):
+            sync(fd)
+            if not getattr(edit, "done", False):
+                edit.done = True
+                self.declaration.write_bytes(self.edited)
+
+        for existing in (True, False):
+            with self.subTest(existing=existing):
+                if existing:
+                    cachefile.write_cache(self.root, [])
+                else:
+                    self.declaration.unlink()
+                edit.done = False
+                with patch.object(os, "fsync", side_effect=edit), self.assertRaisesRegex(ValueError, "changed"):
+                    audit.write_cache_suggestions(self.root)
+                self.assertEqual(self.declaration.read_bytes(), self.edited)
+                self.assertFalse(list(self.root.glob(".fixmem-*")))
+
+    def test_directory_conflict_is_reported_even_without_suggestions(self):
+        self.declaration.mkdir()
+        data = self.declaration / "operator-data"
+        data.write_text("protected")
+        for args in ([], ["--apply", "--yes"]):
+            result = self.reconcile(*args, status=1)
+            project, = result["projects"]
+            self.assertTrue(project["cacheFile"]["directoryConflict"])
+            self.assertEqual(project["diff"]["added"], [])
+            self.assertEqual(result["changedProjects"], 0)
+            self.assertEqual(data.read_text(), "protected")

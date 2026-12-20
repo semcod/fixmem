@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import patterns
-from .fileio import atomic_write, checked_path, linked, open_regular, pinned_directory
+from .fileio import UNCHECKED, atomic_write, checked_path, file_revision, linked, open_regular, pinned_directory
 from .inventory import Inventory
 
 SCHEMA = "wellmanifest.cache/v1"
@@ -294,22 +294,28 @@ def declaration_lock(root: Path):
 
 
 def write_cache(root: Path, entries: Iterable[dict[str, Any]], *, project: str | None = None,
-                merge: bool = False, force: bool = False) -> dict[str, Any]:
+                merge: bool = False, force: bool = False, expected_sha256=UNCHECKED) -> dict[str, Any]:
     root = checked_path(root, allow_missing=True)
     with declaration_lock(root):
-        return _write_locked(root, entries, project=project, merge=merge, force=force)
+        return _write_locked(root, entries, project=project, merge=merge, force=force,
+                             expected_sha256=expected_sha256)
 
 
 def _write_locked(root: Path, entries: Iterable[dict[str, Any]], *, project: str | None = None,
-                  merge: bool = False, force: bool = False) -> dict[str, Any]:
+                  merge: bool = False, force: bool = False, expected_sha256=UNCHECKED) -> dict[str, Any]:
     path = root / ".cache"
     _check_file(path)
     existing = None
     new_entries = list(entries)
-    if path.exists() and not force:
+    revision = file_revision(path)
+    if expected_sha256 is not UNCHECKED and expected_sha256 != revision:
+        raise ValueError(f"declaration changed after preview: {path}")
+    if revision is not None and not force:
         if not merge:
             raise FileExistsError(f".cache already exists: {path}; use --merge or --force")
-        existing = load_cache(root)
+        existing, loaded = load_snapshot(root)
+        if loaded != revision:
+            raise ValueError(f"declaration changed during merge: {path}")
         merged = {entry["pattern"]: entry for entry in existing["entries"]}
         for entry in new_entries:
             merged[entry["pattern"]] = entry
@@ -324,7 +330,8 @@ def _write_locked(root: Path, entries: Iterable[dict[str, Any]], *, project: str
         raise ValueError("; ".join(f"{item['code']} {item['path']}: {item['message']}" for item in findings))
     if document == existing:
         return document
-    atomic_write(path, json.dumps(document, indent=2, ensure_ascii=False) + "\n", mode=0o644)
+    atomic_write(path, json.dumps(document, indent=2, ensure_ascii=False) + "\n", mode=0o644,
+                 expected_sha256=revision)
     return document
 
 

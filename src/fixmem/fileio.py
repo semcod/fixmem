@@ -1,5 +1,6 @@
 """Bounded local reads for discovery and diagnostics."""
 
+import hashlib
 import os
 import secrets
 import stat
@@ -204,7 +205,22 @@ def walk_live(root: Path, *, onerror: Callable[[OSError], None] | None = None, i
             entries.close()
 
 
-def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
+def file_revision(path: Path, *, dir_fd=None) -> str | None:
+    """Hash a regular file in bounded chunks, distinguishing an absent file."""
+    try:
+        with open_regular(path, dir_fd=dir_fd) as source:
+            digest = hashlib.sha256()
+            for block in iter(lambda: source.read(65536), b""):
+                digest.update(block)
+            return digest.hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+UNCHECKED = object()
+
+
+def atomic_write(path: Path, text: str, mode: int = 0o600, *, expected_sha256=UNCHECKED) -> None:
     """Replace a declaration or receipt relative to the verified parent directory."""
     with pinned_directory(path.absolute().parent, create=True) as parent:
         temporary = ".fixmem-" + secrets.token_hex(12)
@@ -222,7 +238,19 @@ def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+            if expected_sha256 is None:
+                # link cannot overwrite a concurrent creator. Both names refer to
+                # the complete, synced file until the private name is unlinked.
+                try:
+                    os.link(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                except FileExistsError as error:
+                    raise ValueError(f"declaration changed during creation: {path}") from error
+                os.unlink(temporary, dir_fd=parent)
+            else:
+                if (expected_sha256 is not UNCHECKED
+                        and expected_sha256 != file_revision(Path(path.name), dir_fd=parent)):
+                    raise ValueError(f"declaration changed during write: {path}")
+                os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
         except BaseException:
             try:
                 os.unlink(temporary, dir_fd=parent)

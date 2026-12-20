@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import accounting, cachefile, compose, correlation, profiles, provenance, safety, storage
-from .fileio import checked_path, linked as is_linked, regular_header, walk_live
+from .fileio import UNCHECKED, checked_path, linked as is_linked, regular_header, walk_live
 from .patterns import grouped, has_literal_parent, matches, related as related_path, suggestion, unrestricted
 from .inventory import Inventory
 from .profiles import KNOWN_DIRS as KNOWN_DIRS, KNOWN_FILES as KNOWN_FILES, SPECIAL_PATHS as SPECIAL_PATHS
@@ -207,7 +207,7 @@ def dangerous_rules(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if reason is None:
             if unrestricted(pattern):
                 reason = "Unrestricted wildcard can match source, secrets and protected data"
-            elif pattern.endswith("/*") and pattern.count("/") == 1:
+            elif "/" in pattern and unrestricted(pattern.partition("/")[2]):
                 reason = "Top-level wildcard treats every child as disposable"
         if reason:
             findings.append({
@@ -273,7 +273,8 @@ def _check_matches(root: Path, document: dict[str, Any], inventory: Inventory | 
     """Stream valid matches. Only candidate coverage and bounded examples survive the walk."""
     rules = {entry["pattern"]: entry for entry in document["entries"]}
     patterns = list(rules)
-    checks = {name: {"pattern": name, "matches": 0, "invalid": [], "invalidCount": 0} for name in rules}
+    checks = {name: {"pattern": name, "matches": 0, "invalid": [], "invalidCount": 0,
+                     "exclusiveMatches": 0, "exclusiveExamples": []} for name in rules}
     hits: set[str] = set()
     prefixes = {parent.as_posix() for name in candidates for parent in Path(name).parents}
     relevant = candidates | prefixes
@@ -318,15 +319,20 @@ def _check_matches(root: Path, document: dict[str, Any], inventory: Inventory | 
                 _sample(check["invalid"], relative, 64)
             else:
                 names.add(name)
-        if not names or (not candidates and len(rules) == 1):
+        if not names:
             continue
         if relative in relevant:
             hits.add(relative)
-        enclosing, above = ancestors(relative.rpartition("/")[0])
+        enclosing, above = (ancestors(relative.rpartition("/")[0])
+                            if candidates or len(rules) > 1 else (set(), []))
         for name in names:
+            others = (enclosing | names) - {name}
+            if not others:
+                checks[name]["exclusiveMatches"] += 1
+                _sample(checks[name]["exclusiveExamples"], relative, 3)
             for candidate in above:
                 descendants.setdefault(candidate, set()).add((rules[name]["disposition"], rules[name]["cleanup"]))
-            for other in (enclosing | names) - {name}:
+            for other in others:
                 pair = overlaps.setdefault((name, other), {"count": 0, "examples": []})
                 pair["count"] += 1
                 _sample(pair["examples"], relative, 3)
@@ -381,6 +387,7 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
     path = root / ".cache"
     cache_status = cachefile.validate_path(root)
     document = None
+    revision = None
     patterns: list[str] = []
     checks = []
     issues = []
@@ -388,7 +395,7 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
     descendants = {}
     candidates = _discover(root, include_hidden, inventory, related, profile_rules, nested_roots)
     if cache_status["passed"]:
-        document = cachefile.load_cache(root)
+        document, revision = cachefile.load_snapshot(root)
         patterns = [entry["pattern"] for entry in document["entries"]]
         declared_paths, descendants, checks, issues = _check_matches(
             root, document, inventory, {candidate["path"] for candidate in candidates}
@@ -458,6 +465,7 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
         "complete": not analyze or analysis["complete"],
         "cacheFile": {
             "path": str(path), "exists": path.exists() or path.is_symlink(),
+            "sha256": revision,
             "directoryConflict": not path.is_symlink() and path.is_dir(),
             "valid": cache_status["passed"], "findings": cache_status.get("findings", []),
         },
@@ -489,19 +497,41 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
 
 def write_cache_suggestions(root: Path, *, project: str | None = None,
                              include_review: bool = False,
-                             nested_roots: frozenset[Path] = frozenset()) -> dict[str, Any]:
+                             nested_roots: frozenset[Path] = frozenset(),
+                             expected_sha256=UNCHECKED, expected_diff=None) -> dict[str, Any]:
     root = checked_path(root, allow_missing=True)
     with cachefile.declaration_lock(root):
-        return _suggestions_locked(root, project, include_review, nested_roots)
+        report = audit_project(root, nested_roots=nested_roots)
+        state = report["cacheFile"]
+        if state["directoryConflict"]:
+            raise cachefile.DeclarationDirectory(f"directory occupies declaration path: {root / '.cache'}")
+        if state["exists"] and not state["valid"]:
+            raise ValueError("existing .cache is invalid, fix it before merging suggestions")
+        if expected_sha256 is not UNCHECKED and expected_sha256 != state["sha256"]:
+            raise ValueError(f"declaration changed after preview: {root / '.cache'}")
+        preview = preview_suggestions(report, include_review=include_review)
+        if expected_diff is not None and expected_diff != preview["diff"]:
+            raise ValueError(f"suggestions changed after preview: {root}")
+        entries = preview["diff"]["added"]
+        document = cachefile._write_locked(root, entries, project=project, merge=state["valid"],
+                                            expected_sha256=state["sha256"])
+        return {
+            "schema": "fixmem.cache-write/v1", "root": str(root), "file": str(root / ".cache"),
+            "added": len(entries), "entries": len(document["entries"]), "addedEntries": entries,
+            **preview,
+        }
 
 
-def _suggestions_locked(root: Path, project: str | None, include_review: bool,
-                        nested_roots: frozenset[Path]) -> dict[str, Any]:
-    report = audit_project(root, nested_roots=nested_roots)
-    if report["cacheFile"]["directoryConflict"]:
-        raise cachefile.DeclarationDirectory(f"directory occupies declaration path: {root / '.cache'}")
+def preview_suggestions(report: dict[str, Any], *, include_review: bool = False) -> dict[str, Any]:
+    """Use the same eligibility checks for a read-only diff and a locked update."""
+    root = Path(report["root"])
+    state = report["cacheFile"]
     entries = []
     skipped_review = []
+    preview = {"baseSha256": state["sha256"], "diff": {"added": entries, "removed": []},
+               "skippedReview": skipped_review}
+    if state["exists"] and not state["valid"]:
+        return preview
     seen: set[str] = set()
     for item in report["undeclared"]:
         if item.get("evidenceOnly"):
@@ -527,28 +557,7 @@ def _suggestions_locked(root: Path, project: str | None, include_review: bool,
                 continue
         seen.add(entry["pattern"])
         entries.append(entry)
-    existing = None
-    if (root / ".cache").exists() or (root / ".cache").is_symlink():
-        if not report["cacheFile"]["valid"]:
-            raise ValueError("existing .cache is invalid; fix it before merging suggestions")
-    if report["cacheFile"]["valid"]:
-        existing = cachefile.load_cache(root)
-    before = [dict(entry) for entry in existing["entries"]] if existing else []
-    if existing is not None:
-        document = cachefile._write_locked(root, entries, project=project or existing.get("project"), merge=True)
-    else:
-        document = cachefile._write_locked(root, entries, project=project)
-    added = [entry for entry in document["entries"] if entry not in before]
-    return {
-        "schema": "fixmem.cache-write/v1",
-        "root": str(root),
-        "file": str(root / ".cache"),
-        "added": len(added),
-        "entries": len(document["entries"]),
-        "addedEntries": added,
-        "skippedReview": skipped_review,
-        "diff": {"added": added, "removed": []},
-    }
+    return preview
 
 
 def audit_workspace(root: Path, *, max_depth: int = 4, recursive: bool = False,

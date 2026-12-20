@@ -183,10 +183,13 @@ def cmd_audit(args: argparse.Namespace, *, inventory: Inventory | None = None) -
         if report.get("schema") == "fixmem.workspace-cache-audit/v1":
             projects = [Path(item["root"]) for item in report["projects"]]
             boundaries = frozenset(projects)
-            written = [audit.write_cache_suggestions(project, include_review=args.include_review,
-                                                      nested_roots=boundaries) for project in projects]
+            written = [audit.write_cache_suggestions(Path(item["root"]), include_review=args.include_review,
+                                                      nested_roots=boundaries,
+                                                      expected_sha256=item["cacheFile"]["sha256"])
+                       for item in report["projects"]]
         else:
-            written = [audit.write_cache_suggestions(root, project=args.project, include_review=getattr(args, "include_review", False))]
+            written = [audit.write_cache_suggestions(root, project=args.project, include_review=args.include_review,
+                                                      expected_sha256=report["cacheFile"]["sha256"])]
         report = {"audit": report, "written": written, "read_only": False}
     _emit(report, as_json=args.json)
     return 0 if report.get("complete", True) else 1
@@ -270,16 +273,28 @@ def cmd_cache_validate(args: argparse.Namespace) -> int:
 
 def cmd_cache_reconcile(args: argparse.Namespace) -> int:
     root = checked_path(args.path)
+    if args.apply and not args.yes:
+        return _failure(args, "refusing --apply without --yes", 2)
     projects = [root] if not args.include_nested and _is_project_root(root) else storage.discover_projects(
         root, max_depth=args.depth, require_cache=not args.recursive, include_nested=args.include_nested
     )
+    if not projects and (root / ".cache").is_dir():
+        projects = [root]
     boundaries = frozenset(projects)
     reports = []
     changed = 0
+    valid = True
     for project in projects:
         report = audit.audit_project(project, nested_roots=boundaries)
+        if report["cacheFile"]["exists"] and not report["cacheFile"]["valid"]:
+            valid = False
         entry = {
             "root": str(project),
+            "cacheFile": report["cacheFile"],
+            "declarationChecks": report["declarationChecks"],
+            "declarationIssues": report["declarationIssues"],
+            "unmatchedPatterns": report["unmatchedPatterns"],
+            **audit.preview_suggestions(report, include_review=args.include_review),
             "missingCacheFile": not report["cacheFile"]["exists"],
             "undeclared": [item["suggestedEntry"] for item in report["undeclared"] if item["suggestedEntry"]],
             "reviewRequired": [
@@ -288,23 +303,30 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
             ],
             "dangerousRules": report.get("dangerousRules", []),
         }
-        if args.apply:
-            if not args.yes:
-                return _failure(args, "refusing --apply without --yes", 2)
-            if entry["undeclared"]:
-                entry["written"] = audit.write_cache_suggestions(project, include_review=args.include_review,
-                                                                nested_roots=boundaries)
-                changed += int(entry["written"]["added"] > 0)
         reports.append(entry)
+    plan_id = storage._plan_hash({
+        "root": str(root), "includeReview": args.include_review,
+        "projects": [{key: entry[key] for key in ("root", "baseSha256", "diff")} for entry in reports],
+    })
+    if args.expect_plan is not None and args.expect_plan != plan_id:
+        return _failure(args, "reconcile plan changed after preview")
+    if args.apply and valid:
+        for project, entry in zip(projects, reports):
+            if entry["diff"]["added"]:
+                entry["written"] = audit.write_cache_suggestions(
+                    project, include_review=args.include_review, nested_roots=boundaries,
+                    expected_sha256=entry["baseSha256"], expected_diff=entry["diff"])
+                changed += 1
     payload = {
         "schema": "fixmem.cache-reconcile/v1",
         "root": str(root),
+        "planId": plan_id, "passed": valid,
         "dry_run": not args.apply,
         "projects": reports,
         "changedProjects": changed,
     }
     _emit(payload, as_json=args.json)
-    return 0
+    return 0 if valid else 1
 
 
 def cmd_classify(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
@@ -932,6 +954,8 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", action="store_true", default=False)
     mode.add_argument("--apply", action="store_true")
     reconcile.add_argument("--yes", action="store_true")
+    reconcile.add_argument("--expect-plan", metavar="PLAN_ID",
+                           help="Require the exact previewed declaration hashes and proposed changes")
     reconcile.add_argument("--include-review", action="store_true")
     reconcile.add_argument("--json", action="store_true")
     reconcile.set_defaults(func=cmd_cache_reconcile)

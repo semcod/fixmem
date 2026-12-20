@@ -64,8 +64,20 @@ fixmem cache verify PATH --recursive        # structural + semantic validation
 
 `audit --write` and `cache reconcile --apply --yes` add only safe cache
 suggestions by default. Review-required suggestions such as `build`, `dist`,
-`node_modules`, `target` and `work/*` require `--include-review`. Reconcile
-output includes an added-entry diff.
+`node_modules`, `target` and `work/*` require `--include-review`. Review
+`fixmem cache reconcile PATH --json` for the exact proposed diff, the SHA-256
+of each declaration, unused or overlapping rules and up to three examples
+of paths matched exclusively by each rule. These counts describe coverage.
+They cannot establish whether a file has another copy.
+
+Use `cache reconcile PATH --apply --yes --expect-plan PLAN_ID` to require
+the reviewed diff and hashes. Reconcile never drops manual rules. Writers
+lock the project and recheck the original bytes just before replacement.
+Creation refuses to overwrite an existing name. Editors ignoring advisory
+locks can still race the final comparison and rename. Avoid simultaneous
+manual edits. A directory occupying `.cache` produces
+`CACHE-DIRECTORY-CONFLICT` and stays intact. The current standard provides
+only the repository-root `.cache` location.
 
 Discovered filenames are literal. A directory named `unit[1]` becomes
 `unit[[]1]` in a suggested pattern, so it cannot match `unit1`. Only
