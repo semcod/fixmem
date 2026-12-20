@@ -12,6 +12,7 @@ from typing import Any, Iterator
 
 from .budget import BudgetExceeded, ScanBudget, report_limits
 from .fileio import PINNED_READS, checked_path, open_regular, pinned_directory
+from .index_state import check_sidecars, regular_state
 
 SCHEMA_VERSION = "7"
 
@@ -277,6 +278,8 @@ def open_inventory(report: dict[str, Any], *, budget: ScanBudget | None = None) 
 @contextmanager
 def _reader(report: dict[str, Any], budget: ScanBudget | None, *, immutable: bool) -> Iterator[Inventory]:
     path, root, generation = _binding(report)
+    if not immutable:
+        check_sidecars(path, regular_state(path))
     uri = path.as_uri() + "?mode=ro" + ("&immutable=1" if immutable else "")
     db = sqlite3.connect(uri, uri=True)
     try:

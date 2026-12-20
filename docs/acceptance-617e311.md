@@ -87,6 +87,20 @@ lost visibility, a newly tracked file, a bind, a different payload and
 a changed producer input all resulted in zero removals. The single
 snapshot used by a preview cannot suppress this check.
 
+The FM-107 control also placed unrelated regular files next to a valid
+database, one at a time. Previously an ordinary scan lost all three test
+files. Scan, reset and the Python reader now reject them before SQLite
+can change them. The probe checks the [SQLite WAL header](https://www.sqlite.org/fileformat2.html#walformat)
+and [shared memory layout](https://www.sqlite.org/walformat.html).
+It runs in a separate process to preserve [POSIX locks held by readers](https://www.sqlite.org/howtocorrupt.html)
+as described in section 2.2.
+A second process was unable to truncate the WAL until the older reader
+closed. Both a new and an established inventory resumed after SIGKILL.
+The header check recognizes common SQLite formats. It does not authenticate
+files from another machine or exclude a malicious writer with access to
+the state directory. Unexpected rollback journals, damaged headers and
+unsupported variants require inspection. Preserve all files on refusal.
+
 ## P1. Identification and declarations
 
 | ID | Status | What the test establishes |

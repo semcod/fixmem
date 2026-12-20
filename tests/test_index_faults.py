@@ -81,9 +81,14 @@ class IndexFaults(unittest.TestCase):
         self.assertEqual(done["rootEntries"], 252)
         self.assertEqual(self.published()[1], 252)
 
+    def test_first_generation_resumes_after_writer_death_before_first_checkpoint_to_main(self):
+        self._crash_and_resume(None)
+
     def test_second_writer_is_refused_and_process_death_releases_the_lock(self):
         self.scan()
-        old = self.published()
+        self._crash_and_resume(self.published())
+
+    def _crash_and_resume(self, old):
         (self.child / "second").touch()
         script = """
 import sys
@@ -110,10 +115,12 @@ index.build_index(Path(sys.argv[1]), db_path=Path(sys.argv[2]), reset=True)
                 generation = int(process.stdout.readline())
                 with self.assertRaisesRegex(ValueError, "writer already active"):
                     self.scan(reset=True)
-                self.assertEqual(self.published(), old)
+                if old is not None:
+                    self.assertEqual(self.published(), old)
             finally:
                 process.kill()
                 process.wait(timeout=10)
+        self.assertGreater(Path(str(self.db) + "-wal").stat().st_size, 32)
         resumed = self.scan(resume=True)
         self.assertTrue(resumed["resumed"] and resumed["complete"])
         self.assertEqual(resumed["generation"], generation)

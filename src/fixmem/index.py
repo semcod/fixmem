@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from . import index_store, observe, profiles
 from .budget import ScanBudget
 from .fileio import checked_path, pinned_directory
+from .index_state import check_sidecars, regular_state as _regular_state
 from .inventory import directory_signature, directory_stamp
 from .mounts import identity as _mount_id, snapshot as _mount_ids
 
@@ -36,25 +37,12 @@ def _writer(path: Path):
             yield connection
 
 
-def _regular_state(path: Path) -> os.stat_result | None:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise ValueError(f"unsafe index file: {path}")
-    return info
-
-
 def _preflight(path: Path, *, manage_ignore: bool) -> os.stat_result | None:
     info = _regular_state(path)
     if manage_ignore:
         _regular_state(path.parent / ".gitignore")
-    sidecars = [_regular_state(Path(str(path) + suffix)) for suffix in ("-wal", "-shm", "-journal")]
-    if not info or not info.st_size:
-        if any(sidecars):
-            raise ValueError("orphaned index sidecars")
-    elif not any(sidecars):
+    recovery = check_sidecars(path, info)
+    if info and info.st_size and not recovery:
         # An immutable probe changes neither the header nor a foreign database's
         # directory. A live WAL must instead be checked through the normal reader.
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
@@ -109,6 +97,7 @@ def _connect(path: Path, *, manage_ignore: bool) -> sqlite3.Connection:
         current = _regular_state(path)
         if current is None or not os.path.samestat(current, before):
             raise ValueError("index changed while opening")
+        check_sidecars(path, current)
         index_store.initialize(connection, allow_empty=not before.st_size)
         if manage_ignore:
             ignore = path.parent / ".gitignore"

@@ -300,6 +300,12 @@ A failed scan or interrupted `--reset` keeps the last published rows and
 root stamp. An older report cannot be reused while a newer scan is pending.
 Interrupted scans with an older checkpoint format can restart traversal.
 Use a private index directory with no other writers.
+If an unfamiliar `-wal`, `-shm` or `-journal` file accompanies a database,
+fixmem refuses to open it for recovery. Keep the database and neighboring
+files together for inspection. You can scan into a fresh private `--db`
+location without discarding the old state. During normal WAL recovery a
+short isolated Python process checks the headers and closes its own file
+descriptors. The caller retains its SQLite reader locks.
 
 ### Local technology profiles
 

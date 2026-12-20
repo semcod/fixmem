@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from fixmem import index, index_store
-from fixmem.inventory import directory_stamp, open_snapshot
+from fixmem.inventory import directory_stamp, open_inventory, open_snapshot
 
 
 class IndexOwnershipTests(unittest.TestCase):
@@ -73,6 +74,70 @@ class IndexOwnershipTests(unittest.TestCase):
                 self.assertFalse(self.db.exists())
                 self.assertEqual(special.read_text(), "unrelated")
                 special.unlink()
+
+    def test_unrelated_regular_sidecars_beside_a_valid_index_are_untouched(self):
+        for action in ("scan", "reset", "reader"):
+            for suffix in ("-wal", "-journal", "-shm"):
+                with self.subTest(action=action, suffix=suffix):
+                    folder = self.top / (action + suffix)
+                    database = folder / "data.sqlite"
+                    report = index.build_index(self.root, db_path=database)
+                    sidecar = Path(str(database) + suffix)
+                    self.assertFalse(sidecar.exists())
+                    sidecar.write_bytes(b"unrelated user data")
+                    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+                    with self.assertRaisesRegex(ValueError, "sidecar"):
+                        if action == "reader":
+                            with open_inventory(report):
+                                pass
+                        else:
+                            index.build_index(self.root, db_path=database, reset=action == "reset")
+                    self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, before)
+
+    def test_size_alone_is_not_a_wal_identity(self):
+        index.build_index(self.root, db_path=self.db)
+        wal = Path(str(self.db) + "-wal")
+        shm = Path(str(self.db) + "-shm")
+        shm.write_bytes(b"s" * 32768)
+        for header in (b"w" * 32, b""):
+            with self.subTest(length=len(header)):
+                wal.write_bytes(header)
+                with self.assertRaisesRegex(ValueError, "sidecar"):
+                    index.build_index(self.root, db_path=self.db)
+                self.assertEqual(wal.read_bytes(), header)
+                self.assertEqual(shm.read_bytes(), b"s" * 32768)
+
+    def test_header_checks_preserve_live_reader_locks_against_another_process(self):
+        baseline = index.build_index(self.root, db_path=self.db)
+        checkpoint = [
+            sys.executable, "-ISB", "-c",
+            "import sys,sqlite3; db=sqlite3.connect(sys.argv[1],timeout=0); "
+            "print(db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]); db.close()",
+            str(self.db),
+        ]
+        with open_inventory(baseline) as reader:
+            (self.root / "later").touch()
+            updated = index.build_index(self.root, db_path=self.db)
+            self.assertEqual(updated["rootEntries"], 2)
+            self.assertEqual(subprocess.check_output(checkpoint, timeout=10).strip(), b"1")
+            self.assertEqual(reader.connection.execute("SELECT path FROM entries").fetchall(), [("source",)])
+        self.assertEqual(subprocess.check_output(checkpoint, timeout=10).strip(), b"0")
+
+    def test_late_sidecar_before_initialization_preserves_the_file(self):
+        index.build_index(self.root, db_path=self.db)
+        wal = Path(str(self.db) + "-wal")
+        connect = sqlite3.connect
+
+        def intervene(filename, **kwargs):
+            db = connect(filename, **kwargs)
+            if "?mode=rw" in filename:
+                wal.write_bytes(b"keep")
+            return db
+
+        with patch.object(index.sqlite3, "connect", side_effect=intervene), self.assertRaisesRegex(
+                ValueError, "sidecar"):
+            index.build_index(self.root, db_path=self.db)
+        self.assertEqual(wal.read_bytes(), b"keep")
 
     def test_index_may_not_scan_itself_or_use_reserved_state_files(self):
         for relative in ("cache.db", "custom/data.db", ".fixmem/.gitignore", ".fixmem/cleanup.lock", ".cache"):

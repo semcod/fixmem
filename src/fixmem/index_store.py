@@ -9,9 +9,8 @@ from __future__ import annotations
 
 import sqlite3
 
+from .index_state import APPLICATION_ID
 from .inventory import SCHEMA_VERSION
-
-APPLICATION_ID = 0x464D454D  # FMEM
 
 # Keep the original column order and names in the public read-only view.
 _COLUMNS = ("path", "kind", "size", "mtime_ns", "dev", "ino", "updated_at",
