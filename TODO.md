@@ -47,3 +47,21 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 - [ ] Align events with wellmanifest/logs, apply hostguard budgets and
       integrate Planfile/Koru with the adapters and reporting tasks above.
 - [ ] Verify end-to-end workflows and published package contents before release.
+
+### Follow-up audit of 617e311
+
+- [x] FM-101/103 compare all original and regenerated targets through pinned
+      directories and reject linked ancestors.
+- [x] FM-102/305 isolate trusted commands with Bubblewrap, cap copies and
+      output buffers and enforce a command deadline.
+- [ ] Verify aggregate cgroup limits and process-tree cleanup under load
+      before considering untrusted commands. Review portable cleanup on
+      each supported platform.
+- [ ] FM-206 resolve unknown output names, actual write arguments, variables
+      and configuration. Correlate analysis with discovery, observe and repro.
+- [ ] Detect conflicting or redundant declarations and a .cache directory
+      occupying the declaration path.
+- [ ] FM-301 repeat the million-entry benchmark after generation changes.
+      Check mount-specific planning and incremental filesystem events.
+- [ ] FM-401 negotiate versions with installed adapters and run distribution
+      and offline E2E checks across Linux, macOS and Windows.

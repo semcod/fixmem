@@ -88,16 +88,25 @@ fixmem repro ./project --remove .pytest_cache --json -- python rebuild.py > repr
 fixmem optimize ./project --target-free 30GiB --repro-report repro.json --dry-run --json
 ```
 
-`repro` copies the project, excludes VCS and fixmem state, symlinks and special
-files, and removes the requested paths only inside the copy. The command runs
-with the user's normal permissions, network access and environment. It can
-still access absolute paths outside the copy. Use --sandbox-root to choose
-the copy location and --keep-sandbox to retain it for inspection.
+`repro` requires non-root Linux, Bubblewrap with user namespaces and
+/usr/bin/python3. Missing isolation stops execution. The worker sees read-only
+/usr, a fresh environment, an isolated network and PID namespace, a 256 MiB
+private project filesystem and 16 MiB temporary directory. The running Python
+interpreter path and `python` map to /usr/bin/python3. The report names the
+actual executable. Use only trusted commands and projects. Ordinary project
+files can contain secrets. Per-process limits (512 MiB address space, 30 CPU
+seconds) are not aggregate limits across children. The default command
+timeout is 60 seconds. Each output stream retains its last 4000 bytes.
 
-`passed` reports a successful command and reappearance of the requested paths.
-For a single path, `contentVerified` also requires actual removal in the copy
-and a match of names, file types and bytes. This check excludes timestamps,
-ownership and permissions. Command timing excludes copying and comparison.
+The copy omits the requested paths, VCS and fixmem state, common credentials,
+links and special files. Copy and optional export each default to 128 MiB
+and 100000 entries. --keep-sandbox exports regular files after execution
+under --sandbox-root (default .fixmem). The command never sees that host path.
+
+`allRegenerated` reports reappearance. `passed` and `contentVerified` require
+a successful command and matching original names, types and bytes for every
+target. Comparison excludes timestamps, ownership and permissions.
+Command timing excludes copying and comparison.
 
 `optimize` only plans. It never runs the recorded command. Supply trusted JSON
 reports with repeated --repro-report options for a median duration. Eligibility

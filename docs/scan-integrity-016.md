@@ -156,8 +156,9 @@ comparison does not authenticate timing data. Multiple matching samples use
 their median. A multi-target run has no per-path timing attribution and
 therefore does not qualify. Only candidates admitted by current cleanup
 checks are eligible. Comparison reads all bytes for matching candidates.
-The project copy is a working-directory boundary only. It cannot restrict
-the command's access to other files, credentials or the network.
+Subsequent FM-101 to FM-103 changes require an unprivileged Bubblewrap worker.
+The operator still needs to trust the project and command. The worker can
+read project data and system software. Resource limits apply per process.
 
 The integrated Python 3.12 suite passed 148 tests and 11 subtests.
 

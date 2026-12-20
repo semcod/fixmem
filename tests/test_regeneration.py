@@ -97,6 +97,7 @@ class RegenerationTests(unittest.TestCase):
                        self.command[-1].replace("'data'", "'edit'")):
             report = repro.run_repro(self.project, [".pytest_cache"], [sys.executable, "-c", source])
             self.assertTrue(report["allRegenerated"])
+            self.assertFalse(report["passed"])
             self.assertFalse(report["contentVerified"])
             self.assertIsNone(report["contentSha256"])
             self.assertEqual(self.plan(report)["measuredCandidates"], 0)
@@ -152,3 +153,43 @@ class RegenerationTests(unittest.TestCase):
         os.mkfifo(fifo)
         with self.assertRaises(ValueError):
             regeneration.read_report(fifo)
+
+    def test_isolated_worker_sees_no_host_project_environment_or_network(self):
+        (self.project / ".env.local").write_text("private")
+        source = self.command[-1] + (
+            "; import socket, os; assert 'HOST_SECRET' not in os.environ"
+            "; assert not Path('.env.local').exists()"
+            f"; assert not Path({str(self.project)!r}).exists()"
+            "; assert all(name == 'lo' for _, name in socket.if_nameindex())"
+            "; print('a'*100000); import sys; print('b'*100000, file=sys.stderr)"
+        )
+        with patch.dict(os.environ, HOST_SECRET="hidden"):
+            report = repro.run_repro(self.project, [".pytest_cache"], [sys.executable, "-c", source])
+        self.assertTrue(report["passed"], report["stderr"])
+        for key in ("stdout", "stderr"):
+            self.assertTrue(report[key + "Truncated"])
+            self.assertEqual(len(report[key]), 4000)
+
+    def test_no_fallback_or_linked_roots(self):
+        with patch("os.geteuid", return_value=0), self.assertRaises(ValueError):
+            self.verify()
+        with patch("fixmem.isolation.BWRAP", "/missing"), self.assertRaises(ValueError):
+            self.verify()
+        alias = self.root / "alias"
+        alias.symlink_to(self.root)
+        with self.assertRaises(ValueError):
+            repro.run_repro(alias / "project", [".pytest_cache"], self.command)
+        with self.assertRaises(ValueError):
+            repro.run_repro(self.project, [".pytest_cache"], self.command,
+                            sandbox_root=alias / "export", keep_sandbox=True)
+        self.assertFalse((self.root / "export").exists())
+
+    def test_copy_and_command_limits(self):
+        for limit in ({"max_copy_bytes": 1}, {"max_entries": 1}):
+            with self.assertRaisesRegex(ValueError, "limit exceeded"):
+                repro.run_repro(self.project, [".pytest_cache"], self.command, **limit)
+        report = repro.run_repro(self.project, [".pytest_cache"], [sys.executable, "-c",
+                                 "import os,time; os.fork(); time.sleep(20)"], timeout=0.15)
+        self.assertTrue(report["timedOut"])
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["exitCode"], 124)

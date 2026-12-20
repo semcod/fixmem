@@ -15,22 +15,28 @@ from .fileio import regular_header
 REPORT_LIMIT = 1024 * 1024
 
 
-def fingerprint(path: Path) -> str:
+def fingerprint(path: Path, *, dir_fd: int | None = None) -> str:
     """Compare names, node types and bytes, excluding timestamps and ownership."""
     digest = hashlib.sha256()
 
-    def visit(item: Path) -> None:
-        before = item.lstat()
-        name = os.fsencode(item.relative_to(path))
+    def visit(item: Path, parent: int | None, relative: Path) -> None:
+        before = os.stat(item, dir_fd=parent, follow_symlinks=False)
+        name = os.fsencode(relative)
         digest.update(len(name).to_bytes(8, "big") + name)
         if stat.S_ISDIR(before.st_mode):
             digest.update(b"D")
-            for child in sorted(item.iterdir()):
-                visit(child)
+            fd = os.open(item, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                if not os.path.samestat(before, os.fstat(fd)):
+                    raise ValueError("directory changed while reading")
+                for child in sorted(os.listdir(fd)):
+                    visit(Path(child), fd, relative / child)
+            finally:
+                os.close(fd)
         elif stat.S_ISREG(before.st_mode):
             digest.update(b"F" + before.st_size.to_bytes(8, "big"))
             flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
-            with os.fdopen(os.open(item, flags), "rb") as stream:
+            with os.fdopen(os.open(item, flags, dir_fd=parent), "rb") as stream:
                 opened = os.fstat(stream.fileno())
                 if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
                     raise ValueError("file changed while reading")
@@ -38,11 +44,11 @@ def fingerprint(path: Path) -> str:
                     digest.update(block)
         else:
             raise ValueError("unsupported file type in reproduction target")
-        after = item.lstat()
+        after = os.stat(item, dir_fd=parent, follow_symlinks=False)
         if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
             raise ValueError("reproduction target changed while reading")
 
-    visit(path)
+    visit(path, dir_fd, Path("."))
     return digest.hexdigest()
 
 

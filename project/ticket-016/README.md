@@ -30,3 +30,8 @@ data. Test reproduction only with trusted commands in disposable fixtures.
 Continuation for shared CPU, storage I/O, RSS and elapsed-time limits during
 index traversal and incremental audit. Preserve checkpoints across resource
 stops, including cuts between indexing and report generation.
+
+Audit of upstream 617e311. Stabilize the existing repro/optimizer evidence
+path and SQLite checkpoints (FM-101 through FM-107 and FM-305). Require
+unprivileged isolation and exact content equality for successful verification.
+Use only trusted temporary test commands. Track other requests in TODO.md.
