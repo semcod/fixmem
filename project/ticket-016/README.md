@@ -95,3 +95,7 @@ FM-407 against available system capabilities, including isolated Windows
 Python tests under Wine. Check conflict handling and local package gates
 for FM-213, FM-403 and FM-406. Keep native platform sign-off, the upstream
 cache decision, CI rollout and release in PLF-003 and PLF-005.
+
+The [acceptance report](../../docs/analysis/acceptance-617e311.md) records
+the results per ID. The [earlier measurements](../../docs/analysis/scan-integrity-016.md)
+retain their original scope and revision.

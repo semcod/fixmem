@@ -21,7 +21,8 @@ policy instead of duplicating its swappiness controller.
 
 The commands below describe the development branch. The version badge
 still identifies the last release, 0.2.6. For the changes in this branch,
-see the [changelog](CHANGELOG.md) and [acceptance report](docs/acceptance-617e311.md).
+see the [changelog](CHANGELOG.md), [documentation](docs/README.md)
+and [acceptance report](docs/analysis/acceptance-617e311.md).
 Before applying cleanup, preview the operation again with exactly the same
 options and pass its `planId` to `--expect-plan`. This also applies to
 callers using the Python API through `expected_plan_id`.
@@ -242,7 +243,7 @@ when classifying just one of them. Only a verified reproduction sets
 `regenerationVerified`. Output names found
 only through these reports receive `evidenceOnly` and `cleanup: never`.
 Evidence imports never run the reported command or permit `--write`.
-See [validation and limits](docs/scan-integrity-016.md#correlated-output-evidence).
+See [validation and limits](docs/analysis/scan-integrity-016.md#correlated-output-evidence).
 
 For repeated updates in one Python process, keep an `InventoryWatch` open.
 The first refresh walks the tree. A later refresh can use inotify or fall
@@ -262,8 +263,8 @@ with InventoryWatch(root) as session:
             report = audit_project(root, inventory=inventory)
 ```
 
-See the [million-file measurements](docs/acceptance-617e311.md#measured-single-directory-inventory)
-and [notification limits](docs/scan-integrity-016.md#continuous-observations-and-a-million-files).
+See the [million-file measurements](docs/analysis/acceptance-617e311.md#measured-single-directory-inventory)
+and [notification limits](docs/analysis/scan-integrity-016.md#continuous-observations-and-a-million-files).
 
 `discover`, `audit`, `analyze`, `optimize`, `scan`, `cache coverage`,
 `classify` and `explain` share cooperative limits for live and saved
@@ -285,7 +286,7 @@ generation. The budget starts fresh each time. Live reports and
 `--inventory` leave the tree untouched and can be retried directly.
 Cancellation exits with 130. Incomplete budget reports contain no plan
 for approval. Run declaration writes separately without limits.
-See the [limits and checkpoint behavior](docs/scan-integrity-016.md#resource-budget-validation).
+See the [limits and checkpoint behavior](docs/analysis/scan-integrity-016.md#resource-budget-validation).
 
 For `audit --incremental --analyze --memory-budget 64MiB` on Linux, large
 Python sources are parsed by an isolated interpreter with a limit on
@@ -293,7 +294,7 @@ address-space growth and a bounded response. Project code stays inert.
 If the parser runs out of headroom, retry with `--resume --analyze` and
 a larger budget. A completed index can be reused for this report. These
 cooperative controls do not guarantee a hard process-tree RSS limit.
-See the [source analysis measurements](docs/scan-integrity-016.md#source-analysis-memory).
+See the [source analysis measurements](docs/analysis/scan-integrity-016.md#source-analysis-memory).
 
 SQLite inventory keys require UTF-8 paths. An undecodable POSIX filename or
 an out-of-range metadata value stops publication with `stoppedReason` set to
@@ -686,7 +687,7 @@ or missing approval flags exit 2. For compatibility, JSON requests to
 Cancellation of a budgeted operation
 exits 130. A completed observation returns the child's exit code.
 
-The [acceptance report](docs/acceptance-617e311.md) records the consumer
+The [acceptance report](docs/analysis/acceptance-617e311.md) records the consumer
 and offline installation tests. Treat command output as local operational
 data, since plans and observation reports may include paths or arguments.
 

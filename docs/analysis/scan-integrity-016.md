@@ -1,8 +1,49 @@
+---
+{
+  "schema": "wellmanifest.docs/document/v1",
+  "id": "scan-integrity-016",
+  "kind": "analysis",
+  "version": 1,
+  "title": "Scan integrity validation",
+  "status": "draft",
+  "owner": "semcod/fixmem",
+  "scope": "repository",
+  "created": "2026-12-20",
+  "updated": "2026-12-20",
+  "review_after": "2027-01-20",
+  "source_revision": "77f463aeda072f03a36b8ee305d91324befa3be3",
+  "affected_repositories": ["semcod/fixmem"],
+  "evidence": [
+    "repo://semcod/fixmem/tests/benchmark_inventory.py",
+    "repo://semcod/fixmem/tests/benchmark_git.py",
+    "repo://semcod/fixmem/tests/test_worker_scope.py"
+  ]
+}
+---
+
 # Scan integrity validation
+
+<!-- docs:section question -->
+Can fixmem preserve a complete inventory after a failed scan and keep
+cleanup decisions tied to the files an operator actually reviewed?
+
+<!-- docs:section scope -->
+These are historical Linux measurements for ticket 016, including trial
+implementations that preceded the local candidate.
 
 See [the follow-up acceptance report](acceptance-617e311.md) for the
 checklist supplied after these measurements.
 
+<!-- docs:section method -->
+The tests use disposable workspaces, controlled interruptions and separate
+processes to measure peak memory. Each experiment below gives its own inputs.
+
+<!-- docs:section evidence -->
+The inventory and Git benchmark drivers and the worker tests named above
+provide reproducible inputs for the measurements. The distribution section
+records the digests of the local test artifacts.
+
+<!-- docs:section facts -->
 ## Earlier results for ticket 016
 
 The local candidate on 20 December 2026 is `77f463a`, based on upstream
@@ -703,3 +744,24 @@ characters and preserves one line per JSONL report. Individual string
 tokens can exceed that threshold. The report object, sorted mappings and
 the receiving program can still consume memory proportional to their
 inputs. These are sample peaks and timings, without a kernel limit.
+
+<!-- docs:section hypotheses -->
+## Interpretation
+
+The wide directory results suggest that a disk-backed queue can limit
+memory growth on this Linux filesystem. Testing wider trees and network
+filesystems would show how far that observation generalizes.
+
+<!-- docs:section limitations -->
+## Limits of the earlier measurements
+
+The timings include the effects of host load and filesystem caches. They
+describe the specific inputs and code revisions recorded above. The
+measurements do not establish native support on other operating systems.
+
+<!-- docs:section recommendations -->
+## Recommended use
+
+Use the follow-up report for decisions about this branch. Repeat the
+recovery and memory tests on the intended filesystem before setting
+production budgets.

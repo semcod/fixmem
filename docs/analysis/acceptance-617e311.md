@@ -1,4 +1,33 @@
+---
+{
+  "schema": "wellmanifest.docs/document/v1",
+  "id": "acceptance-617e311",
+  "kind": "analysis",
+  "version": 1,
+  "title": "Acceptance checks for fixmem at 617e311",
+  "status": "draft",
+  "owner": "semcod/fixmem",
+  "scope": "repository",
+  "created": "2026-12-20",
+  "updated": "2026-12-20",
+  "review_after": "2027-01-20",
+  "source_revision": "6a652bad0b4fd778d09ae6dd674f6c47d2fc8c8b",
+  "affected_repositories": ["semcod/fixmem"],
+  "evidence": [
+    "repo://semcod/fixmem/tests/test_e2e.py",
+    "repo://semcod/fixmem/tests/benchmark_inventory.py",
+    "repo://semcod/fixmem/tests/verify_distribution.py"
+  ]
+}
+---
+
 # Acceptance checks for fixmem at 617e311
+
+<!-- docs:section question -->
+Which of the 41 acceptance cases can be demonstrated locally, and which
+require an external decision or a native runner?
+
+<!-- docs:section scope -->
 
 Source checklist `fixmem-TODO-617e311.md` from 20 December 2026,
 SHA-256 `8b0a7cd4703f22ff41992e37771346afc01427508ea0c17efd773920910aae89`.
@@ -9,6 +38,17 @@ The tested implementation is `6a652bad0b4fd778d09ae6dd674f6c47d2fc8c8b`
 on `ticket/016-scan-integrity`. Its working version remains 0.2.6.
 The archives are for local testing only.
 
+<!-- docs:section method -->
+Run the same behavioral checks on the reviewed source and the candidate.
+Evaluate recovery, file contents and execution receipts after each operation.
+Measure resident memory independently of the size of the SQLite database.
+
+<!-- docs:section evidence -->
+The regression table lists each reported bug and the observed result.
+The inventory, fleet and distribution sections give the fixture sizes,
+commands and comparison data used to assess the other cases.
+
+<!-- docs:section facts -->
 **35 of 41 cases passed locally.** All 18 bugs were reproduced on the
 audited code and passed on the candidate. The remaining six cases have
 specific limits.
@@ -544,3 +584,25 @@ worktree checker reported `GOV-WORKTREE-OVERLAP-001` for tickets 004
 and 008 on `README.md`, `src/fixmem/cli.py` and `src/fixmem/diagnostics.py`.
 Existing worktrees were left intact. Governance adoption, release
 approval and independent CI remain pending. No package was published.
+
+<!-- docs:section hypotheses -->
+## Interpretation
+
+Platform differences in process visibility and filesystem metadata could
+change the set of eligible paths. Test those capabilities on the target
+host before treating a Linux result as portable.
+
+<!-- docs:section limitations -->
+## Remaining limits
+
+The six partial cases still require native evidence, a decision by the
+cache standard owner or a reviewed distribution. A successful run with
+local fixtures cannot attest to a published archive or deployed service.
+
+<!-- docs:section recommendations -->
+## Next acceptance steps
+
+Run the portable safety, inventory and fleet suites on native macOS and
+Windows workers under PLF-003. Under PLF-005, verify the agreed declaration
+location and adopted cache revision, then compare the approved package
+hashes with the distributed files.

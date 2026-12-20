@@ -95,7 +95,7 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 
 ### Remaining acceptance checks
 
-See the [per-ID report](docs/acceptance-617e311.md) for all 41 cases.
+See the [per-ID report](docs/analysis/acceptance-617e311.md) for all 41 cases.
 
 - [ ] FM-111, FM-306 and FM-407 need native macOS and Windows hosts for
       applicable cleanup, benchmark and E2E checks in PLF-003.
