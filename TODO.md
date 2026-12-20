@@ -17,7 +17,8 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
       paths alone never prove that data can be regenerated.
 - [x] Protect host bind paths from project Compose files and report tmpfs mounts.
 - [x] Version technology profiles and record evidence for cache, dependency,
-      generated, artifact and evidence classifications.
+      generated, artifact and evidence classifications. Load explicit
+      review-only profile files for unfamiliar paths.
 - [x] Report actual matches and type mismatches per declaration. Guard concurrent
       fixmem edits of the declaration against lost updates.
 

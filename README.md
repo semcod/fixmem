@@ -139,6 +139,32 @@ limits. The latter uses Linux storage counters. Retry a stopped audit with
 --resume to finish indexing or rebuild its report. See the [limits and
 checkpoint behavior](docs/scan-integrity-016.md#resource-budget-validation).
 
+### Local technology profiles
+
+Use a versioned JSON file to describe unconventional outputs. The example
+below identifies a custom index without declaring it disposable.
+
+```json
+{
+  "schema": "fixmem.profile/v1",
+  "name": "local-tools",
+  "version": "1.0",
+  "outputs": [
+    {"pattern": ".custom-engine/index", "kind": "directory", "category": "cache", "producer": "engine"},
+    {"pattern": "runtime/*/vectors", "kind": "directory", "category": "generated", "producer": "vectors"}
+  ]
+}
+```
+
+Run `fixmem audit ./project --profile-file tools.json --json`. The same
+option works with `classify` and `explain`. Use `file` or `directory`
+and a category of `cache`, `dependency`, `generated`, `artifact` or
+`evidence`. Profiles accept no command, environment access or cleanup
+policy. The loader accepts at most 16 files and 128 rules together.
+An output found only through a profile remains evidence with cleanup
+disabled. `--exclude-hidden` skips unfamiliar hidden directories.
+Python callers can pass `profile_rules=fixmem.profiles.parse_profile(document)`.
+
 ### Reusing a local inventory
 
 ```sh

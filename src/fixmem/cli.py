@@ -12,7 +12,7 @@ from typing import Any
 
 from . import (
     __version__, analysis, audit, cachefile, correlation, diagnostics, index, integrations,
-    memory, observe, optimize, regeneration, repro, storage, xdg,
+    memory, observe, optimize, profiles, regeneration, repro, storage, xdg,
 )
 from .budget import BudgetExceeded, ScanBudget
 from .inventory import Inventory, StaleListing, open_inventory, open_snapshot
@@ -77,6 +77,8 @@ def _inventory_option(parser: argparse.ArgumentParser) -> None:
 
 
 def _evidence_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--profile-file", action="append", type=Path, default=[], metavar="FILE",
+                        help="Read review-only technology profile rules from a JSON file (repeatable)")
     parser.add_argument("--evidence", action="append", type=Path, default=[], metavar="FILE",
                         help="Attach an analyze, observe or repro JSON report for review (repeatable)")
 
@@ -95,8 +97,9 @@ def _audit_options(parser: argparse.ArgumentParser) -> None:
 
 
 def _audit_report(root: Path, args: argparse.Namespace, inventory: Inventory | None = None) -> dict[str, Any]:
-    options = dict(inventory=inventory, analyze=args.analyze, include_hidden=not args.exclude_hidden,
-                   evidence_reports=correlation.read_reports(args.evidence))
+    options = {"inventory": inventory, "analyze": args.analyze, "include_hidden": not args.exclude_hidden,
+               "profile_rules": profiles.load_profiles(args.profile_file),
+               "evidence_reports": correlation.read_reports(args.evidence)}
     if not args.include_nested and _is_project_root(root, inventory=inventory):
         return audit.audit_project(root, **options)
     report = audit.audit_workspace(root, max_depth=args.depth, recursive=args.recursive,
@@ -140,7 +143,7 @@ def _incremental_audit(root: Path, args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_audit(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
     root = Path(args.path).resolve()
-    if args.write and (args.analyze or args.evidence or args.exclude_hidden):
+    if args.write and (args.analyze or args.evidence or args.profile_file or args.exclude_hidden):
         raise ValueError("evidence and filtered audits are report-only, run --write separately on live data")
     if args.incremental or args.resume:
         if args.write:
@@ -276,7 +279,8 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
 
 def cmd_classify(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
     reports = correlation.read_reports(args.evidence)
-    results = [diagnostics.classify_path(Path(raw), inventory=inventory, evidence_reports=reports)
+    rules = profiles.load_profiles(args.profile_file)
+    results = [diagnostics.classify_path(Path(raw), inventory=inventory, evidence_reports=reports, profile_rules=rules)
                for raw in args.paths]
     payload = {"schema": "fixmem.classification-report/v1", "results": results, "read_only": True}
     if args.json:
@@ -289,6 +293,7 @@ def cmd_classify(args: argparse.Namespace, *, inventory: Inventory | None = None
 
 def cmd_explain(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
     payload = diagnostics.explain_path(Path(args.path), inventory=inventory,
+                                       profile_rules=profiles.load_profiles(args.profile_file),
                                        evidence_reports=correlation.read_reports(args.evidence))
     _emit(payload, as_json=args.json)
     return 0

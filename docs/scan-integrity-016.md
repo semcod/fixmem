@@ -395,3 +395,13 @@ still have their recorded sizes. Apply always constructs a fresh live plan.
 At this milestone, Linux runs passed 236 tests and 22 subtests on each of
 CPython 3.10.20, 3.12.13 and 3.13.12. Validation used isolated temporary
 projects including the trusted Bubblewrap reproduction fixture.
+
+## Technology profiles
+
+Profile tests cover exact paths, component globs and recursive globs, a
+file named like a cache directory, and consistent treatment of coverage
+evidence. Dynamic rules are accepted only from explicit files. The loader
+rejects policy fields, commands, unsafe paths and unsupported versions.
+Every profile-only result stays read-only and needs review. Known paths
+containing protected data are screened again before suggestion writes.
+The parent audit also respects nested declaration and repository boundaries.

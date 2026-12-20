@@ -6,10 +6,10 @@ import os
 from pathlib import Path
 from typing import Any
 
-from . import accounting, cachefile, compose, correlation, provenance, storage
+from . import accounting, cachefile, compose, correlation, profiles, provenance, safety, storage
 from .fileio import regular_header
 from .inventory import Inventory
-from .profiles import KNOWN_DIRS, KNOWN_FILES, SPECIAL_PATHS
+from .profiles import KNOWN_DIRS as KNOWN_DIRS, KNOWN_FILES as KNOWN_FILES, SPECIAL_PATHS as SPECIAL_PATHS
 
 SCHEMA = "fixmem.cache-audit/v1"
 
@@ -48,107 +48,74 @@ def _configured(relative: str, kind: str) -> dict[str, Any]:
 
 def discover_cache_candidates(root: Path, *, include_hidden: bool = True,
                               inventory: Inventory | None = None,
-                              evidence_reports: correlation.Reports = ()) -> list[dict[str, Any]]:
+                              evidence_reports: correlation.Reports = (),
+                              profile_rules: profiles.Rules = ()) -> list[dict[str, Any]]:
     """Walk a project and attach current evidence without approving removal."""
     root = Path(root).resolve()
     related = correlation.correlate(root, evidence_reports, inventory=inventory)
-    return _discover(root, include_hidden, inventory, related)
+    return _discover(root, include_hidden, inventory, related, profile_rules)
 
 
 def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
-              related: correlation.Correlation) -> list[dict[str, Any]]:
+              related: correlation.Correlation, profile_rules: profiles.Rules,
+              nested_roots: frozenset[Path] = frozenset()) -> list[dict[str, Any]]:
     hints = provenance.producers(root)
     candidates: list[dict[str, Any]] = []
     ancestors = {parent.as_posix() for name in related.paths for parent in Path(name).parents}
+    boundaries: set[str] = set()
+
+    def consider(relative: str, kind: str, tagged: bool = False) -> bool:
+        signal = profiles.identify(relative, kind, tagged=tagged)
+        rules = profiles.matching(relative, kind, profile_rules)
+        if rules:
+            hints.setdefault(relative, []).extend(rules)
+        if signal is not None:
+            workspace = Path(relative).name == "work" and not tagged
+            if workspace and (relative in ancestors or relative in related.paths or profile_rules):
+                return False
+            candidates.append({"path": relative, "kind": kind, **signal,
+                               "suggestedPattern": f"{relative}/*" if workspace else relative,
+                               "confidence": "low" if workspace else "high"})
+        elif relative in hints:
+            candidate = _configured(relative, kind)
+            if rules:
+                candidate.update(source="technology-profile", evidenceOnly=True,
+                                 disposition="evidence", cleanup="never",
+                                 reason="A supplied profile names this output. Verify the producer and recovery.")
+            candidates.append(candidate)
+        else:
+            return False
+        return True
+
     tree = inventory.walk(root) if inventory is not None else os.walk(root, followlinks=False)
     for current, dirs, files in tree:
         current_path = Path(current)
-        rel_dir = current_path.relative_to(root).as_posix()
+        parent = current_path.relative_to(root).as_posix()
+        prefix = "" if parent == "." else parent + "/"
         keep: list[str] = []
         for name in sorted(dirs):
             path = current_path / name
-            if path.is_symlink():
+            if (name in SKIP_DIRS and name != "work") or safety.protected_name(name) or path.is_symlink():
                 continue
-            relative = (Path(rel_dir) / name).as_posix() if rel_dir != "." else name
-            if name in SKIP_DIRS:
-                if name == "work" and relative not in ancestors and relative not in related.paths:
-                    # Prefer direct output evidence over a generic workspace glob.
-                    candidates.append({
-                        "path": relative, "suggestedPattern": f"{relative}/*", "kind": "directory",
-                        "disposition": "temporary", "cleanup": "manual",
-                        "reason": "Build workspace directory may contain disposable data; inspect before cleanup",
-                        "confidence": "low",
-                    })
+            relative = prefix + name
+            if path in nested_roots or storage._has_cache(path) or safety.has_git_repository_marker(path):
+                boundaries.add(relative)
                 continue
-            if has_cachedir_tag(path):
-                candidates.append({
-                    "path": relative, "suggestedPattern": relative, "kind": "directory",
-                    "disposition": "generated", "cleanup": "manual",
-                    "reason": "CACHEDIR.TAG marks this directory as application cache; verify owner and recovery",
-                    "confidence": "high", "source": "cachedir-tag",
-                })
+            tagged = has_cachedir_tag(path)
+            if not include_hidden and name.startswith(".") and name not in KNOWN_DIRS and not tagged:
                 continue
-            if name in KNOWN_DIRS or name.endswith(".egg-info"):
-                info = KNOWN_DIRS.get(name, {
-                    "disposition": "generated", "cleanup": "manual",
-                    "reason": "Python package metadata regenerated by packaging",
-                })
-                candidates.append({
-                    "path": relative, "suggestedPattern": relative, "kind": "directory",
-                    "disposition": info["disposition"], "cleanup": info["cleanup"],
-                    "reason": info["reason"], "confidence": "high",
-                })
-                continue
-            parent_parts = Path(relative).parts
-            if any(parent_parts[-len(key):] == key for key in SPECIAL_PATHS if len(parent_parts) >= len(key)):
-                key = next(key for key in SPECIAL_PATHS if len(parent_parts) >= len(key) and parent_parts[-len(key):] == key)
-                info = SPECIAL_PATHS[key]
-                candidates.append({
-                    "path": relative, "suggestedPattern": relative, "kind": "directory",
-                    "disposition": info["disposition"], "cleanup": info["cleanup"],
-                    "reason": info["reason"], "confidence": "high",
-                })
-                continue
-            if not include_hidden and name.startswith(".") and name not in KNOWN_DIRS:
-                continue
-            if relative in hints:
-                candidates.append(_configured(relative, "directory"))
-                continue
-            keep.append(name)
+            if not consider(relative, "directory", tagged) and (name != "work" or profile_rules):
+                keep.append(name)
         dirs[:] = keep
-        relative_parent = rel_dir
         for name in files:
-            relative = f"{relative_parent}/{name}" if relative_parent != "." else name
-            if name not in KNOWN_FILES and not name.endswith((".pyc", ".pyo", ".egg-info")) and relative not in hints:
+            relative = prefix + name
+            if (not profile_rules and name not in KNOWN_FILES and not name.endswith((".pyc", ".pyo", ".egg-info"))
+                    and relative not in hints):
                 continue
             path = current_path / name
-            if path.is_symlink():
+            if safety.protected_name(name) or path.is_symlink() or not path.is_file():
                 continue
-            if not path.is_file():
-                continue
-            if name in KNOWN_FILES:
-                info = KNOWN_FILES[name]
-                candidates.append({
-                    "path": relative, "suggestedPattern": relative, "kind": "file",
-                    "disposition": info["disposition"], "cleanup": info["cleanup"],
-                    "reason": info["reason"], "confidence": "high",
-                })
-            elif name.endswith((".pyc", ".pyo")) and "__pycache__" not in Path(relative).parts:
-                candidates.append({
-                    "path": relative, "suggestedPattern": relative, "kind": "file",
-                    "disposition": "generated", "cleanup": "after-success",
-                    "reason": "Compiled Python bytecode regenerated from source",
-                    "confidence": "high",
-                })
-            elif name.endswith(".egg-info"):
-                candidates.append({
-                    "path": relative, "suggestedPattern": relative, "kind": "directory",
-                    "disposition": "generated", "cleanup": "manual",
-                    "reason": "Python package metadata regenerated by packaging",
-                    "confidence": "high",
-                })
-            elif relative in hints:
-                candidates.append(_configured(relative, "file"))
+            consider(relative, "file")
     # Collapse exact/nested duplicates and keep deterministic order.
     unique: dict[str, dict[str, Any]] = {}
     for item in sorted(candidates, key=lambda row: (len(Path(row["path"]).parts), row["path"])):
@@ -158,7 +125,7 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
             continue
         unique[item["path"]] = item
     for name in sorted(related.paths):
-        if name in unique:
+        if name in unique or any(p.as_posix() in boundaries for p in (Path(name), *Path(name).parents)):
             continue
         if not include_hidden and any(part.startswith(".") for part in Path(name).parts):
             continue
@@ -176,7 +143,7 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
     states = provenance.git_states([root / name for name in unique])
     for name, item in unique.items():
         path = root / name
-        source = None if item.get("source") in {"manifest", "output-evidence"} else item.get("source", "profile")
+        source = None if item.get("source") in {"manifest", "output-evidence", "technology-profile"} else item.get("source", "profile")
         item.update(provenance.describe(path, hints.get(name, []), states.get(path, "unknown"),
                                         source, related.paths.get(name, ())))
         if item["category"] == "evidence":
@@ -241,6 +208,8 @@ def review_reason(candidate: dict[str, Any]) -> str | None:
         return "Only descendants are declared. Review before widening coverage."
     if candidate.get("source") == "cachedir-tag":
         return "CACHEDIR.TAG declares cache; verify the owning application can recreate it before writing"
+    if candidate.get("cleanup") == "manual":
+        return "Manual output requires review before adding a declaration"
     if candidate.get("confidence") == "low":
         return "low-confidence discovery heuristic"
     if name in REVIEW_DIR_NAMES or name.endswith(".egg-info"):
@@ -304,8 +273,9 @@ def _check_matches(root: Path, document: dict[str, Any], inventory: Inventory | 
 
 def audit_project(root: Path, *, include_hidden: bool = True,
                   inventory: Inventory | None = None, evidence_reports: correlation.Reports = (),
-                  analyze: bool = False) -> dict[str, Any]:
-    report = _project_findings(Path(root).resolve(), include_hidden, inventory, evidence_reports, analyze)
+                  analyze: bool = False, profile_rules: profiles.Rules = ()) -> dict[str, Any]:
+    report = _project_findings(Path(root).resolve(), include_hidden, inventory, evidence_reports, analyze,
+                               profile_rules)
     _measure_undeclared([report], inventory)
     return report
 
@@ -325,10 +295,11 @@ def _measure_undeclared(reports, inventory):
     return measured.total
 
 
-def _project_findings(root, include_hidden, inventory, evidence_reports, analyze):
+def _project_findings(root, include_hidden, inventory, evidence_reports, analyze, profile_rules,
+                      nested_roots=frozenset()):
     if analyze:
         from .analysis import analyze_project
-        analysis = analyze_project(root, inventory=inventory)
+        analysis = analyze_project(root, inventory=inventory, nested_roots=nested_roots)
         evidence_reports = (*evidence_reports, analysis)
     related = correlation.correlate(root, evidence_reports, inventory=inventory)
     path = root / ".cache"
@@ -346,7 +317,7 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
         inventory.check_budget()
     mounts = compose.inspect(root)
     discovered = []
-    for candidate in _discover(root, include_hidden, inventory, related):
+    for candidate in _discover(root, include_hidden, inventory, related, profile_rules, nested_roots):
         if inventory is not None:
             inventory.check_budget(boundary=False)
         candidate = dict(candidate)
@@ -443,6 +414,14 @@ def _suggestions_locked(root: Path, project: str | None, include_review: bool) -
                 or (item.get("reviewRequired") and not include_review)):
             skipped_review.append({"pattern": entry["pattern"], "reason": item.get("reviewReason")})
             continue
+        target = root / item["path"]
+        if entry["disposition"] in {"generated", "temporary"}:
+            problem = safety.content_problem(
+                target, allow_databases=safety.is_tool_cache(target, entry["disposition"])
+            )
+            if problem:
+                skipped_review.append({"pattern": entry["pattern"], "reason": problem})
+                continue
         seen.add(entry["pattern"])
         entries.append(entry)
     existing = None
@@ -472,16 +451,17 @@ def _suggestions_locked(root: Path, project: str | None, include_review: bool) -
 def audit_workspace(root: Path, *, max_depth: int = 4, recursive: bool = False,
                     include_nested: bool = False, include_hidden: bool = True,
                     inventory: Inventory | None = None, evidence_reports: correlation.Reports = (),
-                    analyze: bool = False) -> dict[str, Any]:
+                    analyze: bool = False, profile_rules: profiles.Rules = ()) -> dict[str, Any]:
     root = Path(root).resolve()
 
     if not include_nested and ((root / ".cache").is_file() or (root / ".cache").is_symlink()):
         return audit_project(root, include_hidden=include_hidden, inventory=inventory,
-                             evidence_reports=evidence_reports, analyze=analyze)
+                             evidence_reports=evidence_reports, analyze=analyze, profile_rules=profile_rules)
     projects = storage.discover_projects(root, max_depth=max_depth, require_cache=not recursive,
                                          include_nested=include_nested, inventory=inventory)
-    results = [_project_findings(project, include_hidden, inventory, evidence_reports, analyze)
-               for project in projects]
+    nested_roots = frozenset(projects)
+    results = [_project_findings(project, include_hidden, inventory, evidence_reports, analyze,
+                                 profile_rules, nested_roots) for project in projects]
     totals = _measure_undeclared(results, inventory)
     return {
         "schema": "fixmem.workspace-cache-audit/v1",

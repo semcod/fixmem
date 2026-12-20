@@ -19,6 +19,7 @@ PROTECTED_PARTS = {
     ".git", ".hg", ".svn", ".worktrees", ".subactor", ".ssh", ".gnupg",
     "localhistory", "backup", "backups", "snapshots",
     ".cache", ".fixmem", ".planfile", ".koru", ".env", ".netrc", ".aws",
+    ".npmrc", ".pypirc", "credentials",
 }
 DATABASE_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".mdb", ".ibd"}
 # Tools keep their own, rebuildable databases in these folders.
@@ -29,8 +30,12 @@ RESULT_KEYS = ("passed", "ok", "success")
 
 
 def is_protected_path(relative: str) -> bool:
-    parts = {part.casefold() for part in Path(relative).parts}
-    return bool(parts & PROTECTED_PARTS)
+    return any(protected_name(part) for part in Path(relative).parts)
+
+
+def protected_name(name: str) -> bool:
+    name = name.casefold()
+    return name in PROTECTED_PARTS or name.startswith(".env.")
 
 
 def _git(root: Path, *arguments: str, stdin: bytes | None = None,
@@ -128,12 +133,12 @@ def content_problem(path: Path, *, allow_databases: bool = False) -> str | None:
             if ".git" in dirs or ".git" in files:
                 return "nested-repository"
             for name in dirs:
-                if name.casefold() in PROTECTED_PARTS:
+                if protected_name(name):
                     return "protected-path"
                 if os.lstat(os.path.join(current, name)).st_dev != device:
                     return "foreign-mount"
             for name in files:
-                if name.casefold() in PROTECTED_PARTS:
+                if protected_name(name):
                     return "protected-path"
                 item = os.path.join(current, name)
                 info = os.lstat(item)

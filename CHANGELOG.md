@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Explicit, versioned data-only technology profiles on audit, classify and explain via `--profile-file`
 - Reuse the same generation through `--inventory REPORT` on discover, audit, analyze, scan, cache coverage, classify, explain and optimize
 - Read-only `audit --analyze` and repeatable `--evidence` on audit, classify and explain correlate source, observation and reproduction reports with current files
 - `fixmem repro PATH --remove REL -- COMMAND...` requires unprivileged Linux Bubblewrap isolation and compares all output contents
@@ -20,6 +21,7 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Coverage data is retained as evidence across discovery, classification and observation. Output patterns respect actual object types and nested project declarations.
 - Overlapping paths and hard links contribute once to workspace scan, audit and plan totals. Optimizer targets respect mount boundaries and share process and Git snapshots across projects.
 - Overlapping declarations now retain protected subtrees and flag policy conflicts, redundant coverage and wrong kinds. A directory occupying the declaration path is preserved.
 - Declaration updates and cleanup receipts use atomic writes through verified parent directories. Incomplete process snapshots and failed glob scans block normal cleanup.
