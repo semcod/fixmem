@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-013",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Incremental SQLite inventory index with reuse, change/delete accounting and truncation safety",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

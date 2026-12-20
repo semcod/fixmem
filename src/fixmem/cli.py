@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import __version__, audit, cachefile, diagnostics, memory, observe, optimize, storage, xdg
+from . import __version__, audit, cachefile, diagnostics, index, memory, observe, optimize, storage, xdg
 
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
@@ -296,6 +296,21 @@ def cmd_observe(args: argparse.Namespace) -> int:
     return int(report["exitCode"])
 
 
+def cmd_index(args: argparse.Namespace) -> int:
+    report = index.build_index(
+        Path(args.path), db_path=Path(args.db) if args.db else None,
+        max_files=args.max_files, reset=args.reset,
+    )
+    if args.json:
+        _emit(report, as_json=True)
+    else:
+        print(f"index: {report['database']} entries={report['rootEntries']} "
+              f"scanned={report['scanned']} reused={report['reused']} added={report['added']} "
+              f"changed={report['changed']} removed={report['removed']} "
+              f"complete={report['complete']}")
+    return 0 if report["complete"] else 1
+
+
 def cmd_cache_list(args: argparse.Namespace) -> int:
     document = cachefile.load_cache(Path(args.path).resolve())
     if args.json:
@@ -418,6 +433,14 @@ def build_parser() -> argparse.ArgumentParser:
     explain.add_argument("path")
     explain.add_argument("--json", action="store_true")
     explain.set_defaults(func=cmd_explain)
+
+    index_cmd = sub.add_parser("index", help="Build or update the incremental SQLite inventory index")
+    index_cmd.add_argument("path", nargs="?", default=".")
+    index_cmd.add_argument("--db", help="Override index database path (.fixmem/index.sqlite3)")
+    index_cmd.add_argument("--max-files", type=int, default=index.DEFAULT_MAX_FILES)
+    index_cmd.add_argument("--reset", action="store_true", help="Rebuild entries for this root")
+    index_cmd.add_argument("--json", action="store_true")
+    index_cmd.set_defaults(func=cmd_index)
 
     optimize_cmd = sub.add_parser("optimize", help="Plan a subset of cleanup candidates to reach a target free space (dry-run)")
     optimize_cmd.add_argument("path", nargs="?", default=".")
