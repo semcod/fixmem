@@ -23,3 +23,4 @@ Ticket storage is local file-based for the initial scaffold.
 | ticket-018 | application | IN_PROGRESS | Scan time/memory budgets and cold/warm benchmark |
 | ticket-019 | application | IN_PROGRESS | Static analysis of write operations referencing cache paths |
 | ticket-020 | application | IN_PROGRESS | Stable Python API and JSONL output |
+| ticket-021 | application | IN_PROGRESS | Ecosystem integration report and E2E workflow tests |
