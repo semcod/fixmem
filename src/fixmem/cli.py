@@ -57,33 +57,45 @@ def _failure(args: argparse.Namespace, message: str, code: int = 1) -> int:
     return code
 
 
+def _pressure_status(args: argparse.Namespace) -> int:
+    rows = integrations.pressure_samples(
+        args.pressure, count=args.samples if args.samples is not None else 1, interval=args.interval,
+        inventory=args.inventory, max_age=args.max_index_age if args.max_index_age is not None else 3600,
+        hostguard_policy=args.hostguard_policy,
+    )
+    batch = args.json and not getattr(_emit, "jsonl", False)
+    collected = []
+    passed = True
+    try:
+        for row in rows:
+            if "hostguard" in row:
+                passed &= row["hostguard"]["status"] == "ok"
+            if batch:
+                collected.append(row)
+                continue
+            if args.json:
+                _emit(row, as_json=True)
+            else:
+                fields = " ".join(f"{key}={value if value is not None else 'unknown'}"
+                                  for key, value in row["host"].items())
+                if "hostguard" in row:
+                    fields += f" hostguard={row['hostguard']['status']}"
+                print(f"{row['sampledAt']} {fields} index={row['index']['status']}")
+            sys.stdout.flush()
+    except ValueError as error:
+        return _failure(args, str(error), 2)
+    except KeyboardInterrupt:
+        return _failure(args, "pressure sampling interrupted", 130)
+    if batch:
+        _emit({"schema": "fixmem.pressure-series/v1", "samples": collected}, as_json=True)
+    return int(not passed)
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     if args.pressure is not None:
-        from .pressure import samples
-
-        try:
-            rows = samples(args.pressure, count=args.samples if args.samples is not None else 1,
-                           interval=args.interval if args.interval is not None else 1,
-                           inventory=args.inventory,
-                           max_age=args.max_index_age if args.max_index_age is not None else 3600)
-            if args.json and not getattr(_emit, "jsonl", False):
-                _emit({"schema": "fixmem.pressure-series/v1", "samples": list(rows)}, as_json=True)
-            else:
-                for row in rows:
-                    if args.json:
-                        _emit(row, as_json=True)
-                    else:
-                        host = row["host"]
-                        fields = " ".join(f"{key}={value if value is not None else 'unknown'}"
-                                          for key, value in host.items())
-                        print(f"{row['sampledAt']} {fields} index={row['index']['status']}")
-                    sys.stdout.flush()
-        except ValueError as error:
-            return _failure(args, str(error), 2)
-        except KeyboardInterrupt:
-            return _failure(args, "pressure sampling interrupted", 130)
-        return 0
-    if any(value is not None for value in (args.inventory, args.max_index_age, args.samples, args.interval)):
+        return _pressure_status(args)
+    if any(value is not None for value in (args.inventory, args.max_index_age, args.samples, args.interval,
+                                            args.hostguard_policy)):
         return _failure(args, "sampling options require --pressure PATH", 2)
     payload = memory.memory_status(limit=args.limit)
     if args.json:
@@ -566,17 +578,23 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 
 def cmd_integrations(args: argparse.Namespace) -> int:
-    report = integrations.report()
+    try:
+        report = integrations.report(probes=args.probe, root=args.root, timeout=args.timeout,
+                                     hostguard_policy=args.hostguard_policy)
+    except ValueError as error:
+        return _failure(args, str(error), 2)
     if args.json or getattr(_emit, "jsonl", False):
         _emit(report, as_json=True)
     else:
         for item in report["tools"]:
             state = item["path"] if item["available"] else "not found"
+            if "probe" in item:
+                state += f" ({item['probe']['status']})"
             print(f"{item['name']}: {state}")
         print(f"cache schema: {report['capabilities']['cacheSchema']}; "
               f"LLM required: {report['capabilities']['llmRequired']}; "
               f"network required: {report['capabilities']['networkRequired']}")
-    return 0
+    return int(not report.get("passed", True))
 
 
 def cmd_repro(args: argparse.Namespace) -> int:
@@ -729,6 +747,7 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     status.add_argument("--samples", type=int, help="Foreground sample count from 1 to 1000 (default 1)")
     status.add_argument("--interval", type=_timeout, help="Wait between samples, e.g. 5s (default 1s)")
     status.add_argument("--max-index-age", type=_timeout, help="Index expiry age in seconds (default 3600)")
+    status.add_argument("--hostguard-policy", type=Path, help="Check aggregate pressure against an advisory policy")
     _inventory_option(status)
     status.set_defaults(func=cmd_status)
 
@@ -785,6 +804,11 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
 
     integrations_cmd = sub.add_parser("integrations", help="Report availability of sibling tools and capability boundaries (read-only)")
     integrations_cmd.add_argument("--json", action="store_true")
+    integrations_cmd.add_argument("--probe", choices=integrations.TOOLS, action="append", default=[],
+                                  help="Run a trusted local read-only capability probe (repeatable)")
+    integrations_cmd.add_argument("--root", type=Path, default=Path("."), help="Storage or pressure scope")
+    integrations_cmd.add_argument("--timeout", type=_timeout, default=4, help="Seconds per tool, default 4")
+    integrations_cmd.add_argument("--hostguard-policy", type=Path, help="Required for hostguard check")
     integrations_cmd.set_defaults(func=cmd_integrations)
 
     analyze_cmd = sub.add_parser("analyze", help="Statically find write operations referencing cache paths (read-only)")

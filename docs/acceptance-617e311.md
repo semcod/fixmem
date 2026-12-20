@@ -170,9 +170,29 @@ strace -f -qq -c -e trace=%file,getdents64,fsync,fdatasync -U calls,errors,name 
 
 | ID | Status | What the test establishes |
 | --- | --- | --- |
+| FM-401 | Pass | `test_adapter_probes` checks the four negotiated local queries, read-only host view, unshared network, unavailable tools and backend, invalid schema, policy grants, unsupported versions, size limit and process timeouts. The optional native protocol check is described below. |
 | FM-403 | Partial | `test_cache_contract` passed against two digest-checked candidate schema copies and 67 conformance fixtures including the two project examples. Migration preserves v1 documents and rejects unrecognized versions. An upstream commit and release pipeline pin are outstanding in PLF-005. |
+| FM-404 | Pass | `test_pressure` and `test_adapter_probes` verify finite foreground JSON and streamed JSONL, optional hostguard policy, PSI, storage, missing counters and inventory age and identity. The status command neither schedules future work nor requests swap changes. |
 | FM-405 | Pass | `test_consumers` binds both minimal and fully specified previous call signatures. All 26 exports at tag v0.2.6 (`2b8a51a`) and all 46 at `617e311` remain available. It exercises an import with site packages disabled, JSONL framing, stdout and stderr separation, schema fields, error statuses and child exit 17. Argument compatibility does not waive the additional approval required by FM-112. |
 | FM-407 | Partial | The Linux fleet experiment above ran twice on 104 disposable repositories. The suite also exercises unavailable capabilities and portable safety checks. Native macOS and Windows runs are pending in PLF-003. |
+
+### Optional local probes
+
+The probe run in `016-criteria-adapters-live.log` used an isolated disposable
+root, installed fixos 2.8.0, hostguard 0.1.0, Wellman 0.25.0 and the example
+`wellmanifest/hostguard/examples/linux-host.hostguard.json`. Fixswap was absent
+from PATH. A disposable launcher imported the local fixswap source and used
+its OpenAPI operation contract 0.9.5. This checks its real command interface
+without verifying a distributed fixswap installation. All four responses
+passed validation. The marker and swappiness value were unchanged. The
+probes need trusted executables and can read files visible to the caller.
+No live integration ran by default.
+
+```sh
+fixmem integrations --root "$fixture" --probe fixos --probe fixswap \
+    --probe hostguard --hostguard-policy "$policy" --probe wellman --json
+fixmem status --pressure "$fixture" --samples 2 --interval 1s --jsonl
+```
 
 ### Cache schema and adoption
 

@@ -648,6 +648,36 @@ the last (default one sample, one second between samples). JSON returns
 
 `fixmem integrations --json` reports whether sibling commands (`fixos`, `fixswap`, `hostguard`, `wellman`) are available on PATH and documents capability boundaries. The default does not execute those programs.
 
+Use `--probe` only with trusted tools on PATH. The following examples
+run explicit local queries. They do not install tools or change swap.
+
+```sh
+fixmem integrations --probe fixos --root . --probe fixswap --probe wellman --timeout 4s --json
+fixmem integrations --probe hostguard --hostguard-policy POLICY.json --json
+fixmem status --pressure . --hostguard-policy POLICY.json --samples 2 --jsonl
+```
+
+Each probe shares a deadline between negotiation and the query (default
+4 s, up to 60 s). It requires non-root Linux, unprivileged user namespaces,
+`/usr/bin/bwrap` and `/usr/bin/prlimit`. The process gets a read-only host
+view, private temporary space, isolated networking and a minimal environment.
+It can still read host files. Use the separate reproduction backend for
+testing producers. The adapter caps stdout at 256 KiB per invocation and
+discards stderr. It returns validated summary fields. A missing tool, old
+version, invalid response, partial scan, timeout or other failed probe sets
+a per-tool status and returns exit 1. There is no unconfined retry.
+
+| Tool | Negotiated range | Local capability |
+| --- | --- | --- |
+| fixos | 2.8.0 to below 3.0.0 | Storage triage v1 for one root, at most 256 entries and one second of scanning |
+| fixswap | Contract 0.9.5 to below 0.10.0 | OpenAPI local memory status and a read-only status result with apply disabled |
+| hostguard | 0.1.x | Policy v1 and aggregate snapshot v1 through `check`, returning counts from a proposed cycle |
+| wellman | 0.25.0 to below 1.0.0 | Registered standard count and presence of the cache pack |
+
+Use an observe-only live-host policy without kill or block grants. No process
+list, event delivery or enforcement is enabled. Repeated pressure samples
+use at least the policy interval. The policy is read once per invocation.
+
 ## Ownership boundaries
 
 - `semcod/fixswap` owns swap preference policy and bounded page recovery.
