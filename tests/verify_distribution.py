@@ -330,6 +330,11 @@ def workflow(binary, folder, version):
     command = [sys.executable, "build.py"]
     observed = report("observe", root, "--", *command)
     require(observed["complete"] and observed["exitCode"] == 0, "observation incomplete")
+    # Delayed allocation can change st_blocks after close without changing
+    # the file's contents or timestamps. Settle this fixture before indexing
+    # so the stale-input test below isolates a change to the producer.
+    with (root / ".pytest_cache/state").open("rb") as output:
+        os.fsync(output.fileno())
     observed_file = save("observed", observed)
     report("audit", root, "--write")
     stamp = (root / ".cache").stat().st_mtime_ns
@@ -404,8 +409,9 @@ def workflow(binary, folder, version):
     stale = report("classify", root / ".pytest_cache", "--evidence", repro_file)["results"][0]
     require(not stale["regenerationVerified"], "stale producer input accepted")
     stale_plan = report("clean", root, "--optimization-plan", plan_path, *options, "--dry-run", expected=(1,))
-    require(stale_plan["passed"] is False and "regeneration inputs changed" in stale_plan["error"],
-            "stale measured selection accepted")
+    require(stale_plan["passed"] is False, "stale measured selection accepted")
+    require("regeneration inputs changed" in stale_plan.get("error", ""),
+            f"unexpected reason for rejecting stale selection: {stale_plan.get('error')}")
     (root / "source.txt").write_text("data")
     (root / "settings.py").write_text("from pathlib import Path\nRUNTIME = Path('elsewhere')\n")
     changed = report("classify", root / "runtime/custom-index", *evidence)["results"][0]

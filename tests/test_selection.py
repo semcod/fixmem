@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import cachefile, cli, index, inputs, open_inventory, optimize, repro, safety, selection, storage
+from fixmem import accounting, cachefile, cli, index, inputs, open_inventory, optimize, repro, safety, selection, storage
 
 
 class SelectionTests(unittest.TestCase):
@@ -77,6 +77,28 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed"):
             selection.reviewed_cleanup(self.root, report)
         self.assertTrue((self.root / ".pytest_cache").is_dir())
+
+    def test_change_in_allocated_blocks_alone_invalidates_selection(self):
+        self.project()
+        plan = self.plan()
+        selected, = plan["selected"]
+        target = self.root / selected["path"] / "state"
+        original = accounting.live_files
+
+        def reallocated(path):
+            for name, size, allocated, links, device, inode in original(path):
+                if Path(name) == target:
+                    allocated += 4096
+                yield name, size, allocated, links, device, inode
+
+        with patch.object(accounting, "live_files", side_effect=reallocated), \
+                patch.object(storage, "_remove", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "selected operation changed"):
+                selection.reviewed_cleanup(self.root, plan)
+            with self.assertRaisesRegex(ValueError, "selected operation changed"):
+                self.apply(plan)
+        self.assertEqual(target.read_bytes(), b"disposable")
+        self.assertFalse((self.root / ".fixmem").exists())
 
     def test_recheck_measured_input_after_receipt_io(self):
         plan = self.plan(repro_reports=[self.measured()], require_offline_repro=True)
