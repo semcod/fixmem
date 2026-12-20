@@ -30,7 +30,7 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 - [x] Reuse indexed directory listings and sizes during incremental audit.
 - [x] Resume a wide directory within file, elapsed time and sampled RSS budgets.
 - [ ] Detect deep in-place changes without a new full inventory traversal.
-- [ ] Bound CPU and I/O, and extend resource budgets to report generation.
+- [x] Apply cooperative CPU and I/O budgets to indexing and incremental reports.
 
 ### Provenance and regeneration
 

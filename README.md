@@ -42,6 +42,7 @@ fixmem audit [PATH] --json                   # find undeclared cache/build paths
 fixmem audit [PATH] --write                  # merge safe discovered entries into .cache
 fixmem audit [PATH] --write --include-review # also write build/dist/node_modules-style review entries
 fixmem audit [PATH] --recursive --include-nested # include projects nested inside a project/repository
+fixmem audit PATH --incremental --resume --timeout 30s --memory-budget 64MiB --cpu-budget 10s --io-budget 32MiB --json
 fixmem discover [PATH] --recursive --include-nested --json
 fixmem xdg --json                           # XDG cache/state/data/config roots and cache entries
 fixmem integrations --json                  # sibling tool availability and capability boundaries
@@ -69,6 +70,11 @@ By default `--write`/`reconcile --apply` adds only safe cache suggestions; revie
 `fixmem analyze PATH --json` statically scans Python AST and JS/TS/shell source lines (read-only) for write/mkdir/remove operations referencing known cache names such as `.pytest_cache`, `__pycache__`, `build`, `node_modules` or `work`. Findings include file/line evidence, suggested disposition/cleanup and a review requirement; no file is modified.
 
 `fixmem observe PATH -- COMMAND...` snapshots the tree before and after running a command (`--max-files`, `--max-seconds`, `--max-memory-mb` add scan budgets and `stoppedReason`) (skipping VCS internals) and reports created, modified and deleted paths. Newly created known cache directories/files and `CACHEDIR.TAG` markers become reviewable candidates; other new files stay in `unknownCreated` and are never treated as deletions. `--max-files` marks truncated snapshots as incomplete, and the command's exit code is returned.
+
+Incremental audit and index accept cooperative --cpu-budget and --io-budget
+limits. The latter uses Linux storage counters. Retry a stopped audit with
+--resume to finish indexing or rebuild its report. See the [limits and
+checkpoint behavior](docs/scan-integrity-016.md#resource-budget-validation).
 
 ### Measured regeneration costs
 

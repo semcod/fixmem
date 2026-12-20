@@ -13,7 +13,8 @@ from . import (
     __version__, analysis, audit, cachefile, diagnostics, index, integrations,
     memory, observe, optimize, regeneration, repro, storage, xdg,
 )
-from .inventory import Inventory, open_inventory
+from .budget import BudgetExceeded, ScanBudget
+from .inventory import Inventory, StaleListing, open_inventory
 
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
@@ -63,11 +64,18 @@ def _timeout(value: str) -> float:
     return seconds
 
 
+def _resource_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--cpu-budget", type=_timeout, help="Process CPU time, e.g. 2s")
+    parser.add_argument("--io-budget", type=optimize.parse_size,
+                        help="Process storage reads and writes on Linux, e.g. 32MiB")
+
+
 def _audit_options(parser: argparse.ArgumentParser) -> None:
+    _resource_options(parser)
     parser.add_argument("--incremental", action="store_true", help="Update and read .fixmem/index.sqlite3")
     parser.add_argument("--resume", action="store_true", help="Resume a checkpointed inventory")
-    parser.add_argument("--timeout", type=_timeout, help="Inventory time budget, e.g. 30s")
-    parser.add_argument("--memory-budget", type=optimize.parse_size, help="Inventory RSS budget, e.g. 64MiB")
+    parser.add_argument("--timeout", type=_timeout, help="Scan and report time budget, e.g. 30s")
+    parser.add_argument("--memory-budget", type=optimize.parse_size, help="Scan and report RSS budget, e.g. 64MiB")
     parser.add_argument("--max-files", type=int, help="Maximum new inventory entries per invocation")
 
 
@@ -81,23 +89,50 @@ def _audit_report(root: Path, args: argparse.Namespace, inventory: Inventory | N
     return report
 
 
+def _incremental_audit(root: Path, args: argparse.Namespace) -> dict[str, Any]:
+    memory_mb = None if args.memory_budget is None else args.memory_budget / 1024**2
+    budget = ScanBudget(args.max_files, args.timeout, memory_mb, args.cpu_budget, args.io_budget)
+    scan = index.scan_with_budget(root, budget, resume=args.resume, resume_report=True)
+    while scan["complete"]:
+        try:
+            budget.check_report()
+            with open_inventory(scan, budget=budget) as inventory:
+                report = _audit_report(root, args, inventory)
+            budget.check_report()
+        except BudgetExceeded as error:
+            index.report_checkpoint(scan, pending=True)
+            reason = str(error)
+            break
+        except StaleListing:
+            if not scan["resumedReport"]:
+                raise
+            # One retry under the original limits, never loop on a changing tree.
+            scan = index.scan_with_budget(root, budget)
+            scan["restartedAfterChange"] = True
+            continue
+        if scan["resumedReport"]:
+            index.report_checkpoint(scan, pending=False)
+        report.update(complete=True, inventory=scan, resources=budget.usage())
+        return report
+    else:
+        reason = scan["stoppedReason"]
+    return {"schema": "fixmem.incomplete-audit/v1", "root": str(root), "complete": False,
+            "phase": "report" if scan["complete"] else "inventory",
+            "stoppedReason": reason, "resources": budget.usage(), "passed": False, "inventory": scan}
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     root = Path(args.path).resolve()
     if args.incremental or args.resume:
         if args.write:
             raise ValueError("incremental audit is report-only, run --write separately on live data")
-        memory_mb = None if args.memory_budget is None else args.memory_budget / 1024**2
-        scan = index.build_index(root, resume=args.resume, max_seconds=args.timeout,
-                                 max_memory_mb=memory_mb, max_files=args.max_files)
-        if not scan["complete"]:
-            _emit({"schema": "fixmem.incomplete-audit/v1", "root": str(root), "complete": False,
-                   "passed": False, "inventory": scan}, as_json=args.json)
+        report = _incremental_audit(root, args)
+        if not report["complete"]:
+            _emit(report, as_json=args.json)
             return 1
-        with open_inventory(scan) as inventory:
-            report = _audit_report(root, args, inventory)
-        report.update(complete=True, inventory=scan)
     else:
-        if any(value is not None for value in (args.timeout, args.memory_budget, args.max_files)):
+        if any(value is not None for value in (args.timeout, args.memory_budget, args.max_files,
+                                               args.cpu_budget, args.io_budget)):
             raise ValueError("audit budgets require --incremental or --resume")
         report = _audit_report(root, args)
     if args.write:
@@ -358,6 +393,7 @@ def cmd_index(args: argparse.Namespace) -> int:
     report = index.build_index(
         Path(args.path), db_path=Path(args.db) if args.db else None,
         max_files=args.max_files, reset=args.reset, resume=args.resume,
+        max_cpu_seconds=args.cpu_budget, max_io_bytes=args.io_budget,
         max_seconds=args.max_seconds, max_memory_mb=args.max_memory_mb,
     )
     if args.json:
@@ -366,7 +402,7 @@ def cmd_index(args: argparse.Namespace) -> int:
         print(f"index: {report['database']} entries={report['rootEntries']} "
               f"scanned={report['scanned']} reused={report['reused']} added={report['added']} "
               f"changed={report['changed']} removed={report['removed']} "
-              f"complete={report['complete']}")
+              f"complete={report['complete']} stoppedReason={report['stoppedReason']}")
     return 0 if report["complete"] else 1
 
 
@@ -631,6 +667,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_cmd.set_defaults(func=cmd_analyze)
 
     index_cmd = sub.add_parser("index", help="Build or update the incremental SQLite inventory index")
+    _resource_options(index_cmd)
     index_cmd.add_argument("path", nargs="?", default=".")
     index_cmd.add_argument("--db", help="Override index database path (.fixmem/index.sqlite3)")
     index_cmd.add_argument("--max-files", type=int, default=index.DEFAULT_MAX_FILES)

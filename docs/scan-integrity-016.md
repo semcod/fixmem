@@ -132,7 +132,7 @@ It never writes declarations. Run a separate live audit for --write.
   entries on Linux. SQLite operations, blocking filesystem calls and
   report generation can exceed these soft scan limits.
 - A budget stop or unreadable directory returns status 1 with complete
-  false and inventory.stoppedReason. No partial candidate list is emitted.
+  false and stoppedReason. No partial candidate list is emitted.
   Before reading a stored listing, fixmem checks directory identity and
   timestamps. A stale listing requires a fresh scan. In-place file changes
   can leave parent timestamps unchanged, so refresh after external writes.
@@ -160,3 +160,25 @@ The project copy is a working-directory boundary only. It cannot restrict
 the command's access to other files, credentials or the network.
 
 The integrated Python 3.12 suite passed 148 tests and 11 subtests.
+
+## Resource budget validation
+
+CPU time is measured by the process clock. The optional Linux storage budget
+uses the sum of read_bytes and write_bytes in /proc/self/io. Cached reads
+are excluded. Missing counters stop a requested check. During SQLite writes
+the scanner reserves half the I/O budget for checkpointing the write-ahead
+log, scales the page cache and samples more frequently after bursts.
+
+These are cooperative limits. Blocking calls, final commits and serialization
+may exceed them. CPU time spent by separate helper processes is excluded.
+A stopped report emits no partial candidates. Resume restarts reporting
+against the pinned generation, reindexing if the root or a visited listing
+changed. The report itself is rebuilt from the beginning.
+
+A three-call Linux test indexed 32,034 entries in one generation. A CPU
+budget of 0.05 seconds stopped after 2,023 entries with 0.0533 seconds
+measured including checkpoint work. The next 1 MiB I/O budget processed
+913 entries with 928 KiB measured. A larger budget completed the remaining
+29,098 entries. Before bounding the SQLite cache the same 1 MiB test
+measured 5,193,728 bytes. Python 3.10, 3.12 and 3.13 each passed 158 tests
+and 11 subtests for this change.

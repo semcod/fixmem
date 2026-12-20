@@ -263,9 +263,13 @@ def audit_project(root: Path, *, include_hidden: bool = True,
         document = cachefile.load_cache(root)
         patterns = [entry["pattern"] for entry in document["entries"]]
         declared_paths, checks = _check_matches(root, document)
+    if inventory is not None:
+        inventory.check_budget()
     mounts = compose.inspect(root)
     discovered = []
     for candidate in discover_cache_candidates(root, include_hidden=include_hidden, inventory=inventory):
+        if inventory is not None:
+            inventory.check_budget(boundary=False)
         candidate = dict(candidate)
         candidate["coverage"] = declaration_coverage(candidate["path"], declared_paths, patterns)
         candidate["declared"] = candidate["coverage"] == "full"

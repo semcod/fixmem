@@ -26,3 +26,7 @@ FM-012 continuation after PR #21. Bind opt-in optimizer timing samples to
 the current project, relative path and reproduced content. Keep estimation
 as a labelled fallback. Never execute commands in optimize or remove source
 data. Test reproduction only with trusted commands in disposable fixtures.
+
+Continuation for shared CPU, storage I/O, RSS and elapsed-time limits during
+index traversal and incremental audit. Preserve checkpoints across resource
+stops, including cuts between indexing and report generation.

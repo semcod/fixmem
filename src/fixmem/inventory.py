@@ -8,8 +8,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .budget import BudgetExceeded, ScanBudget
 
 SCHEMA_VERSION = "5"
+
+
+class StaleListing(ValueError):
+    """A stored directory listing needs a new scan."""
 
 
 def directory_stamp(path: Path) -> str:
@@ -20,13 +25,20 @@ def directory_stamp(path: Path) -> str:
 
 
 class Inventory:
-    def __init__(self, connection: sqlite3.Connection, root: Path, generation: int):
+    def __init__(self, connection: sqlite3.Connection, root: Path, generation: int,
+                 budget: ScanBudget | None = None):
         self.connection = connection
         self.root = root
         self.generation = generation
+        self.budget = budget
+
+    def check_budget(self, *, boundary: bool = True) -> None:
+        if self.budget is not None:
+            self.budget.check_report(boundary=boundary)
 
     def children(self, directory: Path, kind: str) -> Iterator[str]:
         """Iterate direct child names from a completed generation in lexical order."""
+        self.check_budget()
         relative = directory.relative_to(self.root).as_posix()
         parent = "" if relative == "." else relative
         prefix = parent + "/" if parent else ""
@@ -40,12 +52,17 @@ class Inventory:
             stamp = self.connection.execute(
                 "SELECT value FROM meta WHERE key=?", (f"root-stamp:{self.root}",)
             ).fetchone()[0]
-        if directory_stamp(directory) != stamp:
-            raise ValueError(f"directory listing has changed, refresh inventory: {directory}")
+        try:
+            current = directory_stamp(directory)
+        except OSError as error:
+            raise StaleListing(f"directory unavailable, refresh inventory: {directory}") from error
+        if current != stamp:
+            raise StaleListing(f"directory listing has changed, refresh inventory: {directory}")
         for (path,) in self.connection.execute(
             "SELECT path FROM entries WHERE root=? AND parent=? AND kind=? ORDER BY path",
             (str(self.root), parent, kind),
         ):
+            self.check_budget(boundary=False)
             name = path[len(prefix):]
             if not path.startswith(prefix) or "/" in name or name in {"", ".", ".."}:
                 raise ValueError("invalid indexed child path")
@@ -69,6 +86,7 @@ class Inventory:
 
     def measure(self, path: Path) -> dict[str, int] | None:
         """Use a bounded primary-key range, without interpreting paths as globs."""
+        self.check_budget()
         relative = path.relative_to(self.root).as_posix()
         key = (str(self.root), relative)
         row = self.connection.execute(
@@ -106,7 +124,7 @@ class Inventory:
 
 
 @contextmanager
-def open_inventory(report: dict[str, Any]) -> Iterator[Inventory]:
+def open_inventory(report: dict[str, Any], *, budget: ScanBudget | None = None) -> Iterator[Inventory]:
     """Refuse partial or superseded reports. Filesystem changes require a new scan."""
     if not report.get("complete"):
         raise ValueError("incomplete inventory")
@@ -131,6 +149,19 @@ def open_inventory(report: dict[str, Any]) -> Iterator[Inventory]:
                                  (f"generation:{root}", f"complete:{root}")))
         if any(values.get(f"{name}:{root}") != str(generation) for name in ("generation", "complete")):
             raise ValueError("incomplete or superseded inventory generation")
-        yield Inventory(db, root, generation)
+        reason = None
+        if budget is not None:
+            def check_sql() -> int:
+                nonlocal reason
+                reason = budget.stop(report=True)
+                return int(reason is not None)
+
+            db.set_progress_handler(check_sql, 10000)
+        try:
+            yield Inventory(db, root, generation, budget)
+        except sqlite3.OperationalError as error:
+            if reason:
+                raise BudgetExceeded(reason) from error
+            raise
     finally:
         db.close()

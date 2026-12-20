@@ -7,11 +7,11 @@ import re
 import sqlite3
 import stat
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import observe
+from .budget import ScanBudget
 from .inventory import SCHEMA_VERSION, directory_stamp
 
 DEFAULT_MAX_FILES = observe.DEFAULT_MAX_FILES
@@ -73,7 +73,8 @@ def _connect(path: Path) -> sqlite3.Connection:
         # A pre-v4 queue cannot attest metadata for already visited directories.
         connection.execute("DELETE FROM pending")
     connection.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+        "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value!=excluded.value",
         (SCHEMA_VERSION,),
     )
     connection.commit()
@@ -104,25 +105,9 @@ def _mount_ids() -> dict[str, int]:
     return result
 
 
-@dataclass
-class _Budget:
-    remaining: int | None
-    deadline: float | None
-    memory_mb: float | None
-
-    def stop(self, *, sample_memory: bool = True) -> str | None:
-        if self.remaining is not None and self.remaining <= 0:
-            return "max-files"
-        if self.deadline is not None and time.monotonic() >= self.deadline:
-            return "max-seconds"
-        if sample_memory and self.memory_mb is not None and observe.rss_bytes() > self.memory_mb * 1024 * 1024:
-            return "max-memory"
-        return None
-
-
 def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
                     generation: int, reset: bool, mounts: dict[str, int],
-                    budget: _Budget, stamp: str | None) -> tuple[int, int, int, str | None, str]:
+                    budget: ScanBudget, stamp: str | None) -> tuple[int, int, int, str | None, str]:
     """Stream a directory. The caller rolls back this unit on any read error."""
     current = root / relative
     if current.resolve() != current or not current.is_relative_to(root):
@@ -136,12 +121,12 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
     mount_id = next((mounts[str(folder)] for folder in (current, *current.parents)
                      if str(folder) in mounts), None)
     with os.scandir(current) as iterator:
-        for position, entry in enumerate(iterator):
+        for entry in iterator:
             if entry.name in observe.OBSERVE_SKIP and entry.is_dir(follow_symlinks=False):
                 continue
             path = entry.name if not relative else f"{relative}/{entry.name}"
             key = (str(root), path)
-            stopped = budget.stop(sample_memory=position > 0 and position % 128 == 0)
+            stopped = budget.stop(boundary=False)
             if stopped and stopped != "max-files":
                 break
             # scandir order is not stable. Never skip by ordinal on resume.
@@ -194,7 +179,15 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
 def build_index(root: Path, *, db_path: Path | None = None, max_files: int | None = DEFAULT_MAX_FILES,
                 reset: bool = False, resume: bool = False,
                 max_seconds: float | None = None,
-                max_memory_mb: float | None = None) -> dict[str, Any]:
+                max_memory_mb: float | None = None, max_cpu_seconds: float | None = None,
+                max_io_bytes: int | None = None) -> dict[str, Any]:
+    budget = ScanBudget(max_files, max_seconds, max_memory_mb, max_cpu_seconds, max_io_bytes)
+    return scan_with_budget(root, budget, db_path=db_path, reset=reset, resume=resume)
+
+
+def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = None,
+                     reset: bool = False, resume: bool = False,
+                     resume_report: bool = False) -> dict[str, Any]:
     root = Path(root).resolve()
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
@@ -202,10 +195,14 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int | Non
         raise ValueError("--reset and --resume cannot be combined")
     database = Path(db_path).expanduser().absolute() if db_path else root / INDEX_RELATIVE_PATH
     started = time.time()
-    deadline = time.monotonic() + max_seconds if max_seconds is not None else None
     mounts = _mount_ids()
     connection = _connect(database)
     try:
+        # Bound dirty pages still waiting for the WAL when a scan stops.
+        if budget.io_limit is not None:
+            cache_kib = min(2048, max(32, budget.io_limit // (16 * 1024)))
+            connection.execute(f"PRAGMA cache_size=-{cache_kib}")
+            budget.reserve_wal = True
         # Serialize writers. Only a committed directory may leave the queue.
         connection.execute("BEGIN IMMEDIATE")
         key = (str(root),)
@@ -217,6 +214,17 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int | Non
         reset_key = f"reset:{root}"
         stamp_key = f"root-stamp:{root}"
         root_stamp = directory_stamp(root)
+        report_only = False
+        if resume and resume_report and first is None:
+            marker = connection.execute(
+                "SELECT value FROM meta WHERE key=?", (f"audit-pending:{root}",)
+            ).fetchone()
+            if marker:
+                current = connection.execute(
+                    "SELECT count(*) FROM meta WHERE key IN (?,?) AND value=?",
+                    (f"generation:{root}", f"complete:{root}", marker[0])
+                ).fetchone()[0]
+                report_only = resumed = current == 2
         if resumed:
             generation = int(connection.execute(
                 "SELECT value FROM meta WHERE key=?", (f"generation:{root}",)
@@ -228,13 +236,15 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int | Non
                 "SELECT value FROM meta WHERE key=?", (stamp_key,)
             ).fetchone()
             restarted = previous_stamp != (root_stamp,)
-            if not restarted and first[2] is not None:
+            if not restarted and first is not None and first[2] is not None:
                 try:
                     restarted = first[2] != directory_stamp(root / first[1])
                 except OSError:
                     restarted = True
             resumed = not restarted
         if not resumed:
+            report_only = False
+            connection.execute("DELETE FROM meta WHERE key=?", (f"audit-pending:{root}",))
             generation = _next_generation(connection, str(root))
             connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (stamp_key, root_stamp))
             connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (reset_key, str(int(reset))))
@@ -244,7 +254,6 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int | Non
         errors: list[str] = []
         stopped_reason = None
         directories = 0
-        budget = _Budget(max_files, deadline, max_memory_mb)
         while row := connection.execute(pending_sql, key).fetchone():
             stopped_reason = budget.stop()
             if stopped_reason:
@@ -281,9 +290,9 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int | Non
                 if int(latest[0]) != generation:
                     raise ValueError("index scan superseded by a newer generation")
         pending = connection.execute("SELECT COUNT(*) FROM pending WHERE root=?", key).fetchone()[0]
-        truncated = stopped_reason in ("max-files", "max-seconds", "max-memory")
+        truncated = stopped_reason is not None and not errors
         complete = not pending and not errors and not truncated
-        if complete:
+        if complete and not report_only:
             deleted = connection.execute(
                 "DELETE FROM entries WHERE root=? AND generation!=?", (*key, generation)
             )
@@ -294,16 +303,19 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int | Non
         connection.commit()
     finally:
         connection.close()
+        budget.reserve_wal = False
     return {
         "schema": "fixmem.index/v1",
         "root": str(root),
         "database": str(database),
         "generation": generation,
         "resumed": resumed,
+        "resumedReport": report_only,
         "restartedAfterChange": restarted,
         "complete": complete,
         "truncated": truncated,
         "stoppedReason": stopped_reason,
+        "resources": budget.usage(),
         "pendingDirectories": pending,
         "errors": errors,
         "scanned": scanned,
@@ -316,6 +328,27 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int | Non
         "indexedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
         "projectDataReadOnly": True,
     }
+
+
+def report_checkpoint(scan: dict[str, Any], *, pending: bool) -> None:
+    """Never update a newer writer's checkpoint after a read-only audit."""
+    connection = _connect(Path(scan["database"]))
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        root = scan["root"]
+        generation = str(scan["generation"])
+        marker = f"audit-pending:{root}"
+        if pending:
+            connection.execute(
+                "INSERT OR REPLACE INTO meta(key,value) SELECT ?,value FROM meta WHERE key=? AND value=?",
+                (marker, f"generation:{root}", generation),
+            )
+        else:
+            connection.execute("DELETE FROM meta WHERE key=? AND value=?", (marker, generation))
+        connection.commit()
+    finally:
+        connection.close()
+
 
 def benchmark(root: Path, *, max_files: int = DEFAULT_MAX_FILES,
               max_seconds: float | None = None) -> dict[str, Any]:
