@@ -24,6 +24,8 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Escape literal filenames in audit, reconcile and observe suggestions. Keep unrepresentable names out of generated declarations.
+- Stream live discovery, source analysis, disk-image enumeration and declaration validation on wide directories.
 - Recheck original output contents after reproduction and bind evidence to command arguments and the executable identity.
 - Project updates, observation and cleanup reject linked project roots and ancestors. Direct declaration validation preserves link identity.
 - Stream declaration checks with exact counts and bounded samples. Git tracking queries page through a private file and respect explicit Linux audit memory limits.

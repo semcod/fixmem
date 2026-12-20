@@ -21,10 +21,12 @@ from .inventory import Inventory, StaleListing, open_inventory, open_snapshot
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
     if as_json:
+        # POSIX names may contain surrogate-escaped bytes. Keep the stream
+        # valid UTF-8 even when stdout uses the surrogateescape error handler.
         if getattr(_emit, "jsonl", False):
-            print(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+            print(json.dumps(value, sort_keys=True, separators=(",", ":")))
         else:
-            print(json.dumps(value, indent=2, ensure_ascii=False, sort_keys=True))
+            print(json.dumps(value, indent=2, sort_keys=True))
     else:
         print(value if isinstance(value, str) else json.dumps(value, indent=2, ensure_ascii=False))
 
@@ -260,9 +262,9 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
         entry = {
             "root": str(project),
             "missingCacheFile": not report["cacheFile"]["exists"],
-            "undeclared": [item["suggestedEntry"] for item in report["undeclared"]],
+            "undeclared": [item["suggestedEntry"] for item in report["undeclared"] if item["suggestedEntry"]],
             "reviewRequired": [
-                {"pattern": item["suggestedEntry"]["pattern"], "reason": item.get("reviewReason")}
+                {"pattern": item["suggestedPattern"], "path": item["path"], "reason": item.get("reviewReason")}
                 for item in report["undeclared"] if item.get("reviewRequired")
             ],
             "dangerousRules": report.get("dangerousRules", []),

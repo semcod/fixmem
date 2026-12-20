@@ -3,11 +3,27 @@
 from __future__ import annotations
 
 from fnmatch import fnmatchcase
+from glob import escape
 from pathlib import Path
 from typing import Iterator
 
 from . import fileio
 from .inventory import Inventory
+
+
+def suggestion(relative: str, *, children: bool = False) -> str | None:
+    """Keep actual filenames literal. Only an explicit child selector may expand."""
+    if (not relative.strip() or "\\" in relative or relative[1:2] == ":"
+            or any(part in {"", ".", ".."} for part in relative.split("/"))
+            or not relative.isprintable()):
+        return None
+    pattern = escape(relative) + ("/*" if children else "")
+    return pattern if len(pattern) <= 512 else None
+
+
+def has_literal_parent(pattern: str, parent: str) -> bool:
+    """A missing explicit descendant can still narrow a proposed parent rule."""
+    return pattern.startswith(escape(parent.rstrip("/")) + "/")
 
 
 def _expand(parts: tuple[str, ...], position: int = 0) -> Iterator[int]:

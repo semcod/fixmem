@@ -11,7 +11,7 @@ from typing import Any
 
 from . import accounting, cachefile, compose, correlation, profiles, provenance, safety, storage
 from .fileio import checked_path, linked as is_linked, regular_header, walk_live
-from .patterns import grouped, matches
+from .patterns import grouped, has_literal_parent, matches, suggestion
 from .inventory import Inventory
 from .profiles import KNOWN_DIRS as KNOWN_DIRS, KNOWN_FILES as KNOWN_FILES, SPECIAL_PATHS as SPECIAL_PATHS
 
@@ -37,14 +37,14 @@ def declaration_coverage(path: str, declared_paths: set[str], patterns: list[str
         return "full"
     prefix = path.rstrip("/") + "/"
     if any(item.startswith(prefix) for item in declared_paths) or any(
-        pattern.startswith(prefix) for pattern in patterns
+        has_literal_parent(pattern, path) for pattern in patterns
     ):
         return "partial"
     return "none"
 
 
 def _configured(relative: str, kind: str) -> dict[str, Any]:
-    return {"path": relative, "suggestedPattern": relative, "kind": kind,
+    return {"path": relative, "suggestedPattern": suggestion(relative), "kind": kind,
             "disposition": "generated", "cleanup": "manual", "confidence": "low",
             "source": "manifest",
             "reason": "Project configuration names this output. Verify regeneration before cleanup."}
@@ -78,7 +78,7 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
             if workspace and (relative in ancestors or relative in related.paths or profile_rules):
                 return False
             candidates.append({"path": relative, "kind": kind, **signal,
-                               "suggestedPattern": f"{relative}/*" if workspace else relative,
+                               "suggestedPattern": suggestion(relative, children=workspace),
                                "confidence": "low" if workspace else "high"})
         elif relative in hints:
             candidate = _configured(relative, kind)
@@ -139,7 +139,7 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
                for parent in Path(name).parents):
             continue
         unique[name] = {
-            "path": name, "suggestedPattern": name, "kind": related.kinds[name],
+            "path": name, "suggestedPattern": suggestion(name), "kind": related.kinds[name],
             "disposition": "evidence", "cleanup": "never", "confidence": "low",
             "source": "output-evidence", "evidenceOnly": True,
             "reason": "Output mentioned by a supplied report. Retain until explicitly reviewed.",
@@ -384,7 +384,7 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
         below = descendants.get(name, set())
         if not candidate["declared"] and document:
             for entry in document["entries"]:
-                if entry["pattern"].startswith(name + "/"):
+                if has_literal_parent(entry["pattern"], name):
                     below.add((entry["disposition"], entry["cleanup"]))
         candidate["coverage"] = "full" if candidate["declared"] else "partial" if below else "none"
         candidate["suggestedEntry"] = {
@@ -394,12 +394,15 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
             "cleanup": candidate["cleanup"],
             "reason": candidate["reason"],
         }
-        if candidate.get("evidenceOnly"):
+        if candidate.get("evidenceOnly") or candidate["suggestedPattern"] is None:
             candidate["suggestedEntry"] = None
         protection = mounts.reason(root / candidate["path"])
         if protection:
             candidate["protection"] = protection
             candidate["evidence"].append({"source": "compose", "reason": protection})
+        elif candidate["suggestedPattern"] is None:
+            protection = "unrepresentable-path"
+            candidate["protection"] = protection
         elif not candidate["declared"] and below - {policy}:
             protection = "conflicting-descendant-policy"
             candidate["protection"] = protection
@@ -475,6 +478,9 @@ def _suggestions_locked(root: Path, project: str | None, include_review: bool,
     seen: set[str] = set()
     for item in report["undeclared"]:
         if item.get("evidenceOnly"):
+            continue
+        if item["suggestedEntry"] is None:
+            skipped_review.append({"path": item["path"], "pattern": None, "reason": item["reviewReason"]})
             continue
         entry = dict(item["suggestedEntry"])
         if entry["pattern"] in seen:

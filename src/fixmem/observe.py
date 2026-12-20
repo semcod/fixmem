@@ -11,6 +11,7 @@ from typing import Any, Sequence
 
 from . import audit, correlation, profiles, safety
 from .fileio import checked_path
+from .patterns import suggestion
 
 OBSERVE_SKIP = {".git", ".hg", ".svn", ".fixmem", ".subactor", ".worktrees"}
 DEFAULT_MAX_FILES = 200_000
@@ -123,10 +124,11 @@ def _candidate(path: str, kind: str, root: Path) -> dict[str, Any] | None:
     if info is None or (Path(path).name == "work" and not tagged):
         return None
     review = Path(path).name in audit.REVIEW_DIR_NAMES or info["cleanup"] != "after-success"
-    return {**info, "path": path, "kind": kind, "suggestedPattern": path,
+    pattern = suggestion(path)
+    return {**info, "path": path, "kind": kind, "suggestedPattern": pattern,
             "confidence": "high", "category": profiles.category(Path(path).name),
             "source": "observed-cachedir-tag" if tagged else "observed",
-            "reviewRequired": review, "regenerationVerified": False}
+            "reviewRequired": review or pattern is None, "regenerationVerified": False}
 
 
 def classify_created(created: list[str], after: dict[str, Any], root: Path) -> list[dict[str, Any]]:
