@@ -467,12 +467,18 @@ def _show_optimize(report, args) -> int:
     return 0 if report["targetAchieved"] and report["complete"] else 1
 
 
-def _command_options(parser: argparse.ArgumentParser) -> None:
+def _command_options(parser: argparse.ArgumentParser, root_parser: argparse.ArgumentParser) -> None:
+    def command_path(value):
+        # v1 validated the options following a command root at runtime.
+        # Keep its machine-readable exit code without reparsing child arguments.
+        root_parser.command_path_seen = True
+        return Path(value)
+
     _resource_options(parser)
     parser.add_argument("--timeout", type=_timeout, help="Command-only timeout in seconds")
     parser.add_argument("--operation-timeout", type=_timeout, help="Total time including preparation and verification")
     parser.add_argument("--memory-budget", type=optimize.parse_size, help="Cooperative RSS limit including workers")
-    parser.add_argument("path", nargs="?", type=Path, default=Path("."))
+    parser.add_argument("path", nargs="?", type=command_path, default=Path("."))
     parser.epilog = "Append -- COMMAND [ARG ...] to run the trusted command exactly once."
 
 
@@ -823,7 +829,7 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     repro_cmd.add_argument("--remove", action="append", default=[])
     repro_cmd.add_argument("--input", action="append", default=[], metavar="REL",
                            help="Bind the measurement to a local source file (repeatable)")
-    _command_options(repro_cmd)
+    _command_options(repro_cmd, parser)
     repro_cmd.set_defaults(func=cmd_repro)
 
     integrations_cmd = sub.add_parser("integrations", help="Report availability of sibling tools and capability boundaries (read-only)")
@@ -896,7 +902,7 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     observe_cmd.add_argument("--max-memory-mb", type=float)
     observe_cmd.add_argument("--trace-writes", action="store_true",
                              help="Attribute scoped write syscalls to PIDs using Linux strace")
-    _command_options(observe_cmd)
+    _command_options(observe_cmd, parser)
     observe_cmd.set_defaults(func=cmd_observe)
 
     xdg_cmd = sub.add_parser("xdg", help="Show XDG cache/state/data/config roots and cache entries (read-only)")
@@ -1060,7 +1066,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parser.parse_args(options if supervised else cleaned)
     except ValueError as error:
-        return _failure(argparse.Namespace(json=machine), str(error), 2)
+        code = 1 if supervised and getattr(parser, "command_path_seen", False) else 2
+        return _failure(argparse.Namespace(json=machine), str(error), code)
     # Never parse child options or separators as fixmem flags.
     if supervised:
         args.child = cleaned[len(options) + 1:]

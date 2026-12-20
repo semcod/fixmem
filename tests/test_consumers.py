@@ -150,6 +150,23 @@ print(json.dumps([fixmem.api_info(), output, fixmem.parse_size('2MiB')]))
             self.assertCountEqual(stderr.splitlines(), ["standard-out", "standard-err"])
             self.assertNotIn("standard-out", json.dumps(data))
 
+    def test_command_error_codes_and_private_child_arguments(self):
+        for name in ("observe", "repro"):
+            for output in ("--json", "--jsonl"):
+                with self.subTest(command=name, output=output):
+                    for arguments, expected in (((".", "--timeout", "nan"), 1),
+                                                (("--timeout", "nan", "."), 2),
+                                                ((".", "--unknown-option"), 1)):
+                        result = subprocess.run(
+                            [sys.executable, "-B", "-m", "fixmem", output, name,
+                             *arguments, "--", "private-child", "--token", "do-not-copy"],
+                            env={"PYTHONPATH": str(ROOT / "src"), "PATH": os.defpath},
+                            capture_output=True, timeout=30)
+                        self.assertEqual(result.returncode, expected, result.stdout)
+                        self.assertEqual(json.loads(result.stdout)["exitCode"], expected)
+                        self.assertNotIn(b"private-child", result.stdout + result.stderr)
+                        self.assertNotIn(b"do-not-copy", result.stdout + result.stderr)
+
     def consume(self, arguments, status):
         environment = {"PYTHONPATH": str(ROOT / "src"), "PATH": os.defpath}
         result = subprocess.run([sys.executable, "-B", "-m", "fixmem", "--jsonl", *map(str, arguments)],

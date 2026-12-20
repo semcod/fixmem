@@ -628,7 +628,9 @@ stdout. Parse the `schema` field, tolerate additional fields and check
 `complete` or `passed` where supplied. Child output from `observe` goes
 to stderr. A completed audit may still report findings. A budget stop,
 refused action or unreachable optimization goal exits 1. Invalid arguments
-or missing approval flags exit 2. Cancellation of a budgeted operation
+or missing approval flags exit 2. For compatibility, JSON requests to
+`observe` and `repro` retain exit 1 for invalid options after the project path.
+Cancellation of a budgeted operation
 exits 130. A completed observation returns the child's exit code.
 
 The [acceptance report](docs/acceptance-617e311.md) records the consumer
