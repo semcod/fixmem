@@ -102,3 +102,4 @@ max_files=1100000 and max_memory_mb=64. Both scans completed.
 The data was freshly created and the OS cache was not flushed. The second
 pass still traversed every directory. This measures the v4 scanner before
 the later API integration. It does not establish a hard memory bound.
+After integration through b9a576c, 117 tests passed on Python 3.12. The local wheel passed ZIP integrity, module inclusion and dependency metadata checks.

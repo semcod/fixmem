@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from fixmem import audit, cachefile, diagnostics, index, optimize, safety, storage
-from fixmem.inventory import open_inventory
+from fixmem import open_inventory
 
 
 class InventoryTests(unittest.TestCase):

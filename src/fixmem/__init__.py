@@ -49,6 +49,7 @@ from .storage import (  # noqa: E402
 )
 from .analysis import analyze_project  # noqa: E402
 from .index import INDEX_RELATIVE_PATH, benchmark as benchmark_index, build_index as build_inventory_index  # noqa: E402
+from .inventory import open_inventory  # noqa: E402
 from .observe import run_observe, snapshot as observe_snapshot  # noqa: E402
 from .optimize import optimize as optimize_plan, parse_size, select_candidates  # noqa: E402
 from .state_retention import scan_state_retention  # noqa: E402
@@ -90,6 +91,7 @@ __all__ = [
     "INDEX_RELATIVE_PATH",
     "benchmark_index",
     "build_inventory_index",
+    "open_inventory",
     "run_observe",
     "observe_snapshot",
     "optimize_plan",
