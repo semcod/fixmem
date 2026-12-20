@@ -625,6 +625,10 @@ def cmd_repro(args: argparse.Namespace) -> int:
             print(f"  {item['path']}: {item['status']}")
         if report["sandboxPath"]:
             print(f"sandbox kept at {report['sandboxPath']}")
+        if report["export"]["error"]:
+            print(f"export failed: {report['export']['error']}")
+            if report["export"]["partialPath"]:
+                print(f"incomplete export at {report['export']['partialPath']}")
         if report["stdout"]:
             print(report["stdout"], end="")
         if report["stderr"]:

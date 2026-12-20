@@ -364,9 +364,14 @@ the copy. Copy, optional export, original output comparison and regenerated
 output comparison each default to 128 MiB and 100000 entries per pass,
 shared by all targets. `--keep-sandbox` exports regular files after execution
 under `--sandbox-root` (default `.fixmem`). The command never sees that host path.
+Before copying, the supervisor checks destination space in blocks and
+available inodes. The actual copy enforces byte and entry limits again.
+Space may still run out. An interrupted export fails verification and
+reports `export.error` and any private directory left in `export.partialPath`.
+An exported copy may contain sensitive project data. Protect it accordingly.
 
 `allRegenerated` reports reappearance. `outputChecks` distinguishes a match
-from a changed, missing or unreadable output and from a missing original.
+from empty, changed, missing or unreadable outputs and from a missing original.
 `passed` and `contentVerified` require a successful command, stable inputs
 and matching original names, types, executable status and bytes for every
 target. Comparison excludes timestamps, ownership and other permissions.

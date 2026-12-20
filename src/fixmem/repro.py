@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import secrets
 import stat
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
 
@@ -40,7 +41,34 @@ def _digest(fd, path, budget):
         return None
 
 
-def _copy(source, destination, omit, remaining, prefix=PurePosixPath(), *, mount=None):
+class _Space:
+    """Conservative block and inode estimate in the destination filesystem."""
+
+    def __init__(self, destination):
+        state = os.fstatvfs(destination)
+        self.block = state.f_frsize or state.f_bsize
+        self.blocks = state.f_bavail
+        self.inodes = state.f_favail if state.f_files else None
+        self.estimated_bytes = 0
+
+    def include(self, size):
+        blocks = (size + self.block - 1) // self.block
+        self.blocks -= blocks
+        self.estimated_bytes += blocks * self.block
+        if self.inodes is not None:
+            self.inodes -= 1
+        if self.blocks < 0 or (self.inodes is not None and self.inodes < 0):
+            raise ValueError("insufficient free space or inodes for repro copy")
+
+
+def _preflight(source, destination, omit, max_bytes, max_entries):
+    space = _Space(destination)
+    space.include(space.block)
+    _copy(source, None, omit, [max_bytes, max_entries], space=space)
+    return space.estimated_bytes
+
+
+def _copy(source, destination, omit, remaining, prefix=PurePosixPath(), *, mount=None, space=None):
     if mount is None:
         mount = mounts.descriptor_mount(source)
     with os.scandir(source) as entries:
@@ -54,15 +82,24 @@ def _copy(source, destination, omit, remaining, prefix=PurePosixPath(), *, mount
                 continue
             info = entry.stat(follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
-                os.mkdir(name, 0o700, dir_fd=destination)
-                with pinned_directory(Path(name), source) as src, pinned_directory(Path(name), destination) as dst:
+                if space is not None:
+                    space.include(space.block)
+                    child = nullcontext()
+                else:
+                    os.mkdir(name, 0o700, dir_fd=destination)
+                    child = pinned_directory(Path(name), destination)
+                with pinned_directory(Path(name), source) as src, child as dst:
                     mounts.require_mount(src, mount)
                     if not os.path.samestat(info, os.fstat(src)):
                         raise ValueError("directory changed during copy")
-                    _copy(src, dst, omit, remaining, path, mount=mount)
+                    _copy(src, dst, omit, remaining, path, mount=mount, space=space)
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                 if info.st_size > remaining[0]:
                     raise ValueError("repro copy byte limit exceeded")
+                if space is not None:
+                    space.include(info.st_size)
+                    remaining[0] -= info.st_size
+                    continue
                 flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
                 with os.fdopen(os.open(name, flags, dir_fd=source), "rb") as stream:
                     mounts.require_mount(stream.fileno(), mount)
@@ -79,6 +116,34 @@ def _copy(source, destination, omit, remaining, prefix=PurePosixPath(), *, mount
                             target.write(block)
                         if stream.tell() != info.st_size or os.fstat(stream.fileno()).st_ctime_ns != info.st_ctime_ns:
                             raise ValueError("source changed during copy")
+
+
+def _export(work, base: Path, max_bytes: int, max_entries: int) -> dict[str, Any]:
+    result = {"status": "incomplete", "path": None, "partialPath": None, "error": None}
+    try:
+        with pinned_directory(base, create=True) as parent:
+            result["estimatedBytes"] = _preflight(work, parent, set(), max_bytes, max_entries)
+            name = "repro-" + secrets.token_hex(12)
+            partial = name + ".partial"
+            os.mkdir(partial, 0o700, dir_fd=parent)
+            result["partialPath"] = str(base / partial)
+            with pinned_directory(Path(partial), parent) as export:
+                _copy(work, export, set(), [max_bytes, max_entries])
+                with pinned_directory(base) as current:
+                    if (not os.path.samestat(os.fstat(current), os.fstat(parent))
+                            or not os.path.samestat(os.fstat(export),
+                                                   os.stat(partial, dir_fd=parent, follow_symlinks=False))):
+                        raise ValueError("export directory changed during copy")
+                try:
+                    os.stat(name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    os.rename(partial, name, src_dir_fd=parent, dst_dir_fd=parent)
+                else:
+                    raise ValueError("export destination already exists")
+            result.update(status="complete", path=str(base / name), partialPath=None)
+    except (OSError, ValueError, RecursionError) as error:
+        result["error"] = str(error)
+    return result
 
 
 def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *,
@@ -102,7 +167,7 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
         raise ValueError("sandbox root inside the project must be under .fixmem/")
     if ".." in base.parts:
         raise ValueError("parent traversal in sandbox root")
-    sandbox = None
+    export = {"status": "not-requested", "path": None, "partialPath": None, "error": None}
     paths = list(map(str, checked))
     with worker(command, 60 if timeout is None else timeout, require_cgroup=require_cgroup) as (work, executable, run):
         with pinned_directory(root) as project:
@@ -114,6 +179,7 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
                 pass
             budget = DigestBudget(max_copy_bytes, max_entries)
             originals = [_digest(project, path, budget) for path in checked]
+            estimated = _preflight(project, work, targets, max_copy_bytes, max_entries)
             _copy(project, work, targets, [max_copy_bytes, max_entries])
             evidence = inputs.describe(work, command, input_paths, paths, executable=executable)
             if evidence != inputs.describe(project, command, input_paths, paths, executable=executable):
@@ -143,12 +209,7 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
             outputs.append(output)
             statuses.append(status)
         if keep_sandbox:
-            with pinned_directory(base, create=True) as parent:
-                name = "repro-" + secrets.token_hex(12)
-                os.mkdir(name, 0o700, dir_fd=parent)
-                with pinned_directory(Path(name), parent) as export:
-                    _copy(work, export, set(), [max_copy_bytes, max_entries])
-                sandbox = str(base / name)
+            export = _export(work, base, max_copy_bytes, max_entries)
     stable = inputs.current(root, {"root": str(root), "command": list(command), "executable": executable,
                                    "inputs": evidence, "removePaths": paths})
     try:
@@ -160,7 +221,7 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
     except (ValueError, OSError):
         unchanged = False
     passed = (result["exitCode"] == 0 and all(status == "matched" for status in statuses)
-              and stable and unchanged)
+              and stable and unchanged and export["status"] != "incomplete")
     return {
         "schema": "fixmem.reproduce/v1", **result, "passed": passed,
         "isolation": "bubblewrap", "executable": executable,
@@ -171,6 +232,7 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
         "root": str(root), "command": list(command), "removePaths": paths,
         "removed": [{"path": str(path), "removed": bool(digest)} for path, digest in zip(checked, originals)],
         "regenerated": [{"path": str(path), "regenerated": bool(digest)} for path, digest in zip(checked, outputs)],
-        "allRegenerated": all(outputs), "sandboxPath": sandbox, "sandboxKept": keep_sandbox,
+        "allRegenerated": all(outputs), "sandboxPath": export["path"], "sandboxKept": export["status"] == "complete",
+        "estimatedCopyBytes": estimated, "export": export,
         "projectReadOnly": True,
     }
