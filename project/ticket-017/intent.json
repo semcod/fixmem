@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-017",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Share process visibility snapshot and Git index across workspace cleanup planning/applying",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

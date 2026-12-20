@@ -26,6 +26,7 @@
 - The receipt is written before the first removal
 
 ### Changed
+- Workspace cleanup planning/apply shares one open-file process snapshot and one Git index across projects
 - `clean --apply` skips `cleanup: manual` entries unless `--include-manual` is given
 - Cleanup plans include a deterministic `planId`; `--expect-plan PLAN_ID` rejects a changed plan before removal
 

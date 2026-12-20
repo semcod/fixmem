@@ -206,13 +206,18 @@ def _plan_hash(value: Any) -> str:
 
 def cleanup_workspace_plan(root: Path, *, max_depth: int = 4, include_manual: bool = False,
                            allow_hidden_processes: bool = False,
-                           image_roots: Sequence[Path] = ()) -> dict[str, Any]:
+                           image_roots: Sequence[Path] = (),
+                           process_snapshot: tuple[set[str], int] | None = None,
+                           git_index: safety.GitIndex | None = None) -> dict[str, Any]:
     root = Path(root).resolve()
     projects = discover_projects(root, max_depth=max_depth)
+    snapshot = process_snapshot if process_snapshot is not None else safety.open_paths()
+    git = git_index if git_index is not None else safety.GitIndex()
     results = []
     for project in projects:
         plan = cleanup_plan(project, include_manual=include_manual, image_roots=image_roots,
-                            allow_hidden_processes=allow_hidden_processes)
+                            allow_hidden_processes=allow_hidden_processes,
+                            process_snapshot=snapshot, git_index=git)
         plan["projectRoot"] = str(project)
         results.append(plan)
     payload = {
@@ -242,9 +247,12 @@ def apply_workspace_cleanup(root: Path, *, confirmed: bool = False, max_depth: i
     root = Path(root).resolve()
     if not confirmed:
         raise ValueError("apply requires explicit confirmation (--yes)")
+    snapshot = safety.open_paths()
+    git = safety.GitIndex()
     plan = cleanup_workspace_plan(root, max_depth=max_depth, include_manual=include_manual,
                                   image_roots=image_roots,
-                                  allow_hidden_processes=allow_hidden_processes)
+                                  allow_hidden_processes=allow_hidden_processes,
+                                  process_snapshot=snapshot, git_index=git)
     recorded_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     if expected_plan_id is not None and plan.get("planId") != expected_plan_id:
         return {
@@ -272,6 +280,7 @@ def apply_workspace_cleanup(root: Path, *, confirmed: bool = False, max_depth: i
                 expected_plan_id=project_plan.get("planId"),
                 allow_hidden_processes=allow_hidden_processes,
                 allow_unreceipted=allow_unreceipted,
+                process_snapshot=snapshot, git_index=git,
             ))
         except (OSError, ValueError) as error:
             receipts.append({
@@ -372,7 +381,9 @@ def _strictest(entries: list[dict[str, Any]]) -> dict[str, Any]:
 
 def cleanup_plan(root: Path, *, include_manual: bool = False,
                  allow_hidden_processes: bool = False,
-                 image_roots: Sequence[Path] = ()) -> dict[str, Any]:
+                 image_roots: Sequence[Path] = (),
+                 process_snapshot: tuple[set[str], int] | None = None,
+                 git_index: safety.GitIndex | None = None) -> dict[str, Any]:
     root = Path(root).resolve()
     extra = [Path(item).resolve() for item in image_roots]
     for item in extra:
@@ -389,14 +400,14 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
     candidates: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     warnings: list[str] = []
-    opened, hidden = safety.open_paths()
+    opened, hidden = process_snapshot if process_snapshot is not None else safety.open_paths()
     if hidden and not allow_hidden_processes:
         warnings.append(f"open files of {hidden} processes of other users are not visible; cleanup is blocked")
         warnings.append("open-files-unverified: install permissions or run as the owner to verify open files")
     elif hidden:
         warnings.append(f"open files of {hidden} processes of other users are not visible; acknowledged by option")
     ordered = sorted(opened)
-    git = safety.GitIndex()
+    git = git_index if git_index is not None else safety.GitIndex()
     images: safety.DiskImages | None = None
     for relative, entries in matches.items():
         entry = _strictest(entries)
@@ -626,7 +637,9 @@ def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool =
                   expected_plan_id: str | None = None,
                   allow_hidden_processes: bool = False,
                   allow_unreceipted: bool = False,
-                  image_roots: Sequence[Path] = ()) -> dict[str, Any]:
+                  image_roots: Sequence[Path] = (),
+                  process_snapshot: tuple[set[str], int] | None = None,
+                  git_index: safety.GitIndex | None = None) -> dict[str, Any]:
     root = Path(root).resolve()
     if not confirmed:
         raise ValueError("apply requires explicit confirmation (--yes)")
@@ -646,7 +659,8 @@ def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool =
         }
     try:
         plan = cleanup_plan(root, include_manual=include_manual, image_roots=image_roots,
-                            allow_hidden_processes=allow_hidden_processes)
+                            allow_hidden_processes=allow_hidden_processes,
+                            process_snapshot=process_snapshot, git_index=git_index)
         if not plan.get("passed"):
             return plan
         now = time.gmtime()
