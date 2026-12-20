@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
 
 from . import __version__, analysis, audit, cachefile, diagnostics, index, memory, observe, optimize, storage, xdg
+from .inventory import Inventory, open_inventory
 
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
@@ -48,16 +50,53 @@ def cmd_storage(args: argparse.Namespace) -> int:
     return 0
 
 
+def _timeout(value: str) -> float:
+    try:
+        seconds = float(value.removesuffix("s"))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected seconds, e.g. 30s") from error
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError("expected nonnegative seconds")
+    return seconds
+
+
+def _audit_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--incremental", action="store_true", help="Update and read .fixmem/index.sqlite3")
+    parser.add_argument("--resume", action="store_true", help="Resume a checkpointed inventory")
+    parser.add_argument("--timeout", type=_timeout, help="Inventory time budget, e.g. 30s")
+    parser.add_argument("--memory-budget", type=optimize.parse_size, help="Inventory RSS budget, e.g. 64MiB")
+    parser.add_argument("--max-files", type=int, help="Maximum new inventory entries per invocation")
+
+
+def _audit_report(root: Path, args: argparse.Namespace, inventory: Inventory | None = None) -> dict[str, Any]:
+    if not args.include_nested and _is_project_root(root, inventory=inventory):
+        return audit.audit_project(root, inventory=inventory)
+    report = audit.audit_workspace(root, max_depth=args.depth, recursive=args.recursive,
+                                   include_nested=args.include_nested, inventory=inventory)
+    if report.get("schema") == "fixmem.workspace-cache-audit/v1" and not report["projectCount"]:
+        return audit.audit_project(root, inventory=inventory)
+    return report
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     root = Path(args.path).resolve()
-    if not args.include_nested and _is_project_root(root):
-        report = audit.audit_project(root)
+    if args.incremental or args.resume:
+        if args.write:
+            raise ValueError("incremental audit is report-only, run --write separately on live data")
+        memory_mb = None if args.memory_budget is None else args.memory_budget / 1024**2
+        scan = index.build_index(root, resume=args.resume, max_seconds=args.timeout,
+                                 max_memory_mb=memory_mb, max_files=args.max_files)
+        if not scan["complete"]:
+            _emit({"schema": "fixmem.incomplete-audit/v1", "root": str(root), "complete": False,
+                   "passed": False, "inventory": scan}, as_json=args.json)
+            return 1
+        with open_inventory(scan) as inventory:
+            report = _audit_report(root, args, inventory)
+        report.update(complete=True, inventory=scan)
     else:
-        report = audit.audit_workspace(root, max_depth=args.depth,
-                                       recursive=getattr(args, "recursive", False),
-                                       include_nested=getattr(args, "include_nested", False))
-        if report.get("schema") == "fixmem.workspace-cache-audit/v1" and report.get("projectCount", 0) == 0:
-            report = audit.audit_project(root)
+        if any(value is not None for value in (args.timeout, args.memory_budget, args.max_files)):
+            raise ValueError("audit budgets require --incremental or --resume")
+        report = _audit_report(root, args)
     if args.write:
         if report.get("schema") == "fixmem.workspace-cache-audit/v1":
             written = [audit.write_cache_suggestions(Path(item["root"]), include_review=getattr(args, "include_review", False)) for item in report.get("projects", [])]
@@ -377,9 +416,9 @@ def cmd_cache_match(args: argparse.Namespace) -> int:
     return 0
 
 
-def _is_project_root(root: Path) -> bool:
+def _is_project_root(root: Path, *, inventory: Inventory | None = None) -> bool:
     """Use the discovery rule, so a folder that only groups repositories is not a project."""
-    return root.is_dir() and storage.discover_projects(root, require_cache=False) == [root]
+    return root.is_dir() and storage.discover_projects(root, require_cache=False, inventory=inventory) == [root]
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
@@ -467,6 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
     audit_cmd.add_argument("--include-nested", action="store_true", help="Include projects nested inside another project")
     audit_cmd.add_argument("--project")
     audit_cmd.add_argument("--json", action="store_true")
+    _audit_options(audit_cmd)
     audit_cmd.set_defaults(func=cmd_audit)
 
     classify = sub.add_parser("classify", help="Classify files and directories without changing them")
@@ -618,6 +658,7 @@ def build_parser() -> argparse.ArgumentParser:
     cache_audit.add_argument("--include-nested", action="store_true")
     cache_audit.add_argument("--project")
     cache_audit.add_argument("--json", action="store_true")
+    _audit_options(cache_audit)
     cache_audit.set_defaults(func=cmd_audit)
 
     cache_suggest = cache_sub.add_parser("suggest", help="Suggest missing .cache entries without writing")

@@ -11,7 +11,7 @@ after each call. This sample covers wide directory traversal. It does not
 establish a memory bound, cold-cache throughput or million-file performance.
 
 Schema v3 keeps pending directories in SQLite. An older JSON checkpoint
-requires a fresh scan. Budgets are checked between directories. The scanner
+requires a fresh scan. Version 3 checked limits between directories. The scanner
 retries a failed directory on resume and leaves previous rows in place until
 the generation completes. Concurrent filesystem replacement after index path
 validation remains outside the guarantees of the SQLite path checks.
@@ -82,9 +82,9 @@ if scan["complete"]:
 
 The same inventory argument works with audit_project, classify_path,
 cache_coverage and optimize_plan. The reader rejects incomplete or superseded
-generations. It checks the measured path's inode, device and ctime before reuse.
+generations when opening the database. It checks the measured path's inode, device and ctime before reuse.
 A change deep inside a directory may leave that directory's ctime unchanged.
-Refresh the index after writes. Discovery and safety checks still run live.
+Refresh the index after writes. Safety checks still run live.
 Apply builds its own plan. unique_usage groups regular files by device and
 inode across the indexed tree. It measures disk usage, not reclaimable space.
 
@@ -103,3 +103,42 @@ The data was freshly created and the OS cache was not flushed. The second
 pass still traversed every directory. This measures the v4 scanner before
 the later API integration. It does not establish a hard memory bound.
 After integration through b9a576c, 117 tests passed on Python 3.12. The local wheel passed ZIP integrity, module inclusion and dependency metadata checks.
+
+## Incremental audit with schema v5
+
+```sh
+fixmem audit ~/github --recursive --include-nested --incremental \
+  --timeout 30s --memory-budget 64MiB --resume --json
+```
+
+The same options work with `fixmem cache audit`. An explicit incremental
+audit updates the inventory under the workspace root's .fixmem directory.
+It never writes declarations. Run a separate live audit for --write.
+
+- A fresh generation still visits the filesystem. Completed scans use
+  SQLite child listings for discovery and indexed sizes for reports.
+  Manifest reads, Git checks, cache tags and declaration globs remain live.
+- --resume implies --incremental and starts a fresh generation if there
+  is no checkpoint. A changed root or partial directory restarts the
+  generation and sets restartedAfterChange. The v4 to v5 upgrade retains
+  inventory rows and starts a new scan to record parent directories.
+- --max-files counts entries processed in this invocation. Resume reopens
+  the partial directory and skips previously indexed names by generation.
+  With very short timeouts, rereading the prefix can consume the whole
+  budget. Increase --timeout if a resumed scan makes no progress.
+- --timeout accepts seconds, optionally suffixed with s. --memory-budget
+  accepts byte sizes such as 64MiB. During indexing the clock is checked
+  per entry and RSS is sampled at directory boundaries and every 128
+  entries on Linux. SQLite operations, blocking filesystem calls and
+  report generation can exceed these soft scan limits.
+- A budget stop or unreadable directory returns status 1 with complete
+  false and inventory.stoppedReason. No partial candidate list is emitted.
+  Before reading a stored listing, fixmem checks directory identity and
+  timestamps. A stale listing requires a fresh scan. In-place file changes
+  can leave parent timestamps unchanged, so refresh after external writes.
+
+A CLI smoke test used 100,000 empty files in ten directories plus a project
+manifest and an empty pytest cache. The first call stopped at exactly 4,321
+entries. The next invocation processed the remaining 95,691 entries in the
+same generation and emitted the completed audit. Peak child RSS was 25,772
+KiB in that run.

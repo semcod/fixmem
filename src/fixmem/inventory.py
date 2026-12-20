@@ -3,9 +3,20 @@
 from __future__ import annotations
 
 import sqlite3
+import stat
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+
+
+SCHEMA_VERSION = "5"
+
+
+def directory_stamp(path: Path) -> str:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(str(path))
+    return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}"
 
 
 class Inventory:
@@ -13,6 +24,48 @@ class Inventory:
         self.connection = connection
         self.root = root
         self.generation = generation
+
+    def children(self, directory: Path, kind: str) -> Iterator[str]:
+        """Iterate direct child names from a completed generation in lexical order."""
+        relative = directory.relative_to(self.root).as_posix()
+        parent = "" if relative == "." else relative
+        prefix = parent + "/" if parent else ""
+        if parent:
+            expected = self.connection.execute(
+                "SELECT dev,ino,mtime_ns,ctime_ns FROM entries WHERE root=? AND path=? AND kind='directory'",
+                (str(self.root), parent),
+            ).fetchone()
+            stamp = ":".join(map(str, expected)) if expected else None
+        else:
+            stamp = self.connection.execute(
+                "SELECT value FROM meta WHERE key=?", (f"root-stamp:{self.root}",)
+            ).fetchone()[0]
+        if directory_stamp(directory) != stamp:
+            raise ValueError(f"directory listing has changed, refresh inventory: {directory}")
+        for (path,) in self.connection.execute(
+            "SELECT path FROM entries WHERE root=? AND parent=? AND kind=? ORDER BY path",
+            (str(self.root), parent, kind),
+        ):
+            name = path[len(prefix):]
+            if not path.startswith(prefix) or "/" in name or name in {"", ".", ".."}:
+                raise ValueError("invalid indexed child path")
+            yield name
+
+    def walk(self, directory: Path) -> Iterator[tuple[Path, list[str], Iterator[str]]]:
+        """Allow os.walk-style pruning without materializing a directory of files."""
+        stack = [(directory, self.children(directory, "directory"))]
+        while stack:
+            current, directories = stack[-1]
+            name = next(directories, None)
+            if name is None:
+                stack.pop()
+                yield current, [], self.children(current, "file")
+                continue
+            descend = [name]
+            yield current, descend, iter(())
+            if descend:
+                child = current / name
+                stack.append((child, self.children(child, "directory")))
 
     def measure(self, path: Path) -> dict[str, int] | None:
         """Use a bounded primary-key range, without interpreting paths as globs."""
@@ -70,6 +123,10 @@ def open_inventory(report: dict[str, Any]) -> Iterator[Inventory]:
     try:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
+        if db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() != (SCHEMA_VERSION,):
+            raise ValueError("inventory schema requires a new scan")
+        if db.execute("SELECT 1 FROM entries WHERE root=? AND parent IS NULL LIMIT 1", (str(root),)).fetchone():
+            raise ValueError("incomplete directory listings")
         values = dict(db.execute("SELECT key,value FROM meta WHERE key IN (?,?)",
                                  (f"generation:{root}", f"complete:{root}")))
         if any(values.get(f"{name}:{root}") != str(generation) for name in ("generation", "complete")):

@@ -2,7 +2,7 @@ Address FM-001 through FM-010, bound index memory (FM-011), and track remaining 
 
 Based on c384e26 after PR #14. The new SQLite queue replaces v2 JSON
 checkpoints. The first resume of a v2 database starts a fresh generation
-and retains inventory rows until a successful scan. Limits apply between
+and retains inventory rows until a successful scan. Schema v5 also checks limits inside
 directories. An unreadable directory stays pending until retried.
 The index rejects existing symlinks before opening SQLite. This preflight
 does not guarantee protection from concurrent replacement of SQLite paths.
@@ -13,3 +13,11 @@ matches. Never execute project scripts or infer regeneration from ignored status
 
 Continue scan integrity with SQLite metadata and Compose-aware protection for
 project bind mounts. Use a safe YAML reader without executing Compose.
+
+Continuation for wide-directory scanning. Enforce file, time and memory
+limits during traversal. Resume by entry identity within a generation and
+invalidate changed partial directories before pruning.
+
+Use the existing audit commands for explicit incremental inventory, resume,
+timeout and memory budgets. Reuse indexed directory listings and sizes while
+keeping declaration writes separate from incremental reports.

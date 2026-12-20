@@ -27,9 +27,10 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
       hard links across projects and benchmark one million files.
 - [x] Share indexed size measurements across Python audit, coverage,
       classification and optimizer reports with an explicit inventory.
-- [ ] Reuse traversal for discovery and add change-based invalidation.
-- [ ] Limit work inside very large directories. Measure and enforce RAM, CPU
-      and I/O budgets and support incremental traversal and resumable audit.
+- [x] Reuse indexed directory listings and sizes during incremental audit.
+- [x] Resume a wide directory within file, elapsed time and sampled RSS budgets.
+- [ ] Detect deep in-place changes without a new full inventory traversal.
+- [ ] Bound CPU and I/O, and extend resource budgets to report generation.
 
 ### Provenance and regeneration
 

@@ -46,12 +46,14 @@ def _configured(relative: str, kind: str) -> dict[str, Any]:
             "reason": "Project configuration names this output. Verify regeneration before cleanup."}
 
 
-def discover_cache_candidates(root: Path, *, include_hidden: bool = True) -> list[dict[str, Any]]:
+def discover_cache_candidates(root: Path, *, include_hidden: bool = True,
+                              inventory: Inventory | None = None) -> list[dict[str, Any]]:
     """Walk a project tree and return high-confidence cache candidates."""
     root = Path(root).resolve()
     hints = provenance.producers(root)
     candidates: list[dict[str, Any]] = []
-    for current, dirs, files in os.walk(root, followlinks=False):
+    tree = inventory.walk(root) if inventory is not None else os.walk(root, followlinks=False)
+    for current, dirs, files in tree:
         current_path = Path(current)
         rel_dir = current_path.relative_to(root).as_posix()
         keep: list[str] = []
@@ -107,11 +109,13 @@ def discover_cache_candidates(root: Path, *, include_hidden: bool = True) -> lis
             keep.append(name)
         dirs[:] = keep
         relative_parent = rel_dir
-        for name in sorted(files):
+        for name in files:
+            relative = f"{relative_parent}/{name}" if relative_parent != "." else name
+            if name not in KNOWN_FILES and not name.endswith((".pyc", ".pyo", ".egg-info")) and relative not in hints:
+                continue
             path = current_path / name
             if path.is_symlink():
                 continue
-            relative = (Path(relative_parent) / name).as_posix() if relative_parent != "." else name
             if not path.is_file():
                 continue
             if name in KNOWN_FILES:
@@ -261,7 +265,7 @@ def audit_project(root: Path, *, include_hidden: bool = True,
         declared_paths, checks = _check_matches(root, document)
     mounts = compose.inspect(root)
     discovered = []
-    for candidate in discover_cache_candidates(root, include_hidden=include_hidden):
+    for candidate in discover_cache_candidates(root, include_hidden=include_hidden, inventory=inventory):
         candidate = dict(candidate)
         candidate["coverage"] = declaration_coverage(candidate["path"], declared_paths, patterns)
         candidate["declared"] = candidate["coverage"] == "full"
@@ -381,7 +385,7 @@ def audit_workspace(root: Path, *, max_depth: int = 4, recursive: bool = False,
     if not include_nested and ((root / ".cache").is_file() or (root / ".cache").is_symlink()):
         return audit_project(root, include_hidden=include_hidden, inventory=inventory)
     projects = storage.discover_projects(root, max_depth=max_depth, require_cache=not recursive,
-                                         include_nested=include_nested)
+                                         include_nested=include_nested, inventory=inventory)
     results = [audit_project(project, include_hidden=include_hidden, inventory=inventory) for project in projects]
     return {
         "schema": "fixmem.workspace-cache-audit/v1",

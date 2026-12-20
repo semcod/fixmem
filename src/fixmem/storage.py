@@ -122,7 +122,7 @@ def _has_cache(path: Path) -> bool:
 
 
 def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = True,
-                      include_nested: bool = False) -> list[Path]:
+                      include_nested: bool = False, inventory: Inventory | None = None) -> list[Path]:
     """Find project roots.
 
     With ``require_cache=True`` only directories with a regular .cache are
@@ -155,7 +155,10 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
                 return []
         if depth < max_depth:
             try:
-                entries = sorted(current.iterdir(), key=lambda item: item.name)
+                if inventory is None:
+                    entries = sorted(current.iterdir(), key=lambda item: item.name)
+                else:
+                    entries = (current / name for name in inventory.children(current, "directory"))
             except OSError:
                 entries = []
             for entry in entries:
