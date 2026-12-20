@@ -1,0 +1,12 @@
+{
+  "ticket": "ticket-014",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Let optimize acknowledge unverified open files and check outside disk images like clean",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "README.md",
+    "project/**"
+  ]
+}
