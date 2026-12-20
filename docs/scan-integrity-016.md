@@ -1,6 +1,76 @@
 # Scan integrity validation
 
-Ticket 016 builds on c384e26. The regression suite covers interrupted and
+## Current results for ticket 016
+
+The local candidate on 20 December 2026 is `77f463a`, based on upstream
+`617e311`. The package remains at 0.2.6. This report describes local tests.
+Publication and deployment require separate approval.
+
+| Area | Checked behavior | Evidence |
+| --- | --- | --- |
+| Inventory | A failed reset keeps the complete generation. Resuming retries failed directories and preserves scan errors. | [SQLite generations](#versioned-inventory-schema-7) |
+| Safety | Links, special files, incomplete process visibility and retained descendants block unsafe operations. | [Declaration safeguards](#declaration-and-receipt-safeguards) |
+| Detection | A script can import a path constant from a scanned settings module. The writer and settings must still match when evidence is reused. | [Producer evidence](#correlated-output-evidence) |
+| Regeneration | A trusted, isolated worker must reproduce all selected outputs. A changed input invalidates a measured selection. | [Worker limits](#aggregate-worker-checks-on-linux) |
+| Scale | One million files in one directory took 19.734 s to index. Peak RSS for the complete benchmark was 28.96 MiB. | [Wide directory](#one-directory-with-a-million-files) |
+| Output | The 50,000-row JSON sample peaked at 40,448 KiB with the report already in memory. | [Output measurements](#output-memory) |
+
+The [million-file benchmark](#one-directory-with-a-million-files) used
+empty files. The 0.031 s update required a continuously attached Linux
+watcher. A stand-alone warm scan took 13.950 s. Validation of the million
+matches took additional time. The 64 MiB request is a cooperative budget.
+[Git](#large-git-index) and [Python source parsing](#source-analysis-memory)
+can require a larger budget to finish a report after checkpointing.
+
+The installed wheel also indexed this checkout in a private database
+outside the delivery worktree. It recorded 1,239 entries. A recursive audit
+reused that inventory. Live and indexed source analysis each checked 92
+files and agreed on the summary. A separate live `clean --dry-run` withheld
+all 419 matches when process visibility was incomplete. No cleanup was
+applied to the checkout.
+
+### Linux test matrix
+
+The suite ran with `FIXMEM_TEST_CGROUP=1`. Each isolated installation
+used the same locally built wheel and a separate virtual environment.
+[Distribution verification](#distribution-verification) checked 39 modules,
+the source archive and the installed commands without fetching packages.
+
+| CPython | Passed tests | Passed subtests | Suite seconds | Installed CLI checks |
+| --- | ---: | ---: | ---: | ---: |
+| 3.10.20 | 371 | 232 | 49.44 | 20 |
+| 3.12.13 | 371 | 232 | 65.51 | 20 |
+| 3.13.12 | 371 | 232 | 39.67 | 20 |
+
+SHA-256 of the tested local builds
+
+| Archive | SHA-256 |
+| --- | --- |
+| `fixmem-0.2.6-py3-none-any.whl` | `ae7765efe17b87b18d10d9bf26d102a3a327d5db5c85102a187b476021073abe` |
+| `fixmem-0.2.6.tar.gz` | `de1979ca0fa40f033a5b5835c7e5cddb22cad8d50b751872580167a57a62d2a9` |
+
+### Regeneration and eligibility
+
+An unfamiliar output remains evidence for review. Static references,
+Git ignore rules, observations and successful reproduction cannot grant
+permission to delete it. With `--require-offline-repro` the planner selects
+only candidates with a current single-output measurement. It protects
+the recorded inputs, tools and manifests. A joint run can verify multiple
+outputs but supplies no individual regeneration times. A changed sibling
+invalidates the group's proof. Saved selections still need live safety
+checks and explicit operator approval.
+
+Tests ran on Linux with trusted commands. Independent evaluation of
+untrusted builds, native macOS and Windows checks, transitive dependency
+discovery and costs of network-dependent recovery are outstanding. Host
+adapters, standard adoption and published package checks remain separate.
+
+## Earlier validation milestones
+
+The sections below record successive implementations. The current schema
+is version 7. Earlier timings, schema numbers and test counts are historical.
+
+The first phase built on c384e26. The regression suite covers interrupted and
 unreadable scans, reset and resume, unsafe index paths, special files, links,
 file age, visibility, declaration coverage, nesting and tag signatures.
 
@@ -315,6 +385,12 @@ still requires live access. Evidence remains scoped to the exact project root.
   calls are excluded from producer evidence. Literal environment defaults
   are labelled as conditional. Complex control flow and runtime configuration
   can change the destination.
+- The analyzer checks path constants from small declarative local settings
+  modules without importing them. A relative import can select the package's
+  own module. A bare name shared by two modules remains unresolved.
+  The distribution test changes the settings file and verifies that the
+  stale source inference disappears while the independent observation
+  survives.
 - A successful, complete observation supplies a bounded list of identities.
   The join rechecks device, inode, ctime, size and type. Changes to a parent
   directory alone do not attribute its children to the command. Other processes
