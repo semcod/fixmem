@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+from contextlib import contextmanager
 import os
 import tempfile
 from pathlib import Path
@@ -244,10 +246,30 @@ def _atomic_write(path: Path, text: str) -> None:
             os.unlink(temporary)
 
 
+@contextmanager
+def declaration_lock(root: Path):
+    """Lock the stable directory inode across read, merge and atomic replacement."""
+    root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def write_cache(root: Path, entries: Iterable[dict[str, Any]], *, project: str | None = None,
                 merge: bool = False, force: bool = False) -> dict[str, Any]:
     root = Path(root)
+    with declaration_lock(root):
+        return _write_locked(root, entries, project=project, merge=merge, force=force)
+
+
+def _write_locked(root: Path, entries: Iterable[dict[str, Any]], *, project: str | None = None,
+                  merge: bool = False, force: bool = False) -> dict[str, Any]:
     path = root / ".cache"
+    if path.is_symlink():
+        raise ValueError(f"refusing linked declaration: {path}")
     new_entries = list(entries)
     if path.exists() and not force:
         if not merge:

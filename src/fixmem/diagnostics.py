@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import audit, cachefile, safety, storage, storage_rules, xdg
+from . import audit, cachefile, provenance, safety, storage, storage_rules, xdg
 
 PROJECT_MARKERS = (
     ".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod",
@@ -69,9 +69,16 @@ def classify_path(path: Path) -> dict[str, Any]:
             "kind": "directory" if stat.S_ISDIR(info.st_mode) else "file",
             "reviewRequired": False, **xdg_info,
         }
+    root = find_project_root(path)
+    hints = provenance.producers(root).get(path.relative_to(root).as_posix(), [])
+    state = provenance.git_states([path]).get(path, "unknown")
+    source = None
+    if path.name in audit.KNOWN_DIRS or path.name in audit.KNOWN_FILES or path.name.endswith((".pyc", ".pyo", ".egg-info")):
+        source = "profile"
     if stat.S_ISDIR(info.st_mode):
         name = path.name
         if audit.has_cachedir_tag(path):
+            source = "cachedir-tag"
             result = {
                 "kind": "directory", "classification": "generated", "cleanup": "manual",
                 "regenerable": True,
@@ -89,6 +96,10 @@ def classify_path(path: Path) -> dict[str, Any]:
                 "reason": info_known["reason"],
                 "reviewRequired": name in audit.REVIEW_DIR_NAMES or name.endswith(".egg-info"),
             }
+        elif hints:
+            result = {"kind": "directory", "classification": "generated", "cleanup": "manual",
+                      "regenerable": False, "reason": "Configured output, regeneration unverified",
+                      "reviewRequired": True}
         elif name == "work":
             result = {"kind": "directory", "classification": "temporary", "cleanup": "manual",
                       "regenerable": False, "reason": "Work directory may contain disposable data; review contents",
@@ -100,6 +111,9 @@ def classify_path(path: Path) -> dict[str, Any]:
         if xdg_info and xdg_info["xdgKind"] == "cache" and result["classification"] == "unknown":
             result = {"kind": "directory", **xdg_info}
         result.update({"schema": "fixmem.classification/v1", "path": str(path), "exists": True})
+        result.update(provenance.describe(path, hints, state, source))
+        if state in {"tracked", "unverified"} or result["category"] == "evidence":
+            result.update(classification="protected", regenerable=False, cleanup="never", reviewRequired=True)
         result.update(storage.measure_path(path))
         return result
     header = audit.regular_header(path, 32)
@@ -112,11 +126,17 @@ def classify_path(path: Path) -> dict[str, Any]:
         "age_days": age_days,
     }
     decision = storage_rules.decide_file(row)
+    evidence = provenance.describe(path, hints, state, source)
+    if state in {"tracked", "unverified"} or evidence["category"] == "evidence":
+        decision.update(decision="protected", rule_id="TRACKED_OR_EVIDENCE",
+                        reasons=["Git status or evidence retention requires protection"],
+                        next_step="Retain this file")
     return {
         "schema": "fixmem.classification/v1",
         "path": str(path),
         "exists": True,
         "kind": kind,
+        **evidence,
         "classification": decision["decision"],
         "rule_id": decision["rule_id"],
         "process_visibility": row["process_visibility"], "age_days": age_days,
@@ -144,6 +164,7 @@ def explain_path(path: Path) -> dict[str, Any]:
     validation = cachefile.validate_path(root)
     document = cachefile.load_cache(root) if validation["passed"] else None
     matches = cachefile.match_entries(root, document) if document else []
+    matches = [item for item in matches if audit.valid_match(root, item)]
     matching = [item["entry"] for item in matches if item["path"] == relative]
     coverage = audit.declaration_coverage(
         relative, {item["path"] for item in matches},

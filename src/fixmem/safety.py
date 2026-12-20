@@ -30,15 +30,16 @@ def is_protected_path(relative: str) -> bool:
     return bool(parts & {part.casefold() for part in PROTECTED_PARTS})
 
 
-def _git(root: Path, *arguments: str) -> bytes | None:
+def _git(root: Path, *arguments: str, stdin: bytes | None = None,
+         success: tuple[int, ...] = (0,)) -> bytes | None:
     # A hook exports GIT_DIR and similar, which would point at another repository.
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     try:
         result = subprocess.run(["git", "-C", str(root), *arguments], capture_output=True,
-                                timeout=30, check=False, env=environment)
+                                timeout=30, check=False, env=environment, input=stdin)
     except (OSError, subprocess.SubprocessError):
         return None
-    return result.stdout if result.returncode == 0 else None
+    return result.stdout if result.returncode in success else None
 
 
 def git_tracked_paths(root: Path) -> set[str] | None:

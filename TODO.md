@@ -12,13 +12,14 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 
 ### Discovery and evidence
 
-- [ ] Combine tracked, ignored and untracked Git status with Makefile targets,
-      pyproject.toml, package.json and Compose volume configuration. Ignored
+- [x] Combine tracked, ignored and untracked Git status with Makefile targets,
+      selected pyproject.toml and package.json settings. Ignored
       paths alone never prove that data can be regenerated.
-- [ ] Version technology profiles and record evidence for cache, dependency,
+- [ ] Protect persistent Compose volumes and identify temporary mounts.
+- [x] Version technology profiles and record evidence for cache, dependency,
       generated, artifact and evidence classifications.
-- [ ] Report actual matches and type mismatches per declaration. Guard concurrent
-      edits of the declaration against lost updates.
+- [x] Report actual matches and type mismatches per declaration. Guard concurrent
+      fixmem edits of the declaration against lost updates.
 
 ### Shared inventory
 

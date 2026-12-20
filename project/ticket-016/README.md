@@ -6,3 +6,7 @@ and retains inventory rows until a successful scan. Limits apply between
 directories. An unreadable directory stays pending until retried.
 The index rejects existing symlinks before opening SQLite. This preflight
 does not guarantee protection from concurrent replacement of SQLite paths.
+
+Continuation requested on December 20. Extend classification with versioned
+profiles, evidence from project manifests and Git, and actual declaration
+matches. Never execute project scripts or infer regeneration from ignored status.

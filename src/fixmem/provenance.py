@@ -1,0 +1,138 @@
+"""Static project evidence. Never execute recipes, package scripts or imports."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from . import profiles, safety
+from .fileio import regular_header
+
+try:
+    import tomllib
+except ImportError:  # Python 3.10
+    tomllib = None
+
+LIMIT = 512 * 1024
+Evidence = dict[str, list[dict[str, str]]]
+
+
+def _read(path: Path) -> str:
+    data = regular_header(path, LIMIT + 1)
+    if len(data) > LIMIT:
+        return ""
+    try:
+        return data.decode()
+    except UnicodeError:
+        return ""
+
+
+def _python_settings(text: str):
+    keys = {"pytest.ini_options": "cache_dir", "ruff": "cache-dir", "mypy": "cache_dir"}
+    if tomllib is None:
+        # Only simple, single-line literals on 3.10.
+        section = ""
+        for line in text.splitlines():
+            header = re.fullmatch(r"\s*\[tool\.([\w.]+)\]\s*", line)
+            if line.lstrip().startswith("["):
+                section = header[1] if header else ""
+            pair = re.fullmatch(r"""\s*([\w-]+)\s*=\s*["']([^"']+)["']\s*""", line)
+            if pair and keys.get(section) == pair[1]:
+                yield section, pair[2]
+        return
+    try:
+        data = tomllib.loads(text)
+    except (ValueError, RecursionError):
+        return
+    for section, key in keys.items():
+        value = data
+        for part in ["tool", *section.split("."), key]:
+            value = value.get(part) if isinstance(value, dict) else None
+        if isinstance(value, str):
+            yield section, value
+
+
+def producers(root: Path) -> Evidence:
+    results: Evidence = {}
+
+    def add(raw: str, source: str, producer: str, category: str) -> None:
+        path = Path(raw)
+        if (not path.parts or path.is_absolute() or ".." in path.parts
+                or not re.fullmatch(r"[\w./ -]+", raw) or safety.is_protected_path(raw)):
+            return
+        results.setdefault(path.as_posix(), []).append(
+            {"source": source, "producer": producer, "category": category}
+        )
+
+    for section, path in _python_settings(_read(root / "pyproject.toml")):
+        add(path, "pyproject.toml", section.split(".")[0], "cache")
+    try:
+        package = json.loads(_read(root / "package.json") or "{}")
+    except (ValueError, RecursionError):
+        package = {}
+    if isinstance(package, dict):
+        for section, key, kind in (("jest", "cacheDirectory", "cache"),
+                                   ("jest", "coverageDirectory", "evidence"),
+                                   ("config", "cacheDir", "cache")):
+            config = package.get(section)
+            if isinstance(config, dict) and isinstance(config.get(key), str):
+                add(config[key].removeprefix("<rootDir>/"), "package.json", section, kind)
+    # A target is a hint only if it has a literal recipe and is not phony.
+    lines = _read(root / "Makefile").splitlines()
+    phony = {word for line in lines if line.startswith(".PHONY:")
+             for word in line.partition(":")[2].split()}
+    for line, recipe in zip(lines, lines[1:]):
+        match = re.fullmatch(r"([\w./-]+)\s*:[^=]*", line)
+        if match and match[1] not in phony and recipe.startswith("\t"):
+            add(match[1], "Makefile", "make", "generated")
+    return results
+
+
+def git_states(paths: list[Path]) -> dict[Path, str]:
+    """Batch ignore queries per enclosing repository, giving tracked data priority."""
+    index = safety.GitIndex()
+    groups = defaultdict(list)
+    states = {}
+    for path in paths:
+        repo = index._repository(path.parent)
+        if repo is None:
+            states[path] = "unknown"
+        else:
+            groups[repo].append(path)
+    for repo, items in groups.items():
+        for offset in range(0, len(items), 128):
+            batch = items[offset:offset + 128]
+            names = {path: path.relative_to(repo).as_posix() for path in batch}
+            tracked = safety._git(repo, "--literal-pathspecs", "ls-files", "-z", "--", *names.values())
+            if tracked is None:
+                states.update(dict.fromkeys(batch, "unverified"))
+                continue
+            ordered = sorted(os.fsdecode(name) for name in tracked.split(b"\0") if name)
+            raw = safety._git(repo, "check-ignore", "-z", "--stdin",
+                              stdin=b"".join(os.fsencode(name) + b"\0" for name in names.values()),
+                              success=(0, 1))
+            ignored = set(raw.split(b"\0")) if raw is not None else set()
+            for path, name in names.items():
+                if safety._covered(name, ordered):
+                    states[path] = "tracked"
+                elif raw is None:
+                    states[path] = "unverified"
+                else:
+                    states[path] = "ignored" if os.fsencode(name) in ignored else "untracked"
+    return states
+
+
+def describe(path: Path, hints: list[dict[str, str]], state: str,
+             source: str | None = None) -> dict[str, Any]:
+    evidence = list(hints)
+    if source:
+        evidence.append({"source": source, "category": profiles.category(path.name)})
+    category = evidence[0]["category"] if evidence else "unknown"
+    if any(item["category"] == "evidence" for item in evidence):
+        category = "evidence"
+    return {"profileVersion": profiles.PROFILE_VERSION, "category": category,
+            "gitStatus": state, "evidence": evidence, "regenerationVerified": False}
