@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import patterns
-from .fileio import atomic_write, linked, open_regular, pinned_directory
+from .fileio import atomic_write, checked_path, linked, open_regular, pinned_directory
 from .inventory import Inventory
 
 SCHEMA = "wellmanifest.cache/v1"
@@ -243,7 +243,7 @@ def _read_document(path: Path) -> dict[str, Any]:
 
 
 def load_cache(root: Path) -> dict[str, Any]:
-    path = Path(root) / ".cache"
+    path = checked_path(root) / ".cache"
     document = _read_document(path)
     findings = validate_document(document, str(path))
     if findings:
@@ -252,9 +252,10 @@ def load_cache(root: Path) -> dict[str, Any]:
 
 
 def validate_path(path: Path) -> dict[str, Any]:
-    path = Path(path)
-    target = path / ".cache" if path.name != ".cache" and path.is_dir() else path
+    target = Path(path)
     try:
+        path = checked_path(path, allow_missing=True)
+        target = path / ".cache" if path.name != ".cache" and path.is_dir() else path
         document = _read_document(target)
         findings = validate_document(document, str(target))
     except DeclarationDirectory as error:
@@ -287,7 +288,7 @@ def declaration_lock(root: Path):
 
 def write_cache(root: Path, entries: Iterable[dict[str, Any]], *, project: str | None = None,
                 merge: bool = False, force: bool = False) -> dict[str, Any]:
-    root = Path(root)
+    root = checked_path(root, allow_missing=True)
     with declaration_lock(root):
         return _write_locked(root, entries, project=project, merge=merge, force=force)
 
@@ -365,7 +366,7 @@ def retained_paths(matches: dict[str, list[dict[str, Any]]], *, include_manual: 
 
 def match_entries(root: Path, document: dict[str, Any] | None = None, *,
                   inventory: Inventory | None = None) -> list[dict[str, Any]]:
-    root = Path(root).resolve()
+    root = checked_path(root)
     document = document or load_cache(root)
     entries = document.get("entries", [])
     names = [entry["pattern"] for entry in entries]

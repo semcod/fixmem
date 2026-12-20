@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import audit, cachefile, compose, correlation, profiles, provenance, safety, storage, storage_rules, xdg
-from .fileio import linked
+from .fileio import checked_path, linked
 from .inventory import Inventory
 
 PROJECT_MARKERS = (
@@ -332,7 +332,10 @@ def cache_coverage(path: Path, *, recursive: bool = False, max_depth: int = 4,
 
 
 def verify_cache(path: Path, *, recursive: bool = False, max_depth: int = 4) -> dict[str, Any]:
-    root = Path(path).resolve()
+    try:
+        root = checked_path(path)
+    except (OSError, ValueError):
+        return cachefile.validate_path(Path(path).absolute())
     if recursive and root.is_dir() and not ((root / ".cache").is_file() or (root / ".cache").is_symlink()):
         projects = storage.discover_projects(root, max_depth=max_depth, require_cache=True)
         results = []

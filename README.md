@@ -309,6 +309,12 @@ keep each subproject's suggestions in its own declaration. The preview
 and the live recheck under the write lock use the same project boundaries,
 including projects identified only by their manifest.
 
+Pass a physical project path to declaration updates, incremental audits,
+observation and cleanup. These operations reject a linked root or ancestor
+before following it. This includes a link immediately before a `..`
+component. `cache validate` and `cache verify` reject links even when
+invoked directly on the declaration file.
+
 When PATH has no root `.cache`, `fixmem clean`/`scan` discover descendant projects with a regular `.cache` (up to `--depth`, default 4) and process all of them together. Workspace cleanup planning takes one process/open-file snapshot and shares one Git index across all projects instead of repeating the work per project. Each project writes its own receipt under `.fixmem/receipts/`; matched directories are removed recursively with their contents, while symlinks, durable/protected/evidence entries and non-matching files are never touched.
 
 `classify`, `explain`, `cache coverage` and `cache verify` are read-only diagnostics; they never delete or modify project data.

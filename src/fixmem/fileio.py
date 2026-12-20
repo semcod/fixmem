@@ -3,7 +3,7 @@
 import os
 import secrets
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 PINNED_READS = (
@@ -25,11 +25,50 @@ def check_parents(path: Path) -> None:
             raise OSError(f"linked parent directory: {folder}")
 
 
+def checked_path(path: Path, *, allow_missing: bool = False) -> Path:
+    """Reject links before normalizing '..', including on creation paths."""
+    path = Path(path).absolute()
+    current = Path(path.anchor)
+    for pos, part in enumerate(path.parts[1:], 1):
+        if part == "..":
+            current = current.parent
+            continue
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            if not allow_missing or ".." in path.parts[pos + 1:]:
+                raise
+            return current.joinpath(*path.parts[pos + 1:])
+        if linked(info):
+            raise ValueError(f"linked path component: {current}")
+        if pos < len(path.parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError(str(current))
+    return current
+
+
 @contextmanager
 def open_regular(path: Path, *, dir_fd=None):
     """Reject links, devices and changes between inspection and opening."""
-    if dir_fd is None and not PINNED_READS:
+    if dir_fd is None and PINNED_READS:
+        # Reject absent markers and non-regular nodes before opening anything.
+        original = path.lstat()
+        if linked(original) or not stat.S_ISREG(original.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        with ExitStack() as stack:
+            try:
+                parent = stack.enter_context(pinned_directory(path.parent))
+            except ValueError as error:
+                raise OSError(str(error)) from error
+            with open_regular(Path(path.name), dir_fd=parent) as stream:
+                if not os.path.samestat(original, os.fstat(stream.fileno())):
+                    raise OSError(f"file changed during open: {path}")
+                yield stream
+        return
+    if dir_fd is None:
         check_parents(path)
+    elif len(path.parts) != 1 or path.name == "..":
+        raise OSError("expected a direct child of the pinned directory")
     before = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
     if linked(before) or not stat.S_ISREG(before.st_mode):
         raise OSError(f"not a regular file: {path}")
@@ -39,7 +78,7 @@ def open_regular(path: Path, *, dir_fd=None):
         opened = os.fstat(fd)
         if linked(opened) or not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
             raise OSError(f"file changed during open: {path}")
-        if dir_fd is None and not PINNED_READS:
+        if dir_fd is None:
             check_parents(path)
             current = path.lstat()
             if linked(current) or not os.path.samestat(opened, current):

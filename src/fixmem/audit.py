@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import accounting, cachefile, compose, correlation, profiles, provenance, safety, storage
-from .fileio import linked as is_linked, regular_header
+from .fileio import checked_path, linked as is_linked, regular_header
 from .patterns import grouped, matches
 from .inventory import Inventory
 from .profiles import KNOWN_DIRS as KNOWN_DIRS, KNOWN_FILES as KNOWN_FILES, SPECIAL_PATHS as SPECIAL_PATHS
@@ -459,7 +459,7 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
 def write_cache_suggestions(root: Path, *, project: str | None = None,
                              include_review: bool = False,
                              nested_roots: frozenset[Path] = frozenset()) -> dict[str, Any]:
-    root = Path(root).resolve()
+    root = checked_path(root, allow_missing=True)
     with cachefile.declaration_lock(root):
         return _suggestions_locked(root, project, include_review, nested_roots)
 

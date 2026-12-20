@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import accounting, cachefile, compose, mounts, safety
-from .fileio import atomic_write, check_parents, linked, pinned_directory
+from .fileio import atomic_write, check_parents, checked_path, linked, pinned_directory
 from .inventory import Inventory
 from .removal import CheckedTree, LinkUpdates, stamp
 
@@ -225,7 +225,7 @@ def cleanup_workspace_plan(root: Path, *, max_depth: int = 4, include_manual: bo
                            process_snapshot: tuple[set[str], int] | None = None,
                            git_index: safety.GitIndex | None = None,
                            inventory: Inventory | None = None) -> dict[str, Any]:
-    root = Path(root).resolve()
+    root = checked_path(root)
     projects = discover_projects(root, max_depth=max_depth, inventory=inventory)
     snapshot = process_snapshot if process_snapshot is not None else safety.open_paths()
     git = git_index if git_index is not None else safety.GitIndex()
@@ -260,7 +260,7 @@ def apply_workspace_cleanup(root: Path, *, confirmed: bool = False, max_depth: i
                             allow_hidden_processes: bool = False,
                             allow_unreceipted: bool = False,
                             image_roots: Sequence[Path] = ()) -> dict[str, Any]:
-    root = Path(root).resolve()
+    root = checked_path(root)
     if not confirmed:
         raise ValueError("apply requires explicit confirmation (--yes)")
     snapshot = safety.open_paths()
@@ -435,7 +435,7 @@ def _finish_plans(plans, inventory):
 def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
               image_roots: Sequence[Path], process_snapshot: tuple[set[str], int] | None,
               git_index: safety.GitIndex | None) -> dict[str, Any]:
-    root = Path(root).resolve()
+    root = checked_path(root)
     extra = [Path(item).resolve() for item in image_roots]
     for item in extra:
         if not item.is_dir():
@@ -596,7 +596,8 @@ class _CleanupLock:
         if fcntl is None:
             path = self.root / ".fixmem" / "cleanup.lock"
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
+                check_parents(path.parent)
+                path.parent.mkdir(exist_ok=True)
                 check_parents(path)
                 handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
             except FileExistsError:
@@ -612,8 +613,9 @@ class _CleanupLock:
                 return f"cleanup-lock-error: {error}"
             return None
         try:
-            handle = os.open(self.root, _DIR_FLAGS)
-        except OSError as error:
+            with pinned_directory(self.root) as directory:
+                handle = os.dup(directory)
+        except (OSError, ValueError) as error:
             return f"cleanup-lock-error: {error}"
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -649,16 +651,11 @@ def _open_parent_fd(root: Path, relative: str) -> tuple[int, str]:
     parts = Path(relative).parts
     if not parts or ".." in parts or relative.startswith("/"):
         raise OSError("unsafe-path")
-    descriptor = os.open(root, _DIR_FLAGS)
     try:
-        for part in parts[:-1]:
-            child = os.open(part, _DIR_FLAGS, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor, parts[-1]
+        with pinned_directory(root.joinpath(*parts[:-1])) as directory:
+            return os.dup(directory), parts[-1]
+    except ValueError as error:
+        raise OSError("unsafe-path") from error
 
 
 def _observation(info: os.stat_result, tree_digest: str, updates: LinkUpdates | None = None) -> dict[str, Any]:
@@ -822,7 +819,7 @@ def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool =
                   image_roots: Sequence[Path] = (),
                   process_snapshot: tuple[set[str], int] | None = None,
                   git_index: safety.GitIndex | None = None) -> dict[str, Any]:
-    root = Path(root).resolve()
+    root = checked_path(root)
     if not confirmed:
         raise ValueError("apply requires explicit confirmation (--yes)")
     lock = _CleanupLock(root)

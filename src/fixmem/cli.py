@@ -15,6 +15,7 @@ from . import (
     memory, observe, optimize, profiles, regeneration, repro, selection, storage, xdg,
 )
 from .budget import BudgetExceeded, ScanBudget
+from .fileio import checked_path
 from .inventory import Inventory, StaleListing, open_inventory, open_snapshot
 
 
@@ -142,7 +143,7 @@ def _incremental_audit(root: Path, args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_audit(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
-    root = Path(args.path).resolve()
+    root = checked_path(args.path)
     if args.write and (args.analyze or args.evidence or args.profile_file or args.exclude_hidden):
         raise ValueError("evidence and filtered audits are report-only, run --write separately on live data")
     if args.incremental or args.resume:
@@ -171,7 +172,7 @@ def cmd_audit(args: argparse.Namespace, *, inventory: Inventory | None = None) -
 
 
 def cmd_cache_init(args: argparse.Namespace) -> int:
-    root = Path(args.path).resolve()
+    root = checked_path(args.path, allow_missing=True)
     entries = cachefile.default_entries(args.profile)
     if args.pattern:
         for raw in args.pattern:
@@ -189,7 +190,7 @@ def cmd_cache_init(args: argparse.Namespace) -> int:
 
 
 def cmd_cache_add(args: argparse.Namespace) -> int:
-    root = Path(args.path).resolve()
+    root = checked_path(args.path, allow_missing=True)
     entry = {
         "pattern": args.pattern,
         "kind": args.kind,
@@ -204,7 +205,11 @@ def cmd_cache_add(args: argparse.Namespace) -> int:
 
 
 def cmd_cache_validate(args: argparse.Namespace) -> int:
-    root = Path(args.path).resolve()
+    try:
+        root = checked_path(args.path)
+    except (OSError, ValueError):
+        _emit(cachefile.validate_path(Path(args.path).absolute()), as_json=args.json)
+        return 1
     if args.recursive and root.is_dir() and not _is_project_root(root):
         projects = storage.discover_projects(root, max_depth=args.depth, require_cache=True)
         results = []
@@ -243,7 +248,7 @@ def cmd_cache_validate(args: argparse.Namespace) -> int:
 
 
 def cmd_cache_reconcile(args: argparse.Namespace) -> int:
-    root = Path(args.path).resolve()
+    root = checked_path(args.path)
     projects = [root] if not args.include_nested and _is_project_root(root) else storage.discover_projects(
         root, max_depth=args.depth, require_cache=not args.recursive, include_nested=args.include_nested
     )
@@ -563,7 +568,7 @@ def cmd_repro(args: argparse.Namespace) -> int:
 
 
 def cmd_cache_list(args: argparse.Namespace) -> int:
-    document = cachefile.load_cache(Path(args.path).resolve())
+    document = cachefile.load_cache(checked_path(args.path))
     if args.json:
         _emit(document, as_json=True)
     else:
@@ -573,7 +578,7 @@ def cmd_cache_list(args: argparse.Namespace) -> int:
 
 
 def cmd_cache_match(args: argparse.Namespace) -> int:
-    root = Path(args.path).resolve()
+    root = checked_path(args.path)
     document = cachefile.load_cache(root)
     matches = cachefile.match_entries(root, document)
     if args.json:
@@ -633,7 +638,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
         )
         _emit(result, as_json=args.json)
         return 0 if result["passed"] else 1
-    root = Path(args.path).resolve()
+    root = checked_path(args.path)
     workspace = root.is_dir() and not _is_project_root(root)
     options: dict[str, Any] = {
         "include_manual": args.include_manual,
