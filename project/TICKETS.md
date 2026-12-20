@@ -16,4 +16,5 @@ Ticket storage is local file-based for the initial scaffold.
 | ticket-010 | application | IN_PROGRESS | XDG cache/state/data discovery and durable-path protection |
 | ticket-011 | application | IN_PROGRESS | Observe command effects and classify newly created cache candidates |
 | ticket-012 | application | IN_PROGRESS | Dry-run target-free optimizer with regeneration-cost strategies |
+| ticket-014 | application | IN_PROGRESS | Usable optimize for a normal user |
 | ticket-013 | application | IN_PROGRESS | Incremental SQLite inventory index |

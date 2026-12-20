@@ -10,7 +10,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from fixmem import optimize, safety, storage  # noqa: E402
+from fixmem import cli, optimize, safety, storage  # noqa: E402
 
 
 class OptimizeTests(unittest.TestCase):
@@ -41,6 +41,25 @@ class OptimizeTests(unittest.TestCase):
                  "cleanup": "manual", "reason": "build output"},
             ],
         }) + "\n")
+
+    def test_hidden_processes_need_an_acknowledgement(self):
+        self.project()
+        target = shutil.disk_usage(self.root).free * 2
+        with mock.patch.object(safety, "open_paths", return_value=(set(), 2)):
+            blocked = optimize.optimize(self.root, target_free_bytes=target)
+            allowed = optimize.optimize(self.root, target_free_bytes=target, allow_hidden_processes=True)
+        self.assertEqual(blocked["candidatesConsidered"], 0)
+        self.assertIn("cleanup is blocked", blocked["warnings"][0])
+        self.assertEqual({item["path"] for item in allowed["selected"]}, {".pytest_cache", "__pycache__"})
+
+    def test_command_passes_the_acknowledgement_and_image_roots(self):
+        with mock.patch.object(storage, "discover_projects", return_value=[self.root]), \
+                mock.patch.object(storage, "cleanup_plan", return_value={"passed": True}) as plan, \
+                mock.patch("builtins.print"):
+            cli.main(["optimize", str(self.root), "--target-free", "1", "--allow-unverified-open-files",
+                      "--image-root", str(self.root)])
+        plan.assert_called_once_with(self.root, include_manual=False, image_roots=[self.root],
+                                     allow_hidden_processes=True)
 
     def test_parse_size(self):
         self.assertEqual(optimize.parse_size("30GiB"), 30 * 1024 ** 3)

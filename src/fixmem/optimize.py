@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import shutil
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 from . import storage
 
@@ -72,7 +72,8 @@ def estimate_regeneration_cost(path: str, reason: str, disposition: str, cleanup
             "regenerationReason": "Conservative estimate for an unknown producer"}
 
 
-def _candidates(root: Path, *, max_depth: int, include_manual: bool) -> tuple[list[dict[str, Any]], list[str]]:
+def _candidates(root: Path, *, max_depth: int, include_manual: bool, allow_hidden_processes: bool = False,
+                image_roots: Sequence[Path] = ()) -> tuple[list[dict[str, Any]], list[str]]:
     root = Path(root).resolve()
     if (root / ".cache").is_file() and not (root / ".cache").is_symlink():
         projects = [root]
@@ -82,7 +83,8 @@ def _candidates(root: Path, *, max_depth: int, include_manual: bool) -> tuple[li
     candidates: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
     for project in projects:
-        plan = storage.cleanup_plan(project, include_manual=include_manual)
+        plan = storage.cleanup_plan(project, include_manual=include_manual, image_roots=image_roots,
+                                    allow_hidden_processes=allow_hidden_processes)
         if not plan.get("passed"):
             warnings.append(f"{project}: {plan.get('error', 'cleanup plan failed')}")
             continue
@@ -151,13 +153,16 @@ def select_candidates(candidates: Iterable[dict[str, Any]], needed_bytes: int,
 
 
 def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regeneration-cost",
-             include_manual: bool = False, max_depth: int = 4) -> dict[str, Any]:
+             include_manual: bool = False, max_depth: int = 4, allow_hidden_processes: bool = False,
+             image_roots: Sequence[Path] = ()) -> dict[str, Any]:
     root = Path(root).resolve()
     if not root.exists():
         raise ValueError(f"not found: {root}")
     current_free = shutil.disk_usage(root).free
     needed = max(0, int(target_free_bytes) - current_free)
-    candidates, warnings = _candidates(root, max_depth=max_depth, include_manual=include_manual)
+    candidates, warnings = _candidates(
+        root, max_depth=max_depth, include_manual=include_manual,
+        allow_hidden_processes=allow_hidden_processes, image_roots=image_roots)
     selected, achievable = select_candidates(candidates, needed, strategy=strategy)
     selected_bytes = sum(int(item["reclaimBytes"]) for item in selected)
     selected_cost = sum(int(item["regenerationCostSeconds"]) for item in selected)

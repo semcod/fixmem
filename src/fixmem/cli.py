@@ -218,6 +218,7 @@ def cmd_optimize(args: argparse.Namespace) -> int:
     report = optimize.optimize(
         Path(args.path), target_free_bytes=target, strategy=args.strategy,
         include_manual=args.include_manual, max_depth=args.depth,
+        allow_hidden_processes=args.allow_hidden_processes, image_roots=args.image_root,
     )
     if args.json:
         _emit(report, as_json=True)
@@ -229,6 +230,8 @@ def cmd_optimize(args: argparse.Namespace) -> int:
         for item in report["selected"]:
             print(f"  {item['path']} ({item['reclaimBytes']} B, {item['regenerationCostSeconds']}s: "
                   f"{item['regenerationReason']})")
+        for warning in report["warnings"]:
+            print(f"warning: {warning}")
         print("dry-run only: nothing was deleted")
     return 0 if report["targetAchieved"] else 1
 
@@ -445,6 +448,10 @@ def build_parser() -> argparse.ArgumentParser:
     optimize_cmd.add_argument("--strategy", choices=["min-regeneration-cost", "largest-first"],
                               default="min-regeneration-cost")
     optimize_cmd.add_argument("--include-manual", action="store_true")
+    optimize_cmd.add_argument("--allow-unverified-open-files", dest="allow_hidden_processes", action="store_true",
+                              help="Acknowledge that open files of other users cannot be verified")
+    optimize_cmd.add_argument("--image-root", action="append", type=Path, default=[], metavar="PATH",
+                              help="Also look here for disk images that use a base from the project; repeatable")
     optimize_cmd.add_argument("--depth", type=int, default=4)
     optimize_cmd.add_argument("--dry-run", action="store_true", default=True)
     optimize_cmd.add_argument("--json", action="store_true")
