@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -60,19 +61,22 @@ def _python_settings(text: str):
 def producers(root: Path) -> Evidence:
     results: Evidence = {}
 
+    manifests = {name: _read(root / name) for name in ("pyproject.toml", "package.json", "Makefile")}
+    digests = {name: hashlib.sha256(text.encode()).hexdigest() for name, text in manifests.items()}
+
     def add(raw: str, source: str, producer: str, category: str) -> None:
         path = Path(raw)
         if (not path.parts or path.is_absolute() or ".." in path.parts
                 or not re.fullmatch(r"[\w./ -]+", raw) or safety.is_protected_path(raw)):
             return
         results.setdefault(path.as_posix(), []).append(
-            {"source": source, "producer": producer, "category": category}
+            {"source": source, "producer": producer, "category": category, "sourceSha256": digests[source]}
         )
 
-    for section, path in _python_settings(_read(root / "pyproject.toml")):
+    for section, path in _python_settings(manifests["pyproject.toml"]):
         add(path, "pyproject.toml", section.split(".")[0], "cache")
     try:
-        package = json.loads(_read(root / "package.json") or "{}")
+        package = json.loads(manifests["package.json"] or "{}")
     except (ValueError, RecursionError):
         package = {}
     if isinstance(package, dict):
@@ -83,7 +87,7 @@ def producers(root: Path) -> Evidence:
             if isinstance(config, dict) and isinstance(config.get(key), str):
                 add(config[key].removeprefix("<rootDir>/"), "package.json", section, kind)
     # A target is a hint only if it has a literal recipe and is not phony.
-    lines = _read(root / "Makefile").splitlines()
+    lines = manifests["Makefile"].splitlines()
     phony = {word for line in lines if line.startswith(".PHONY:")
              for word in line.partition(":")[2].split()}
     for line, recipe in zip(lines, lines[1:]):
@@ -132,16 +136,31 @@ def git_states(paths: list[Path], *, budget: ScanBudget | None = None) -> dict[P
 
 
 def describe(path: Path, hints: list[dict[str, str]], state: str,
-             source: str | None = None, output_evidence=()) -> dict[str, Any]:
+             source: str | None = None, output_evidence=(), *, kind: str) -> dict[str, Any]:
     evidence = list(hints)
     if source:
-        evidence.append({"source": source, "category": profiles.category(path.name)})
+        evidence.append({"source": source, "category": profiles.category(path.name),
+                         "version": profiles.PROFILE_VERSION})
     category = evidence[0]["category"] if evidence else "unknown"
     if any(item["category"] == "evidence" for item in evidence):
         category = "evidence"
-    verified = any(row["source"] == "repro" for row in output_evidence)
+    conflicts = []
+    if len({item["category"] for item in evidence}) > 1:
+        conflicts.append("category-mismatch")
+    if any(row.get("expectedKind", "any") not in ("any", kind) for row in output_evidence):
+        conflicts.append("kind-mismatch")
+    verified = not conflicts and any(row["source"] == "repro" for row in output_evidence)
     if verified and category == "unknown":
         category = "generated"
     evidence.extend(output_evidence)
+    confidence = {"repro": "verified", "observe": "observed", "static-analysis": "inferred"}
+    evidence = [{**item, "kind": kind, "confidence": confidence.get(item["source"], "hint")}
+                for item in evidence]
+    blockers = list(conflicts)
+    if category == "evidence":
+        blockers.append("retain-evidence")
+    if state in {"tracked", "unverified"}:
+        blockers.append("git-" + state)
     return {"profileVersion": profiles.PROFILE_VERSION, "category": category,
+            "evidenceConflicts": conflicts, "evidenceBlockers": blockers,
             "gitStatus": state, "evidence": evidence, "regenerationVerified": verified}

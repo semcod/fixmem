@@ -60,9 +60,25 @@ def _safe_pattern(value: str, fallback: str) -> str:
     return normalized
 
 
+_READS = {"open-read", "read_bytes", "read_text"}
+_REMOVALS = {"unlink", "remove", "rmtree", "rm", "rmdir"}
+_FILE_OPERATIONS = _READS | {"open", "write_bytes", "write_text", "writeFile", "appendFile",
+                             "createWriteStream", "copyFile", "copyfile", "truncate", "redirect",
+                             "touch", "unlink", "remove"}
+
+
 def _finding(relative: str, line: int, language: str, operation: str,
              literal: str, name: str) -> dict[str, Any]:
-    info = _known_entry(name) or {
+    access = ("read" if operation in _READS else "remove" if operation in _REMOVALS
+              else "truncate" if operation == "truncate" else "write")
+    if operation in {"mkdir", "makedirs", "rmdir", "rmtree", "copytree"}:
+        kind = "directory"
+    elif operation in _FILE_OPERATIONS:
+        kind = "file"
+    else:
+        kind = "any"
+    known = profiles.identify(literal, kind) if access == "write" and Path(literal).name == name else None
+    info = known or {
         "disposition": "evidence", "cleanup": "never", "reason": "Unverified write destination",
     }
     review = (
@@ -72,18 +88,19 @@ def _finding(relative: str, line: int, language: str, operation: str,
     return {
         "path": _safe_pattern(literal, name),
         "name": name,
-        "kind": "file" if name.endswith((".pyc", ".pyo")) else "directory",
+        "kind": kind,
         "disposition": info["disposition"],
         "cleanup": info["cleanup"],
-        "reason": info["reason"],
+        "reason": info["reason"] if known else "Source reference only, regeneration unknown",
         "reviewRequired": review,
-        "confidence": "medium",
+        "confidence": "medium" if known else "low",
         "source": "static-analysis",
         "evidence": {
             "file": relative,
             "line": line,
             "language": language,
-            "operation": operation,
+            "operation": "open" if operation == "open-read" else operation,
+            "access": access,
             "literal": literal,
         },
     }
@@ -94,14 +111,9 @@ def _record(findings, relative, line, language, operation, literal):
     if (not path or path == "." or safety.is_protected_path(path) or re.match(r"^[A-Za-z]:", path)
             or any(c in path for c in "$*?[]{}\x00\n\r`")):
         return
-    names = _names_in_literal(path)
+    names = [] if operation in _READS else _names_in_literal(path)
     for name in names or [Path(path).name]:
-        item = _finding(relative, line, language, operation, path, name)
-        if not names or operation in {"unlink", "remove", "rmtree", "rm", "rmdir", "truncate"}:
-            item.update(disposition="evidence", cleanup="never", confidence="low",
-                        kind="directory" if operation in {"mkdir", "makedirs"} else "any",
-                        reviewRequired=True, reason="Source reference only, regeneration unknown")
-        findings.append(item)
+        findings.append(_finding(relative, line, language, operation, path, name))
 
 
 def _limited_python(text, record, budget: ScanBudget, headroom: int, settings=None):
@@ -158,16 +170,19 @@ class _AnalysisTimeout(Exception):
 
 def _analyze_python(relative: str, text: str, *, limit: int | None = None,
                     budget: ScanBudget | None = None, checkpoint=None,
-                    settings=None) -> list[dict[str, Any]]:
+                    settings=None, include_reads: bool = False) -> list[dict[str, Any]]:
     findings = []
     constants = {module: data.constants for module, data in (settings or {}).items()}
 
     def record(line, operation, literal, uses_default, conditional, modules):
+        if operation in _READS and not include_reads:
+            return True
         start = len(findings)
         _record(findings, relative, line, "python", operation, literal)
         for row in findings[start:]:
             if uses_default:
                 row["evidence"]["usesEnvironmentDefault"] = True
+                row.update(reviewRequired=True, confidence="low")
             if conditional:
                 row["evidence"]["conditional"] = True
                 row.update(reviewRequired=True, confidence="low")
@@ -284,7 +299,7 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
                     if constants:
                         catalog[relative] = _SettingsModule(relative, hashlib.sha256(raw).hexdigest(), constants)
                 rows = _analyze_python(relative, text, limit=room + 1, budget=budget,
-                                       checkpoint=check, settings=settings)
+                                       checkpoint=check, settings=settings, include_reads=True)
             else:
                 rows = _analyze_text(relative, text, language, limit=room + 1)
             checkpoint()
@@ -386,10 +401,13 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
         analyze_source(relative, "python", raw, settings=dict(_imports(relative, catalog)))
     unique: dict[tuple[Any, ...], dict[str, Any]] = {}
     for item in findings:
-        key = (item["evidence"]["file"], item["evidence"]["line"], item["name"], item["path"], item["evidence"]["operation"])
+        ref = item["evidence"]
+        key = (ref["file"], ref["line"], item["name"], item["path"], ref["operation"], ref["access"])
         unique.setdefault(key, item)
     ordered = sorted(unique.values(), key=lambda row: (
         row["evidence"]["file"], row["evidence"]["line"], row["name"], row["evidence"]["operation"]))
+    reads = [item for item in ordered if item["evidence"]["access"] == "read"]
+    ordered = [item for item in ordered if item["evidence"]["access"] != "read"]
     return {
         "schema": "fixmem.analysis/v1",
         "root": str(root),
@@ -400,10 +418,12 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
         "errors": errors,
         "exclusions": [{"path": name, "reason": reason} for name, reason in exclusions],
         "findings": ordered,
+        "readReferences": reads,
         "summary": {
             "examined": examined, "excluded": sum(counts.values()), "exclusionCounts": dict(sorted(counts.items())),
             "errors": errors_total, "parseErrors": parse_errors,
             "findings": len(ordered),
+            "readReferences": len(reads),
             "candidates": len({item["name"] for item in ordered if item["cleanup"] != "never"}),
             "reviewRequired": sum(1 for item in ordered if item["reviewRequired"]),
         },

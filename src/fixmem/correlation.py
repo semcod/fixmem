@@ -201,7 +201,7 @@ def correlate(root: Path, reports: Reports, *, only: str | None = None,
                         "network": "isolated", "durationSeconds": elapsed, "contentVerified": True,
                         "outputCount": len(digests), "timingScope": "command"}
             for path in digests:
-                add(path, evidence.copy())
+                add(path, {**evidence, "contentSha256": digests[path]})
             continue
         if (report.get("complete") is not True or report.get("truncated") is not False
                 or report.get("stoppedReason") is not None or report.get("errors")):
@@ -223,6 +223,7 @@ def correlate(root: Path, reports: Reports, *, only: str | None = None,
                     continue
                 source, operation, line = ref.get("file"), ref.get("operation"), ref.get("line")
                 if (not _safe(source) or not isinstance(operation, str) or operation not in WRITES
+                        or ref.get("access", "write") != "write" or item.get("kind") not in ("file", "directory", "any")
                         or type(line) is not int or line <= 0 or ref.get("literal") != path):
                     result.ignored["not-a-write"] += 1
                     continue
@@ -236,6 +237,7 @@ def correlate(root: Path, reports: Reports, *, only: str | None = None,
                     continue
                 add(path, {"source": "static-analysis", "producer": source, "file": source,
                            "line": line, "operation": operation,
+                           "expectedKind": item["kind"], "sourceSha256": ref["sourceSha256"],
                            **({"settingsFiles": sorted(settings)} if settings else {}),
                            "conditional": ref.get("conditional") is True,
                            "usesEnvironmentDefault": ref.get("usesEnvironmentDefault") is True})
@@ -257,7 +259,8 @@ def correlate(root: Path, reports: Reports, *, only: str | None = None,
                         result.ignored["unverified-observation"] += 1
                         continue
                     add(path, {"source": "observe", "producer": _executable(report),
-                               "operation": operation}, stamp=report["outputIdentities"][path])
+                               "operation": operation, "identity": report["outputIdentities"][path]},
+                        stamp=report["outputIdentities"][path])
         else:
             result.ignored["invalid-or-failed-report"] += 1
     order = {"static-analysis": 0, "observe": 1, "repro": 2}

@@ -127,7 +127,7 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
         if xdg_info and xdg_info["xdgKind"] == "cache" and result["classification"] == "unknown":
             result = {"kind": "directory", **xdg_info}
         result.update({"schema": "fixmem.classification/v1", "path": str(path), "exists": True})
-        result.update(provenance.describe(path, hints, state, source, outputs))
+        result.update(provenance.describe(path, hints, state, source, outputs, kind=node_kind))
         result.update(automatic_delete=False, evidenceSummary=related.summary(),
                       open_by_process=in_use, process_visibility=processes.visibility)
         if result["regenerationVerified"]:
@@ -140,6 +140,9 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
         if state in {"tracked", "unverified"} or result["category"] == "evidence":
             result.update(classification="protected", regenerable=False, cleanup="never", reviewRequired=True,
                           reason="Git status or evidence retention requires protection")
+        if result["evidenceConflicts"]:
+            result.update(classification="protected", regenerable=False, cleanup="never", reviewRequired=True,
+                          reason="Conflicting evidence requires review")
         if in_use:
             result.update(classification="protected", regenerable=False, cleanup="never", reviewRequired=True,
                           reason="open-by-process")
@@ -166,13 +169,14 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
         "age_days": age_days,
     }
     decision = storage_rules.decide_file(row)
-    evidence = provenance.describe(path, hints, state, source, outputs)
+    evidence = provenance.describe(path, hints, state, source, outputs, kind=node_kind)
     evidence["evidenceSummary"] = related.summary()
     if custom and not known:
         evidence["evidenceOnly"] = True
-    if state in {"tracked", "unverified"} or evidence["category"] == "evidence":
+    if evidence["evidenceBlockers"]:
         decision.update(decision="protected", rule_id="TRACKED_OR_EVIDENCE",
-                        reasons=["Git status or evidence retention requires protection"],
+                        reasons=["Conflicting evidence requires review"] if evidence["evidenceConflicts"] else
+                        ["Git status or evidence retention requires protection"],
                         next_step="Retain this file")
     return {
         "schema": "fixmem.classification/v1",

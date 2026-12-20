@@ -178,8 +178,8 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
         path = root / name
         source = None if item.get("source") in {"manifest", "output-evidence", "technology-profile"} else item.get("source", "profile")
         item.update(provenance.describe(path, hints.get(name, []), states.get(path, "unknown"),
-                                        source, related.paths.get(name, ())))
-        if item["category"] == "evidence":
+                                        source, related.paths.get(name, ()), kind=item["kind"]))
+        if item["category"] == "evidence" or item["evidenceConflicts"]:
             item.update(disposition="evidence", cleanup="never")
     return list(unique.values())
 
@@ -229,6 +229,8 @@ def review_reason(candidate: dict[str, Any]) -> str | None:
     path = str(candidate.get("path", ""))
     pattern = str(candidate.get("suggestedPattern", ""))
     name = Path(path).name
+    if candidate.get("evidenceConflicts"):
+        return "Conflicting evidence requires review"
     if candidate.get("evidenceOnly"):
         return "Producer evidence alone does not authorize a declaration or cleanup"
     if candidate.get("gitStatus") == "unverified":
@@ -426,7 +428,7 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
             "cleanup": candidate["cleanup"],
             "reason": candidate["reason"],
         }
-        if candidate.get("evidenceOnly") or candidate["suggestedPattern"] is None:
+        if candidate.get("evidenceOnly") or candidate["evidenceConflicts"] or candidate["suggestedPattern"] is None:
             candidate["suggestedEntry"] = None
         protection = mounts.reason(root / candidate["path"])
         if protection:

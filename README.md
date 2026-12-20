@@ -93,6 +93,13 @@ It reads Python ASTs, including assignments, pathlib expressions, simple
 f-strings, common standard-library import aliases and literal environment defaults,
 and recognizes literal destinations in common JS/TS calls, shell commands
 and Make recipes. It distinguishes sources from copy and rename destinations.
+Each finding describes the destination kind inferred from the operation
+and labels writes, removals and truncation in `evidence.access`. Literal
+Python reads appear separately in `readReferences` and share the analysis
+limit. Only writes can provide a producer hint. Source hashes, observed
+identities and reproduced content digests travel with their evidence.
+An inferred kind that contradicts the actual path, or conflicting categories
+from different sources, produces `evidenceConflicts` and blocks suggestions.
 The text recognizers support a limited subset of Node path joins, shell
 assignments and redirections, and single-line Make variables and targets.
 For example, `Path("runtime/custom-index").mkdir()` produces review-only

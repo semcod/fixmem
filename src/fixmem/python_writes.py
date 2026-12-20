@@ -140,8 +140,9 @@ def _literal(node, bindings):
 
 
 def _destination(node, bindings):
+    """Select the actual path operand and keep read-only opens out of producer evidence."""
     name = _call_name(node)
-    if name not in WRITE_CALLS:
+    if name not in WRITE_CALLS and name not in {"read_text", "read_bytes", "rmdir"}:
         return None
     receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
     path = _literal(receiver, bindings)
@@ -150,18 +151,31 @@ def _destination(node, bindings):
         return None
     if name == "open" and receiver is not None and _qualified(receiver) == "os":
         flags = keywords.get("flags", node.args[1] if len(node.args) > 1 else None)
-        if flags is None or not any(
-            isinstance(child, ast.Attribute) and _qualified(child.value) == "os"
-            and child.attr in {"O_WRONLY", "O_RDWR", "O_APPEND", "O_CREAT", "O_TRUNC"}
-            for child in ast.walk(flags)
-        ):
+        if flags is None:
             return None
+        pending = [flags]
+        values = set()
+        while pending:
+            flag = pending.pop()
+            if isinstance(flag, ast.BinOp) and isinstance(flag.op, ast.BitOr):
+                pending.extend((flag.left, flag.right))
+            elif isinstance(flag, ast.Attribute) and _qualified(flag.value) == "os" and flag.attr.startswith("O_"):
+                values.add(flag.attr)
+            else:
+                return None
+        if not values.intersection({"O_WRONLY", "O_RDWR", "O_APPEND", "O_CREAT", "O_TRUNC"}):
+            if "O_RDONLY" not in values:
+                return None
+            name = "open-read"
     elif name == "open":
         offset = 0 if path is not None else 1
-        mode = keywords.get("mode", node.args[offset] if len(node.args) > offset else None)
-        mode = _literal(mode, bindings) or ""
-        if not re.fullmatch(r"[rwaxbt+]{1,4}", mode) or not any(flag in mode for flag in "wax+"):
+        arg = keywords.get("mode", node.args[offset] if len(node.args) > offset else None)
+        mode = _literal(arg, bindings) if arg is not None else "r"
+        if (not mode or set(mode) - set("rwaxbt+") or len(set(mode)) != len(mode)
+                or len(set(mode) & set("rwax")) != 1 or {"b", "t"} <= set(mode)):
             return None
+        if "r" in mode and "+" not in mode:
+            name = "open-read"
     if name in {"copy", "copyfile", "copy2", "copytree", "move"}:
         if receiver is not None and _qualified(receiver) != "shutil":
             return None
@@ -176,15 +190,15 @@ def _destination(node, bindings):
         offset = 0 if path is not None else 1
         target = keywords.get("dst", keywords.get("target"))
     elif path is not None:
-        return receiver
-    elif name in {"write_bytes", "write_text", "touch"}:
+        return name, receiver
+    elif name in {"write_bytes", "write_text", "read_bytes", "read_text", "touch"}:
         return None
     else:
         if receiver is not None and _qualified(receiver) not in {"os", "shutil", "io", "builtins"}:
             return None
         offset = 0
         target = keywords.get("file", keywords.get("path", keywords.get("name")))
-    return node.args[offset] if len(node.args) > offset else target
+    return name, node.args[offset] if len(node.args) > offset else target
 
 
 def _origins(expr: ast.AST, bindings: Bindings) -> frozenset[str]:
@@ -510,19 +524,24 @@ class _Visitor(ast.NodeVisitor):
         destinations = {}
         unknown = False
         for state in self.states:
-            expr = _destination(node, state)
+            reference = _destination(node, state)
+            if reference is None:
+                unknown = True
+                continue
+            operation, expr = reference
             value = _literal(expr, state)
             if value and CWD in state:
                 cwd, origins = state[CWD]
                 value = str(Path(cwd) / value)
                 # The mode argument can decide whether open() is a write.
                 source = node if _call_name(node) == "open" else expr
-                destinations[value] = destinations.get(value, frozenset()) | origins | _origins(source, state)
+                key = (operation, value)
+                destinations[key] = destinations.get(key, frozenset()) | origins | _origins(source, state)
             else:
                 unknown = True
         conditional = bool(self.guarded or unknown or len(destinations) > 1)
-        for value, origins in destinations.items():
-            if not self.record(node.lineno, _call_name(node), value, ENV in origins,
+        for (operation, value), origins in destinations.items():
+            if not self.record(node.lineno, operation, value, ENV in origins,
                                conditional, sorted(origins - {ENV})):
                 raise _EnoughFindings
         self.generic_visit(node)
