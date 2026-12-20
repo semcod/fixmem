@@ -12,7 +12,7 @@ from itertools import chain, islice
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import regeneration, safety
+from . import inputs, regeneration, safety
 from .fileio import pinned_directory
 
 Report = dict[str, Any]
@@ -161,7 +161,14 @@ def correlate(root: Path, reports: Reports, *, only: str | None = None,
             sample = regeneration.sample(report)
             if sample:
                 _, path, digest, elapsed = sample
+                if only is not None and path != only:
+                    continue
+                if not inputs.current(root, report, check_budget=inventory.check_budget if inventory else None):
+                    result.ignored["stale-inputs"] += 1
+                    continue
                 add(path, {"source": "repro", "producer": _executable(report),
+                           "inputs": [row["path"] for row in report["inputs"]["files"]],
+                           "network": "isolated",
                            "durationSeconds": elapsed, "contentVerified": True}, digest=digest)
             else:
                 result.ignored["unverified-reproduction"] += 1

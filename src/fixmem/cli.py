@@ -318,6 +318,8 @@ def cmd_xdg(args: argparse.Namespace) -> int:
 
 
 def cmd_optimize(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
+    if len(args.repro_report) > correlation.MAX_REPORTS:
+        raise ValueError(f"at most {correlation.MAX_REPORTS} reproduction reports are supported")
     try:
         target = optimize.parse_size(args.target_free)
     except ValueError as error:
@@ -490,6 +492,7 @@ def _repro_tokens(args: argparse.Namespace):
     keep_sandbox = args.keep_sandbox
     timeout = args.timeout
     removals = list(args.remove or [])
+    sources = list(args.input or [])
     path_value = "."
     index = 0
     while index < len(options):
@@ -498,7 +501,7 @@ def _repro_tokens(args: argparse.Namespace):
             as_json = True
         elif token == "--keep-sandbox":
             keep_sandbox = True
-        elif token in {"--sandbox-root", "--remove", "--timeout"}:
+        elif token in {"--sandbox-root", "--remove", "--input", "--timeout"}:
             if index + 1 >= len(options):
                 raise ValueError(f"{token} requires a value")
             value = options[index + 1]
@@ -507,12 +510,16 @@ def _repro_tokens(args: argparse.Namespace):
                 sandbox_root = value
             elif token == "--remove":
                 removals.append(value)
+            elif token == "--input":
+                sources.append(value)
             else:
                 timeout = float(value)
         elif token.startswith("--sandbox-root="):
             sandbox_root = token.split("=", 1)[1]
         elif token.startswith("--remove="):
             removals.append(token.split("=", 1)[1])
+        elif token.startswith("--input="):
+            sources.append(token.split("=", 1)[1])
         elif token.startswith("--timeout="):
             timeout = float(token.split("=", 1)[1])
         elif token.startswith("-"):
@@ -522,21 +529,22 @@ def _repro_tokens(args: argparse.Namespace):
         else:
             raise ValueError(f"unexpected repro argument: {token}")
         index += 1
-    return Path(path_value), removals, command, as_json, sandbox_root, timeout, keep_sandbox
+    return Path(path_value), removals, command, as_json, sandbox_root, timeout, keep_sandbox, sources
 
 
 def cmd_repro(args: argparse.Namespace) -> int:
-    path, removals, command, as_json, sandbox_root, timeout, keep_sandbox = _repro_tokens(args)
+    path, removals, command, as_json, sandbox_root, timeout, keep_sandbox, sources = _repro_tokens(args)
     report = repro.run_repro(
         path, removals, command,
         sandbox_root=Path(sandbox_root) if sandbox_root else None,
-        timeout=timeout, keep_sandbox=keep_sandbox,
+        timeout=timeout, keep_sandbox=keep_sandbox, input_paths=sources,
     )
     if as_json:
         _emit(report, as_json=True)
     else:
         print(f"command exit: {report['exitCode']}; passed={report['passed']}")
         print(f"content verified: {report['contentVerified']}")
+        print(f"inputs unchanged: {report['inputsUnchanged']}")
         for item in report["regenerated"]:
             print(f"  {item['path']}: {'regenerated' if item['regenerated'] else 'missing'}")
         if report["sandboxPath"]:
@@ -686,6 +694,8 @@ def build_parser() -> argparse.ArgumentParser:
     repro_cmd.add_argument("--keep-sandbox", action="store_true")
     repro_cmd.add_argument("--timeout", type=float)
     repro_cmd.add_argument("--remove", action="append", default=[])
+    repro_cmd.add_argument("--input", action="append", default=[], metavar="REL",
+                           help="Bind the measurement to a local source file (repeatable)")
     repro_cmd.add_argument("tokens", nargs=argparse.REMAINDER)
     repro_cmd.set_defaults(func=cmd_repro)
 

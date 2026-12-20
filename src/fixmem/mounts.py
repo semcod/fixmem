@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 
 
@@ -23,3 +24,19 @@ def snapshot() -> dict[str, int]:
 
 def identity(path: Path, mounts: dict[str, int]) -> int | None:
     return next((mounts[str(folder)] for folder in (path, *path.parents) if str(folder) in mounts), None)
+
+
+def descriptor_mount(fd: int) -> int | None:
+    """Linux reports the actual mount of a pinned descriptor, including bind mounts."""
+    if sys.platform != "linux":
+        return None
+    with open(f"/proc/self/fdinfo/{fd}", "rb") as stream:
+        for line in stream:
+            if line.startswith(b"mnt_id:"):
+                return int(line.split()[1])
+    raise ValueError("cannot identify the reproduction filesystem")
+
+
+def require_mount(fd: int, expected: int | None) -> None:
+    if expected is not None and descriptor_mount(fd) != expected:
+        raise ValueError("reproduction cannot cross a mount boundary")

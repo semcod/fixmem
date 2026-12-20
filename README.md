@@ -207,7 +207,7 @@ outside the project. It includes the command and captured output, which can
 contain sensitive data.
 
 ```sh
-fixmem repro ./project --remove .pytest_cache --json -- python rebuild.py > repro.json
+fixmem repro ./project --input tests/sample.txt --remove .pytest_cache --json -- python rebuild.py > repro.json
 fixmem optimize ./project --target-free 30GiB --repro-report repro.json --dry-run --json
 ```
 
@@ -221,21 +221,35 @@ files can contain secrets. Per-process limits (512 MiB address space, 30 CPU
 seconds) are not aggregate limits across children. The default command
 timeout is 60 seconds. Each output stream retains its last 4000 bytes.
 
-The copy omits the requested paths, VCS and fixmem state, common credentials,
-links and special files. Copy and optional export each default to 128 MiB
-and 100000 entries. --keep-sandbox exports regular files after execution
-under --sandbox-root (default .fixmem). The command never sees that host path.
+The copy omits the requested paths, protected state, common credentials,
+symbolic and hard links and special files. Crossing a mount boundary fails
+the copy. Copy, optional export, original output comparison and regenerated
+output comparison each default to 128 MiB and 100000 entries per pass,
+shared by all targets. `--keep-sandbox` exports regular files after execution
+under `--sandbox-root` (default `.fixmem`). The command never sees that host path.
 
 `allRegenerated` reports reappearance. `passed` and `contentVerified` require
-a successful command and matching original names, types and bytes for every
-target. Comparison excludes timestamps, ownership and permissions.
+a successful command, stable inputs and matching original names, types and
+bytes for every target. Comparison excludes timestamps, ownership and permissions.
 Command timing excludes copying and comparison.
 
+`--input REL` binds a measurement to a local source file. Repeat it for up
+to 32 project-relative files, or pass `input_paths` to `run_repro`. The
+report also fingerprints recognizable local scripts such as `python build.py`
+and common root manifests and lockfiles. The total input limit is 128 MiB.
+The checks cover the copy, the host before and after the command, and the
+current project when a report is reused. Changes to these files, including
+adding or deleting a recognized manifest, invalidate the measurement.
+Explicitly include imported modules, scripts behind wrappers, configuration
+and data that the command reads. Runtime dependency discovery is incomplete.
+
 `optimize` only plans. It never runs the recorded command. Supply trusted JSON
-reports with repeated --repro-report options for a median duration. Eligibility
-still comes from live cleanup checks. Matching requires the same project,
-relative path and current content. Other candidates use labelled heuristic
-costs. Refresh measurements after toolchain, input or network changes.
+reports with repeated `--repro-report` options (up to 16) for a median duration.
+Eligibility still comes from live cleanup checks. A measurement covers a
+single output in the same project with matching paths, inputs and content.
+Other candidates and older reports without input fingerprints use labelled
+heuristic costs. Refresh measurements after toolchain or environment changes.
+Offline timing excludes downloads. Reports are unsigned.
 
 The default strategy is min-regeneration-cost. Use largest-first to prioritize
 space. --include-manual includes reviewed manual entries. --image-root and

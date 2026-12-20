@@ -8,20 +8,23 @@ import stat
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
 
+from . import inputs, mounts, safety
 from .fileio import pinned_directory
 from .isolation import worker
-from .regeneration import fingerprint
+from .regeneration import DigestBudget, fingerprint
 
 SANDBOX_SKIP = {".git", ".hg", ".svn", ".fixmem", ".worktrees", ".subactor",
                 ".ssh", ".gnupg", ".aws", ".netrc", ".npmrc", ".pypirc", "credentials"}
 
 
 def _excluded(name):
-    return name in SANDBOX_SKIP or name.startswith(".env")
+    return name in SANDBOX_SKIP or name.startswith(".env") or safety.protected_name(name)
 
 
 def _safe_relative(value: str) -> PurePosixPath:
-    path = PurePosixPath(value.replace("\\", "/"))
+    if any(c in value for c in "\\\x00\r\n:"):
+        raise ValueError(f"unsafe sandbox path: {value}")
+    path = PurePosixPath(value)
     if not path.parts or path.is_absolute() or ".." in path.parts or path.as_posix() == ".cache":
         raise ValueError(f"unsafe sandbox path: {value}")
     if any(_excluded(part) for part in path.parts):
@@ -29,15 +32,17 @@ def _safe_relative(value: str) -> PurePosixPath:
     return path
 
 
-def _digest(fd, path, max_bytes, max_entries):
+def _digest(fd, path, budget):
     try:
         with pinned_directory(path.parent, fd) as parent:
-            return fingerprint(Path(path.name), dir_fd=parent, max_bytes=max_bytes, max_entries=max_entries)
+            return fingerprint(Path(path.name), dir_fd=parent, budget=budget, mount=mounts.descriptor_mount(fd))
     except FileNotFoundError:
         return None
 
 
-def _copy(source, destination, omit, remaining, prefix=PurePosixPath()):
+def _copy(source, destination, omit, remaining, prefix=PurePosixPath(), *, mount=None):
+    if mount is None:
+        mount = mounts.descriptor_mount(source)
     with os.scandir(source) as entries:
         for entry in entries:
             name = entry.name
@@ -51,12 +56,16 @@ def _copy(source, destination, omit, remaining, prefix=PurePosixPath()):
             if stat.S_ISDIR(info.st_mode):
                 os.mkdir(name, 0o700, dir_fd=destination)
                 with pinned_directory(Path(name), source) as src, pinned_directory(Path(name), destination) as dst:
-                    _copy(src, dst, omit, remaining, path)
-            elif stat.S_ISREG(info.st_mode):
+                    mounts.require_mount(src, mount)
+                    if not os.path.samestat(info, os.fstat(src)):
+                        raise ValueError("directory changed during copy")
+                    _copy(src, dst, omit, remaining, path, mount=mount)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                 if info.st_size > remaining[0]:
                     raise ValueError("repro copy byte limit exceeded")
                 flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
                 with os.fdopen(os.open(name, flags, dir_fd=source), "rb") as stream:
+                    mounts.require_mount(stream.fileno(), mount)
                     opened = os.fstat(stream.fileno())
                     if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
                         raise ValueError("source changed during copy")
@@ -68,12 +77,14 @@ def _copy(source, destination, omit, remaining, prefix=PurePosixPath()):
                             if remaining[0] < 0:
                                 raise ValueError("repro copy byte limit exceeded")
                             target.write(block)
+                        if stream.tell() != info.st_size or os.fstat(stream.fileno()).st_ctime_ns != info.st_ctime_ns:
+                            raise ValueError("source changed during copy")
 
 
 def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *,
               sandbox_root: Path | None = None, timeout: float | None = None,
               keep_sandbox: bool = False, max_copy_bytes: int = 128 << 20,
-              max_entries: int = 100000) -> dict[str, Any]:
+              max_entries: int = 100000, input_paths: Sequence[str] = ()) -> dict[str, Any]:
     root = Path(root).absolute()
     if not command or not remove_paths:
         raise ValueError("repro requires --remove PATH and a command after --")
@@ -91,6 +102,7 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
     if ".." in base.parts:
         raise ValueError("parent traversal in sandbox root")
     sandbox = None
+    paths = list(map(str, checked))
     with worker(command, 60 if timeout is None else timeout) as (work, executable, run):
         with pinned_directory(root) as project:
             try:
@@ -98,13 +110,18 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
                     pass
             except FileNotFoundError:
                 pass
-            originals = [_digest(project, path, max_copy_bytes, max_entries) for path in checked]
-            _copy(project, work, set(checked), [max_copy_bytes, max_entries])
+            budget = DigestBudget(max_copy_bytes, max_entries)
+            originals = [_digest(project, path, budget) for path in checked]
+            _copy(project, work, targets, [max_copy_bytes, max_entries])
+            evidence = inputs.describe(work, command, input_paths, paths)
+            if evidence != inputs.describe(project, command, input_paths, paths):
+                raise ValueError("reproduction inputs changed during copy")
         result = run()
         outputs = []
+        budget = DigestBudget(max_copy_bytes, max_entries)
         for path in checked:
             try:
-                outputs.append(_digest(work, path, max_copy_bytes, max_entries))
+                outputs.append(_digest(work, path, budget))
             except (ValueError, OSError):
                 outputs.append(None)
         if keep_sandbox:
@@ -114,12 +131,15 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
                 with pinned_directory(Path(name), parent) as export:
                     _copy(work, export, set(), [max_copy_bytes, max_entries])
                 sandbox = str(base / name)
-    passed = result["exitCode"] == 0 and all(originals) and originals == outputs
+    stable = inputs.current(root, {"root": str(root), "command": list(command),
+                                   "inputs": evidence, "removePaths": paths})
+    passed = result["exitCode"] == 0 and all(originals) and originals == outputs and stable
     return {
         "schema": "fixmem.reproduce/v1", **result, "passed": passed,
         "isolation": "bubblewrap", "executable": executable,
+        "inputs": evidence, "inputsUnchanged": stable,
         "contentVerified": passed, "contentSha256": originals[0] if passed and len(checked) == 1 else None,
-        "root": str(root), "command": list(command), "removePaths": list(map(str, checked)),
+        "root": str(root), "command": list(command), "removePaths": paths,
         "removed": [{"path": str(path), "removed": bool(digest)} for path, digest in zip(checked, originals)],
         "regenerated": [{"path": str(path), "regenerated": bool(digest)} for path, digest in zip(checked, outputs)],
         "allRegenerated": all(outputs), "sandboxPath": sandbox, "sandboxKept": keep_sandbox,

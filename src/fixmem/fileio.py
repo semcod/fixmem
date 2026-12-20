@@ -8,12 +8,12 @@ from pathlib import Path
 
 
 @contextmanager
-def open_regular(path: Path):
+def open_regular(path: Path, *, dir_fd=None):
     """Reject links, devices and changes between inspection and opening."""
-    before = path.lstat()
+    before = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
     if not stat.S_ISREG(before.st_mode):
         raise OSError(f"not a regular file: {path}")
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as stream:
         opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
@@ -33,6 +33,10 @@ def regular_header(path: Path, size: int) -> bytes:
 @contextmanager
 def pinned_directory(path, parent=None, *, create=False):
     """Pin each component, without resolving links."""
+    if parent is None:
+        path = Path(path).absolute()
+    elif path.is_absolute():
+        raise ValueError("expected a relative directory under the pinned parent")
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
     fd = os.open("/", flags) if parent is None else os.dup(parent)
     try:
