@@ -17,6 +17,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from fixmem import InventoryWatch, audit, cachefile, diagnostics, fileio, index, observe, safety, storage  # noqa: E402
 
+SYSTEM_LSOF = shutil.which("lsof", path=os.defpath + ":/usr/sbin:/sbin") if os.name == "posix" else None
+
 
 class PortableAdapterTests(unittest.TestCase):
     def setUp(self):
@@ -348,14 +350,14 @@ class PortableAdapterTests(unittest.TestCase):
         self.assertEqual(plan["candidates"], [])
         self.assertEqual(plan["skipped"], [{"path": "out", "reason": "open-by-process"}])
 
-    @unittest.skipUnless(os.name == "posix" and shutil.which("lsof"), "requires lsof")
+    @unittest.skipUnless(SYSTEM_LSOF, "requires system lsof")
     def test_real_lsof_reports_the_names_held_by_this_test(self):
         with ExitStack() as stack:
             names = ["plain", "line\nbreak", "tab\tstop", "literal\\n", "code\x01", "code^A",
                      "mixed^A\x02\x1cn", "źródło"]
             for name in names:
                 stack.enter_context((self.root / name).open("wb"))
-            capture = subprocess.run([shutil.which("lsof"), "-nP", "-F0n", "-p", str(os.getpid())],
+            capture = subprocess.run([SYSTEM_LSOF, "-nP", "-F0n", "-p", str(os.getpid())],
                                      capture_output=True, timeout=15, check=False, env=dict(os.environ, LC_ALL="C"))
             self.assertEqual(capture.returncode, 0)
             with mock.patch.object(safety.subprocess, "run", return_value=capture):
