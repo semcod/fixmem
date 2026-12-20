@@ -455,3 +455,36 @@ order and each overlap has up to three examples. Coverage retains only
 the information needed for discovered paths. A conflicting descendant
 policy blocks a broader suggestion even when review entries are included.
 The discovery result itself still grows with the number of suggestions.
+
+## Large Git index
+
+The Git benchmark creates a private repository with one blob and sorted
+index entries below an otherwise empty `.pytest_cache`. There is no working
+file per Git entry. This measures tracking and retention separately from
+the million-file inventory test. Run the script from the checkout with
+CPython 3.12 and Git available.
+
+```sh
+python tests/benchmark_git.py --directory ../../.subactor/recovery --count 300000
+python tests/benchmark_git.py --directory ../../.subactor/recovery --count 1000000
+```
+
+| Tracked names | Git index bytes | 64 MiB audit checkpoint | Resume at 512 MiB | Live audit | Git snapshot and queries |
+|---:|---:|---|---|---:|---:|
+| 300,000 | 28,800,032 | git-limited-query-failed | generation 1 | 0.151 s | 0.083 s |
+| 1,000,000 | 96,000,032 | max-memory | generation 1 | 0.472 s | 0.238 s |
+
+Both limited runs stopped at report construction without emitting partial
+suggestions. The larger one stopped before launching Git. Both resumes used
+the existing generation and protected the tracked directory. With a million
+entries the reporting process peaked at 26,456,064 bytes and the largest
+Git child at 244,297,728 bytes across the successful runs. These are separate
+Linux high-water marks. Setup and index generation ran in another process.
+
+Tracking reads sorted names in blocks of up to 64 KiB with one sparse key per
+block. Invalid ordering, partial records or lookup errors never clear a path
+for automatic cleanup. Git output occupies temporary disk space. The helper
+uses the remaining time and, on Linux with a requested memory limit, receives
+an address-space limit based on the parent RSS before launch. This is a
+conservative check. It cannot provide an aggregate cgroup guarantee. A
+limited Git query can also fail for reasons unrelated to memory.

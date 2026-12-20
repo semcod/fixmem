@@ -25,6 +25,8 @@ class ScanBudget:
     def __init__(self, max_files: int | None = None, max_seconds: float | None = None,
                  max_memory_mb: float | None = None, max_cpu_seconds: float | None = None,
                  max_io_bytes: int | None = None):
+        if max_files is not None and (not isinstance(max_files, int) or max_files < 0):
+            raise ValueError("file budget must be a nonnegative entry count")
         for limit in (max_seconds, max_memory_mb, max_cpu_seconds):
             if limit is not None and (not math.isfinite(limit) or limit < 0):
                 raise ValueError("time and memory budgets must be finite and nonnegative")
@@ -83,6 +85,20 @@ class ScanBudget:
         reason = self.stop(boundary=boundary, report=True)
         if reason:
             raise BudgetExceeded(reason)
+
+    def helper_memory_bytes(self) -> int | None:
+        """Bound a sequential helper by the headroom at the time of launch."""
+        if self.memory_mb is None:
+            return None
+        from .observe import rss_bytes
+
+        used = rss_bytes()
+        if used <= 0:
+            raise BudgetExceeded("memory-unavailable")
+        remaining = int(self.memory_mb * 1024**2) - used
+        if remaining <= 0:
+            raise BudgetExceeded("max-memory")
+        return remaining
 
     def usage(self) -> dict:
         usage = {"cpuSeconds": round(time.process_time() - self.cpu_start, 9)}

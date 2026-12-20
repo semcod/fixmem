@@ -144,7 +144,8 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
             "source": "output-evidence", "evidenceOnly": True,
             "reason": "Output mentioned by a supplied report. Retain until explicitly reviewed.",
         }
-    states = provenance.git_states([root / name for name in unique])
+    states = provenance.git_states([root / name for name in unique],
+                                   budget=inventory.budget if inventory else None)
     for name, item in unique.items():
         path = root / name
         source = None if item.get("source") in {"manifest", "output-evidence", "technology-profile"} else item.get("source", "profile")

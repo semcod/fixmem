@@ -23,12 +23,14 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Project updates, observation and cleanup reject linked project roots and ancestors. Direct declaration validation preserves link identity.
+- Stream declaration checks with exact counts and bounded samples. Git tracking queries page through a private file and respect explicit Linux audit memory limits.
 - Coverage data is retained as evidence across discovery, classification and observation. Output patterns respect actual object types and nested project declarations.
 - Overlapping paths and hard links contribute once to workspace scan, audit and plan totals. Optimizer targets respect mount boundaries and share process and Git snapshots across projects.
 - Overlapping declarations now retain protected subtrees and flag policy conflicts, redundant coverage and wrong kinds. A directory occupying the declaration path is preserved.
 - Declaration updates and cleanup receipts use atomic writes through verified parent directories. Incomplete process snapshots and failed glob scans block normal cleanup.
 - Portable removal fallback for platforms without dir_fd/O_NOFOLLOW, `lsof`-based open-file fallback for non-/proc systems, and lock-file fallback when fcntl is unavailable
-- Empty/invalid `.git` markers are ignored instead of blocking or misclassifying unrelated folders as Git repositories
+- Empty `.git` placeholder directories are ignored. Inaccessible or unsafe Git metadata blocks automatic cleanup.
 - Removal uses directory descriptors plus `O_NOFOLLOW` parent traversal and rejects symlink swaps, inode changes and cross-device traversal
 - Cleanup fails closed when the initial receipt cannot be written; `--allow-unreceipted` is an explicit emergency mode and `FIXMEM_EMERGENCY_DIR` provides a fallback journal
 - Concurrent cleanup applies are blocked by `.fixmem/cleanup.lock`

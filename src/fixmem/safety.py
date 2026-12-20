@@ -8,12 +8,15 @@ import shutil
 import stat
 import struct
 import subprocess
+import time
 from bisect import bisect_left
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from . import fileio, xdg
+from .budget import BudgetExceeded, ScanBudget
 from .fileio import open_regular, pinned_directory
+from .gitfiles import Listing, Listings, limited_command
 from .removal import CheckedTree, stamp
 
 PROTECTED_PARTS = {
@@ -40,34 +43,97 @@ def protected_name(name: str) -> bool:
 
 
 def _git(root: Path, *arguments: str, stdin: bytes | None = None,
-         success: tuple[int, ...] = (0,)) -> bytes | None:
+         success: tuple[int, ...] = (0,), stdout: BinaryIO | None = None,
+         budget: ScanBudget | None = None) -> bytes | None:
     # A hook exports GIT_DIR and similar, which would point at another repository.
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    timeout = 30.0
+    command = ["git", "-C", str(root), "-c", "core.fsmonitor=false",
+               "-c", "core.untrackedCache=false", *arguments]
+    headroom = None
+    if budget:
+        budget.check_report()
+        headroom = budget.helper_memory_bytes()
+        if headroom is not None:
+            command = limited_command(command, headroom)
+        if budget.deadline is not None:
+            timeout = min(timeout, max(0.0, budget.deadline - time.monotonic()))
     try:
-        result = subprocess.run(["git", "-C", str(root), *arguments], capture_output=True,
-                                timeout=30, check=False, env=environment, input=stdin)
+        result = subprocess.run(command,
+                                stdout=stdout if stdout is not None else subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+                                env=environment, input=stdin)
     except (OSError, subprocess.SubprocessError):
         return None
-    return result.stdout if result.returncode in success else None
+    finally:
+        if budget:
+            budget.check_report()
+    if result.returncode in success:
+        return result.stdout or b""
+    if headroom is not None:
+        # A non-zero result alone cannot distinguish ENOMEM from a Git error.
+        raise BudgetExceeded("git-limited-query-failed")
+    return None
 
 
 def has_git_repository_marker(root: Path) -> bool:
     marker = Path(root) / ".git"
-    if not os.path.lexists(marker):
+    try:
+        info = marker.lstat()
+        if fileio.linked(info) or not stat.S_ISDIR(info.st_mode):
+            return True
+        # A placeholder directory is not a repository. A damaged repository
+        # with a missing HEAD must still block a cleanup decision.
+        for name in ("HEAD", "index", "config", "commondir", "objects"):
+            try:
+                (marker / name).lstat()
+                return True
+            except FileNotFoundError:
+                continue
         return False
-    if marker.is_dir():
-        return os.path.lexists(marker / "HEAD")
-    return marker.is_file() or marker.is_symlink()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
 
 
-def git_tracked_paths(root: Path) -> set[str] | None:
-    """Return paths tracked by the repository at root; None means unknown."""
+def git_tracked_paths(root: Path, *, listings: Listings | None = None, names: tuple[str, ...] = (),
+                      budget: ScanBudget | None = None) -> set[str] | Listing | None:
+    """Keep the original set API for callers requesting a materialized snapshot."""
     if not has_git_repository_marker(Path(root)):
         return set()
-    raw = _git(root, "ls-files", "-z")
-    if raw is None:
+    try:
+        marker = root / ".git"
+        info = marker.lstat()
+        if fileio.linked(info):
+            return None
+        if stat.S_ISDIR(info.st_mode):
+            for name in ("HEAD", "config", "index"):
+                try:
+                    item = (marker / name).lstat()
+                except FileNotFoundError:
+                    if name == "HEAD":
+                        return None
+                    continue
+                if fileio.linked(item) or not stat.S_ISREG(item.st_mode):
+                    return None
+                if name == "index" and budget:
+                    headroom = budget.helper_memory_bytes()
+                    if headroom is not None and item.st_size > headroom:
+                        raise BudgetExceeded("max-memory")
+        elif not stat.S_ISREG(info.st_mode):
+            return None
+        output = listings.file if listings is not None else None
+        start = output.seek(0, os.SEEK_END) if output is not None else 0
+        raw = _git(root, "--literal-pathspecs", "ls-files", "-z", "--", *names, stdout=output, budget=budget)
+        if raw is None:
+            return None
+        if listings is not None:
+            return listings.index(start, budget)
+        return {os.fsdecode(item) for item in raw.split(b"\0") if item}
+    except (OSError, ValueError):
         return None
-    return {item for item in raw.decode("utf-8", errors="surrogateescape").split("\0") if item}
 
 
 def _covered(path: str, ordered: list[str]) -> bool:
@@ -80,9 +146,12 @@ def _covered(path: str, ordered: list[str]) -> bool:
     return index < len(ordered) and ordered[index].startswith(prefix)
 
 
-def git_tracked(root: Path, relative: str, tracked: set[str] | None = None) -> bool:
-    snapshot = git_tracked_paths(root) if tracked is None else tracked
-    return True if snapshot is None else _covered(relative, sorted(snapshot))
+def git_tracked(root: Path, relative: str, tracked: set[str] | Listing | None = None) -> bool:
+    if tracked is None:
+        return GitIndex().tracks(root / relative)
+    if isinstance(tracked, Listing):
+        return tracked.covers(relative)
+    return _covered(relative, sorted(tracked))
 
 
 class GitIndex:
@@ -90,7 +159,17 @@ class GitIndex:
 
     def __init__(self) -> None:
         self._repositories: dict[Path, Path | None] = {}
-        self._tracked: dict[Path, list[str] | None] = {}
+        self._tracked: dict[Path, set[str] | Listing | None] = {}
+        self._listings: Listings | None = None
+
+    def listing(self, repository: Path, names: tuple[str, ...] = (),
+                budget: ScanBudget | None = None) -> set[str] | Listing | None:
+        try:
+            if self._listings is None:
+                self._listings = Listings()
+            return git_tracked_paths(repository, listings=self._listings, names=names, budget=budget)
+        except OSError:
+            return None
 
     def _repository(self, folder: Path) -> Path | None:
         if folder not in self._repositories:
@@ -105,10 +184,12 @@ class GitIndex:
         if repository is None:
             return False
         if repository not in self._tracked:
-            tracked = git_tracked_paths(repository)
-            self._tracked[repository] = None if tracked is None else sorted(tracked)
-        ordered = self._tracked[repository]
-        return True if ordered is None else _covered(path.relative_to(repository).as_posix(), ordered)
+            self._tracked[repository] = self.listing(repository)
+        tracked = self._tracked[repository]
+        try:
+            return tracked is None or git_tracked(repository, path.relative_to(repository).as_posix(), tracked)
+        except OSError:
+            return True
 
 
 def _is_database(path: str, *, dir_fd: int | None = None) -> bool:

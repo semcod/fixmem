@@ -142,6 +142,13 @@ limits. The latter uses Linux storage counters. Retry a stopped audit with
 --resume to finish indexing or rebuild its report. See the [limits and
 checkpoint behavior](docs/scan-integrity-016.md#resource-budget-validation).
 
+Git tracking checks use one anonymous file for paged lookups. A Linux
+audit with `--memory-budget` reserves only the remaining headroom for
+each Git helper. An index larger than that allowance stops the report
+before Git runs. If a limited query fails, the reason is
+`git-limited-query-failed`. Check the repository and retry `--resume`
+with enough memory. The completed inventory remains available.
+
 Keep the index under `.fixmem/` (the default) or use `--db` outside the
 indexed tree. This also keeps SQLite's lock and journal files out of the
 inventory. Fixmem checks the database schema before changing journal mode.

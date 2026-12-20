@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import profiles, safety
+from .budget import ScanBudget
 from .fileio import regular_header
 
 try:
@@ -92,7 +93,7 @@ def producers(root: Path) -> Evidence:
     return results
 
 
-def git_states(paths: list[Path]) -> dict[Path, str]:
+def git_states(paths: list[Path], *, budget: ScanBudget | None = None) -> dict[Path, str]:
     """Batch ignore queries per enclosing repository, giving tracked data priority."""
     index = safety.GitIndex()
     groups = defaultdict(list)
@@ -107,17 +108,21 @@ def git_states(paths: list[Path]) -> dict[Path, str]:
         for offset in range(0, len(items), 128):
             batch = items[offset:offset + 128]
             names = {path: path.relative_to(repo).as_posix() for path in batch}
-            tracked = safety._git(repo, "--literal-pathspecs", "ls-files", "-z", "--", *names.values())
+            tracked = index.listing(repo, tuple(names.values()), budget)
             if tracked is None:
                 states.update(dict.fromkeys(batch, "unverified"))
                 continue
-            ordered = sorted(os.fsdecode(name) for name in tracked.split(b"\0") if name)
             raw = safety._git(repo, "check-ignore", "-z", "--stdin",
                               stdin=b"".join(os.fsencode(name) + b"\0" for name in names.values()),
-                              success=(0, 1))
+                              success=(0, 1), budget=budget)
             ignored = set(raw.split(b"\0")) if raw is not None else set()
             for path, name in names.items():
-                if safety._covered(name, ordered):
+                try:
+                    protected = safety.git_tracked(repo, name, tracked)
+                except OSError:
+                    states[path] = "unverified"
+                    continue
+                if protected:
                     states[path] = "tracked"
                 elif raw is None:
                     states[path] = "unverified"
