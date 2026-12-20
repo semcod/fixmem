@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from . import regeneration, storage
+from . import mounts, regeneration, safety, storage
 from .inventory import Inventory
 
 SIZE_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGTPE]?i?B?)?\s*$", re.IGNORECASE)
@@ -80,10 +80,12 @@ def _candidates(root: Path, *, max_depth: int, include_manual: bool, allow_hidde
         projects = [root]
     else:
         projects = storage.discover_projects(root, max_depth=max_depth, require_cache=True,
-                                             include_nested=True)
+                                             include_nested=True, inventory=inventory)
     candidates: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
     options = {"inventory": inventory} if inventory is not None else {}
+    if len(projects) > 1:
+        options.update(process_snapshot=safety.open_paths(), git_index=safety.GitIndex())
     for project in projects:
         plan = storage.cleanup_plan(project, include_manual=include_manual, image_roots=image_roots,
                                     allow_hidden_processes=allow_hidden_processes, **options)
@@ -94,7 +96,7 @@ def _candidates(root: Path, *, max_depth: int, include_manual: bool, allow_hidde
             if warning not in warnings:
                 warnings.append(warning)
         for item in plan.get("candidates", []):
-            absolute = str((project / item["path"]).resolve())
+            absolute = str(project / item["path"])
             if absolute in candidates:
                 continue
             cost = estimate_regeneration_cost(
@@ -183,6 +185,29 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
     candidates, warnings = _candidates(
         root, max_depth=max_depth, include_manual=include_manual,
         allow_hidden_processes=allow_hidden_processes, image_roots=image_roots, inventory=inventory)
+    table = mounts.snapshot()
+    target_device = root.stat().st_dev
+    target_mount = mounts.identity(root, table)
+    eligible = []
+    excluded: dict[tuple[int, int | None], dict[str, Any]] = {}
+    for item in candidates:
+        observation = item.get("observation")
+        if not observation:
+            warnings.append(f"Missing filesystem identity for {item['absolutePath']}")
+            continue
+        device = observation["dev"]
+        mount = mounts.identity(Path(item["absolutePath"]), table)
+        if (device, mount) == (target_device, target_mount):
+            eligible.append(item)
+        else:
+            group = excluded.setdefault((device, mount), {
+                "device": device, "mountId": mount, "candidates": 0, "reclaimBytes": 0,
+            })
+            group["candidates"] += 1
+            group["reclaimBytes"] += item["reclaimBytes"]
+    if excluded:
+        warnings.append(f"Excluded {len(candidates) - len(eligible)} candidates on other mounts")
+    candidates = eligible
     regeneration.apply_timings(candidates, repro_reports, warnings)
     selected, achievable = select_candidates(candidates, needed, strategy=strategy)
     selected_bytes = sum(int(item["reclaimBytes"]) for item in selected)
@@ -192,6 +217,8 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
         "schema": "fixmem.optimize-plan/v1",
         "root": str(root),
         "strategy": strategy,
+        "targetFilesystem": {"device": target_device, "mountId": target_mount},
+        "otherFilesystems": list(excluded.values()),
         "targetFreeBytes": int(target_free_bytes),
         "currentFreeBytes": current_free,
         "neededBytes": needed,

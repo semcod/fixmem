@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import InventoryWatch, build_inventory_index, open_inventory
+from fixmem import InventoryWatch, accounting, build_inventory_index, open_inventory
 from fixmem.budget import storage_bytes
 
 
@@ -38,7 +38,24 @@ def record(label, scan, **kwargs):
     return report, row
 
 
-def benchmark(root: Path, count: int, width: int, memory_mib: int, require_events: bool) -> None:
+def measure_usage(root: Path, directories: int, expected: int, report: dict, memory_mib: int) -> None:
+    paths = [root / str(i) for i in range(directories)]
+    paths.extend([root / "0/0", root / "0/new"])
+    with open_inventory(report) as indexed:
+        for label, inventory in (("indexed-usage", indexed), ("live-usage", None)):
+            start = time.monotonic()
+            figures = accounting.measure({root: paths}, inventory=inventory)
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            peak_kib = peak // 1024 if sys.platform == "darwin" else peak
+            print(json.dumps({"phase": label, "elapsed": round(time.monotonic() - start, 6),
+                              "peakKiB": peak_kib, **figures.total.report()}, sort_keys=True), flush=True)
+            if (figures.total.files != expected or figures.total.logical_bytes != 10
+                    or figures.paths[root / "0/0"].logical_bytes != 7 or peak_kib > memory_mib * 1024):
+                raise RuntimeError(f"{label} failed the memory or accounting goal")
+
+
+def benchmark(root: Path, count: int, width: int, memory_mib: int, require_events: bool,
+              measure: bool = False) -> None:
     directories = math.ceil(count / width)
     for folder in range(directories):
         directory = root / str(folder)
@@ -76,6 +93,8 @@ def benchmark(root: Path, count: int, width: int, memory_mib: int, require_event
     check, _ = record("full-verification", build_inventory_index, root=root, **limits)
     if check["reused"] != count + directories or check["removed"]:
         raise RuntimeError("the independent full traversal found missed changes")
+    if measure:
+        measure_usage(root, directories, count, check, memory_mib)
 
 
 if __name__ == "__main__":
@@ -85,8 +104,9 @@ if __name__ == "__main__":
     parser.add_argument("--width", type=int, default=1000)
     parser.add_argument("--memory-mib", type=int, default=64)
     parser.add_argument("--require-events", action="store_true")
+    parser.add_argument("--measure", action="store_true", help="Also compare indexed and live overlap accounting")
     args = parser.parse_args()
     if args.files < 2 or args.width < 2 or args.memory_mib < 1:
         parser.error("need at least two files, width two and a positive memory limit")
     with tempfile.TemporaryDirectory(dir=args.directory.resolve(strict=True), prefix="fixmem-benchmark-") as folder:
-        benchmark(Path(folder), args.files, args.width, args.memory_mib, args.require_events)
+        benchmark(Path(folder), args.files, args.width, args.memory_mib, args.require_events, args.measure)

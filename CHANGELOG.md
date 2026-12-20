@@ -19,6 +19,7 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Overlapping paths and hard links contribute once to workspace scan, audit and plan totals. Optimizer targets respect mount boundaries and share process and Git snapshots across projects.
 - Overlapping declarations now retain protected subtrees and flag policy conflicts, redundant coverage and wrong kinds. A directory occupying the declaration path is preserved.
 - Declaration updates and cleanup receipts use atomic writes through verified parent directories. Incomplete process snapshots and failed glob scans block normal cleanup.
 - Portable removal fallback for platforms without dir_fd/O_NOFOLLOW, `lsof`-based open-file fallback for non-/proc systems, and lock-file fallback when fcntl is unavailable

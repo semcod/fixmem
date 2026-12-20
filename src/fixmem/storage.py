@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from . import cachefile, compose, safety
+from . import accounting, cachefile, compose, mounts, safety
 from .fileio import atomic_write, pinned_directory
 from .inventory import Inventory
 
@@ -32,38 +32,14 @@ def _safe_relative(root: Path, relative: str) -> Path | None:
 
 
 def measure_path(path: Path) -> dict[str, int]:
-    path = Path(path)
+    """Count names for one path, with no in-memory inode set for single-link files."""
+    usage = accounting.Usage()
     try:
-        info = os.lstat(path)
-    except OSError:
-        return {"files": 0, "logical_bytes": 0, "allocated_bytes": 0, "owned_allocated_bytes": 0}
-    if stat.S_ISLNK(info.st_mode):
-        return {"files": 1, "logical_bytes": info.st_size, "allocated_bytes": info.st_blocks * 512,
-                "owned_allocated_bytes": info.st_blocks * 512 if info.st_nlink == 1 else 0}
-    if not stat.S_ISDIR(info.st_mode):
-        return {"files": 1, "logical_bytes": info.st_size, "allocated_bytes": info.st_blocks * 512,
-                "owned_allocated_bytes": info.st_blocks * 512 if info.st_nlink == 1 else 0}
-    files = logical = allocated = owned = 0
-    seen: set[tuple[int, int]] = set()
-    for current, dirs, names in os.walk(path, followlinks=False):
-        for name in names:
-            file_path = Path(current) / name
-            try:
-                child = os.lstat(file_path)
-            except OSError:
-                continue
-            if not stat.S_ISREG(child.st_mode):
-                continue
-            files += 1
-            logical += child.st_size
-            allocated += child.st_blocks * 512
-            key = (child.st_dev, child.st_ino)
-            if key not in seen:
-                seen.add(key)
-                if child.st_nlink == 1:
-                    owned += child.st_blocks * 512
-    return {"files": files, "logical_bytes": logical, "allocated_bytes": allocated,
-            "owned_allocated_bytes": owned}
+        for _, size, allocated, links, _, _ in accounting.live_files(Path(path).absolute()):
+            usage.add(size, allocated, links)
+    except (OSError, ValueError):
+        pass
+    return usage.report()
 
 
 def storage_status(root: Path) -> dict[str, Any]:
@@ -184,26 +160,53 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
 
     return walk(root, 0)
 
-def scan_workspace(root: Path, *, max_depth: int = 4) -> dict[str, Any]:
+def _measure_reports(results, key, *, inventory=None, extra=()):
+    groups = {Path(result["root"]): [Path(result["root"]) / item["path"] for item in result[key]]
+              for result in results if result["passed"]}
+    try:
+        measured = accounting.measure(groups, inventory=inventory, extra=extra)
+    except OSError as error:
+        # Never return partial totals or actionable candidates from a failed measurement.
+        for result in results:
+            if result["passed"]:
+                result.update(passed=False, error=f"measurement incomplete: {error}")
+                result[key] = []
+        return {"matches": 0, **accounting.Usage().report()}
+    matches = 0
+    for result in results:
+        if not result["passed"]:
+            continue
+        project = Path(result["root"])
+        for item in result[key]:
+            item.update(measured.paths[project / item["path"]].report())
+            if inventory is not None:
+                item["inventoryGeneration"] = inventory.generation
+        for item in result.get("skipped", ()):
+            if item["reason"] == "manual-review":
+                item.update(measured.paths[project / item["path"]].report())
+        count = len(result[key])
+        matches += count
+        result["totals"] = {"matches": count, **measured.projects[project].report()}
+    return {"matches": matches, **measured.total.report()}
+
+
+def scan_workspace(root: Path, *, max_depth: int = 4, include_nested: bool = False,
+                   inventory: Inventory | None = None) -> dict[str, Any]:
     root = Path(root).resolve()
-    projects = discover_projects(root, max_depth=max_depth)
+    projects = discover_projects(root, max_depth=max_depth, include_nested=include_nested, inventory=inventory)
     results = []
     for project in projects:
-        result = scan_project(project)
+        result = _scan_entries(project, inventory)
         result["projectRoot"] = str(project)
         results.append(result)
+    totals = _measure_reports(results, "entries", inventory=inventory)
     return {
         "schema": "fixmem.workspace-scan/v1",
         "root": str(root),
-        "passed": all(item.get("passed") for item in results) if results else True,
+        "passed": all(item.get("passed") for item in results),
         "projects": results,
         "projectCount": len(results),
-        "totals": {
-            "matches": sum(item.get("totals", {}).get("matches", 0) for item in results),
-            "logical_bytes": sum(item.get("totals", {}).get("logical_bytes", 0) for item in results),
-            "allocated_bytes": sum(item.get("totals", {}).get("allocated_bytes", 0) for item in results),
-            "owned_allocated_bytes": sum(item.get("totals", {}).get("owned_allocated_bytes", 0) for item in results),
-        },
+        "totals": totals,
         "read_only": True,
     }
 
@@ -217,27 +220,28 @@ def cleanup_workspace_plan(root: Path, *, max_depth: int = 4, include_manual: bo
                            allow_hidden_processes: bool = False,
                            image_roots: Sequence[Path] = (),
                            process_snapshot: tuple[set[str], int] | None = None,
-                           git_index: safety.GitIndex | None = None) -> dict[str, Any]:
+                           git_index: safety.GitIndex | None = None,
+                           inventory: Inventory | None = None) -> dict[str, Any]:
     root = Path(root).resolve()
-    projects = discover_projects(root, max_depth=max_depth)
+    projects = discover_projects(root, max_depth=max_depth, inventory=inventory)
     snapshot = process_snapshot if process_snapshot is not None else safety.open_paths()
     git = git_index if git_index is not None else safety.GitIndex()
     results = []
     for project in projects:
-        plan = cleanup_plan(project, include_manual=include_manual, image_roots=image_roots,
-                            allow_hidden_processes=allow_hidden_processes,
-                            process_snapshot=snapshot, git_index=git)
+        plan = _eligible(project, include_manual=include_manual, image_roots=image_roots,
+                         allow_hidden_processes=allow_hidden_processes,
+                         process_snapshot=snapshot, git_index=git)
         plan["projectRoot"] = str(project)
         results.append(plan)
+    totals = _finish_plans(results, inventory)
     payload = {
         "schema": "fixmem.workspace-cleanup-plan/v1",
         "root": str(root),
         "passed": all(item.get("passed", False) for item in results) if results else True,
         "projects": results,
         "projectCount": len(results),
-        "potential_owned_allocated_bytes": sum(
-            item.get("potential_owned_allocated_bytes", 0) for item in results
-        ),
+        "totals": totals,
+        "potential_owned_allocated_bytes": totals["owned_allocated_bytes"],
         "dry_run": True,
     }
     payload["planId"] = _plan_hash({
@@ -280,6 +284,14 @@ def apply_workspace_cleanup(root: Path, *, confirmed: bool = False, max_depth: i
             "failed": 0,
             "freed_owned_allocated_bytes": 0,
         }
+    if not plan["passed"] or any(not item.get("planId") for item in plan["projects"]):
+        return {
+            "schema": "fixmem.workspace-cleanup-receipt/v1", "recordedAt": recorded_at,
+            "root": str(root), "dry_run": False, "status": "incomplete-plan", "passed": False,
+            "error": "workspace plan incomplete, no removals attempted",
+            "projects": plan["projects"], "projectCount": plan["projectCount"],
+            "removed": 0, "failed": 0, "freed_owned_allocated_bytes": 0,
+        }
     receipts = []
     for project_plan in plan.get("projects", []):
         project = Path(project_plan["root"])
@@ -318,11 +330,16 @@ def apply_workspace_cleanup(root: Path, *, confirmed: bool = False, max_depth: i
     return payload
 
 
-def scan_project(root: Path) -> dict[str, Any]:
-    root = Path(root).resolve()
+def scan_project(root: Path, *, inventory: Inventory | None = None) -> dict[str, Any]:
+    result = _scan_entries(Path(root).resolve(), inventory)
+    _measure_reports([result], "entries", inventory=inventory)
+    return result
+
+
+def _scan_entries(root: Path, inventory: Inventory | None) -> dict[str, Any]:
     try:
         document = cachefile.load_cache(root)
-        matched = cachefile.match_entries(root, document)
+        matched = cachefile.match_entries(root, document, inventory=inventory)
     except (OSError, ValueError) as error:
         return {"schema": "fixmem.project-scan/v1", "root": str(root), "passed": False,
                 "error": str(error), "entries": [], "matches": []}
@@ -337,7 +354,6 @@ def scan_project(root: Path) -> dict[str, Any]:
         if path is None:
             return {"schema": "fixmem.project-scan/v1", "root": str(root), "passed": False,
                     "error": f"unsafe path: {relative}", "entries": [], "matches": []}
-        usage = measure_path(path)
         entries.append({
             "path": relative,
             "pattern": match["pattern"],
@@ -345,7 +361,6 @@ def scan_project(root: Path) -> dict[str, Any]:
             "disposition": match["entry"]["disposition"],
             "cleanup": match["entry"]["cleanup"],
             "is_symlink": match["is_symlink"],
-            **usage,
         })
     return {
         "schema": "fixmem.project-scan/v1",
@@ -353,12 +368,6 @@ def scan_project(root: Path) -> dict[str, Any]:
         "passed": True,
         "project": document.get("project"),
         "entries": entries,
-        "totals": {
-            "matches": len(entries),
-            "logical_bytes": sum(item["logical_bytes"] for item in entries),
-            "allocated_bytes": sum(item["allocated_bytes"] for item in entries),
-            "owned_allocated_bytes": sum(item["owned_allocated_bytes"] for item in entries),
-        },
         "read_only": True,
     }
 
@@ -398,6 +407,31 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
                  process_snapshot: tuple[set[str], int] | None = None,
                  git_index: safety.GitIndex | None = None,
                  inventory: Inventory | None = None) -> dict[str, Any]:
+    plan = _eligible(root, include_manual=include_manual, allow_hidden_processes=allow_hidden_processes,
+                     image_roots=image_roots, process_snapshot=process_snapshot, git_index=git_index)
+    _finish_plans([plan], inventory)
+    return plan
+
+
+def _finish_plans(plans, inventory):
+    manual = (Path(plan["root"]) / row["path"] for plan in plans for row in plan["skipped"]
+              if row["reason"] == "manual-review")
+    totals = _measure_reports(plans, "candidates", inventory=inventory, extra=manual)
+    for plan in plans:
+        if not plan["passed"]:
+            continue
+        plan["potential_owned_allocated_bytes"] = plan["totals"]["owned_allocated_bytes"]
+        # Published plan identities describe the same live candidates regardless
+        # of which inventory supplied their measurements.
+        rows = [{key: value for key, value in item.items() if key != "inventoryGeneration"}
+                for item in plan["candidates"]]
+        plan["planId"] = _plan_hash({"root": plan["root"], "candidates": rows})
+    return totals
+
+
+def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
+              image_roots: Sequence[Path], process_snapshot: tuple[set[str], int] | None,
+              git_index: safety.GitIndex | None) -> dict[str, Any]:
     root = Path(root).resolve()
     extra = [Path(item).resolve() for item in image_roots]
     for item in extra:
@@ -425,9 +459,10 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
     ordered = sorted(opened)
     git = git_index if git_index is not None else safety.GitIndex()
     images: safety.DiskImages | None = None
-    mounts = compose.inspect(root)
-    if mounts.unresolved:
-        warnings.append("Compose mount verification failed for " + ", ".join(mounts.unresolved))
+    volumes = compose.inspect(root)
+    mount_points = sorted(mounts.snapshot())
+    if volumes.unresolved:
+        warnings.append("Compose mount verification failed for " + ", ".join(volumes.unresolved))
     barriers = cachefile.retained_paths(matches, include_manual=include_manual)
     for relative, entries in matches.items():
         entry = _strictest(entries)
@@ -450,20 +485,21 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
         if not cachefile.kinds_match(path, entries):
             skipped.append({"path": relative, "reason": "kind-mismatch"})
             continue
-        reason = mounts.reason(path) or safety.check_candidate(path, relative, entry, git=git, opened=ordered)
+        if any(os.path.lexists(root / parent / ".cache") for parent in Path(relative).parents if parent.parts):
+            skipped.append({"path": relative, "reason": "nested-declaration"})
+            continue
+        if safety._covered(str(path), mount_points):
+            skipped.append({"path": relative, "reason": "foreign-mount"})
+            continue
+        reason = volumes.reason(path) or safety.check_candidate(path, relative, entry, git=git, opened=ordered)
         if reason is None and not safety.is_tool_cache(path, entry["disposition"]):
             images = images or safety.DiskImages(root, *extra)
             reason = images.problem(path)
         if reason:
             skipped.append({"path": relative, "reason": reason})
             continue
-        usage = inventory.measure(path) if inventory is not None else None
-        if usage is None:
-            usage = measure_path(path)
-        else:
-            usage["inventoryGeneration"] = inventory.generation
         if entry["cleanup"] != "after-success" and not include_manual:
-            skipped.append({"path": relative, "reason": "manual-review", **usage})
+            skipped.append({"path": relative, "reason": "manual-review"})
             continue
         try:
             info = os.lstat(path)
@@ -478,7 +514,6 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
             "cleanup": entry["cleanup"],
             "reason": entry["reason"],
             "observation": observation,
-            **usage,
         })
     if images and images.unreadable:
         warnings.append(f"{len(images.unreadable)} unreadable paths may hold disk images, first: {images.unreadable[0]}")
@@ -501,10 +536,8 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
         "candidates": kept,
         "skipped": skipped,
         "warnings": warnings,
-        "potential_owned_allocated_bytes": sum(item["owned_allocated_bytes"] for item in kept),
         "dry_run": True,
     }
-    payload["planId"] = _plan_hash({"root": str(root), "candidates": kept})
     return payload
 
 
@@ -703,6 +736,8 @@ def _remove_portable(root: Path, item: dict[str, Any]) -> str | None:
             return "symlink"
         if not stat.S_ISDIR(current.st_mode) and not stat.S_ISREG(current.st_mode):
             return "special-file"
+        if safety._covered(str(path), sorted(mounts.snapshot())):
+            return "foreign-mount"
         tool_cache = safety.is_tool_cache(path, item["disposition"])
         problem = safety.content_problem(path, allow_databases=tool_cache)
         if problem:
@@ -751,6 +786,8 @@ def _remove(root: Path, item: dict[str, Any]) -> str | None:
             return "symlink"
         if not stat.S_ISDIR(current.st_mode) and not stat.S_ISREG(current.st_mode):
             return "special-file"
+        if safety._covered(str(path), sorted(mounts.snapshot())):
+            return "foreign-mount"
         tool_cache = safety.is_tool_cache(path, item["disposition"])
         problem = safety.content_problem(path, allow_databases=tool_cache)
         if problem:

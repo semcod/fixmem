@@ -254,7 +254,7 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
                 return 2
             if entry["undeclared"]:
                 entry["written"] = audit.write_cache_suggestions(project, include_review=args.include_review)
-                changed += 1
+                changed += int(entry["written"]["added"] > 0)
         reports.append(entry)
     payload = {
         "schema": "fixmem.cache-reconcile/v1",
@@ -583,10 +583,10 @@ def cmd_discover(args: argparse.Namespace) -> int:
 
 def cmd_scan(args: argparse.Namespace) -> int:
     root = Path(args.path).resolve()
-    if _is_project_root(root) or not root.is_dir():
+    if not args.include_nested and (_is_project_root(root) or not root.is_dir()):
         payload = storage.scan_project(root)
     else:
-        payload = storage.scan_workspace(root, max_depth=args.depth)
+        payload = storage.scan_workspace(root, max_depth=args.depth, include_nested=args.include_nested)
     _emit(payload, as_json=args.json)
     return 0 if payload.get("passed") else 1
 
@@ -634,6 +634,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan = sub.add_parser("scan", help="Scan .cache matches and sizes")
     scan.add_argument("path", nargs="?", default=".")
     scan.add_argument("--depth", type=int, default=4, help="Maximum descendant depth for workspace discovery")
+    scan.add_argument("--include-nested", action="store_true", help="Report nested declarations together")
     scan.add_argument("--json", action="store_true")
     scan.set_defaults(func=cmd_scan)
 

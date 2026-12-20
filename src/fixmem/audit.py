@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from . import cachefile, compose, correlation, provenance, storage
+from . import accounting, cachefile, compose, correlation, provenance, storage
 from .fileio import regular_header
 from .inventory import Inventory
 from .profiles import KNOWN_DIRS, KNOWN_FILES, SPECIAL_PATHS
@@ -305,7 +305,27 @@ def _check_matches(root: Path, document: dict[str, Any], inventory: Inventory | 
 def audit_project(root: Path, *, include_hidden: bool = True,
                   inventory: Inventory | None = None, evidence_reports: correlation.Reports = (),
                   analyze: bool = False) -> dict[str, Any]:
-    root = Path(root).resolve()
+    report = _project_findings(Path(root).resolve(), include_hidden, inventory, evidence_reports, analyze)
+    _measure_undeclared([report], inventory)
+    return report
+
+
+def _measure_undeclared(reports, inventory):
+    targets = {Path(report["root"]): [Path(report["root"]) / item["path"] for item in report["undeclared"]]
+               for report in reports}
+    measured = accounting.measure(targets, inventory=inventory)
+    for report in reports:
+        root = Path(report["root"])
+        for item in report["undeclared"]:
+            item.update(measured.paths[root / item["path"]].report())
+            if inventory is not None:
+                item["inventoryGeneration"] = inventory.generation
+        report["summary"].update(undeclaredOwnedAllocatedBytes=measured.projects[root].owned_allocated_bytes,
+                                 undeclaredUsage=measured.projects[root].report())
+    return measured.total
+
+
+def _project_findings(root, include_hidden, inventory, evidence_reports, analyze):
     if analyze:
         from .analysis import analyze_project
         analysis = analyze_project(root, inventory=inventory)
@@ -353,15 +373,6 @@ def audit_project(root: Path, *, include_hidden: bool = True,
         candidate["reviewRequired"] = reason is not None
         candidate["reviewReason"] = reason
         candidate["safeToWrite"] = reason is None
-        if not candidate["declared"]:
-            try:
-                target = root / candidate["path"]
-                usage = inventory.measure(target) if inventory is not None else None
-                if usage is not None:
-                    candidate["inventoryGeneration"] = inventory.generation
-                candidate.update(usage if usage is not None else storage.measure_path(target))
-            except OSError:
-                pass
         discovered.append(candidate)
     undeclared = [item for item in discovered if not item["declared"]]
     entries_for_rules = document["entries"] if document else []
@@ -402,7 +413,6 @@ def audit_project(root: Path, *, include_hidden: bool = True,
             "declared": len(discovered) - len(undeclared),
             "undeclared": len(undeclared),
             "dangerousRules": len(risky),
-            "undeclaredOwnedAllocatedBytes": sum(item.get("owned_allocated_bytes", 0) for item in undeclared),
         },
         "read_only": True,
     }
@@ -465,15 +475,14 @@ def audit_workspace(root: Path, *, max_depth: int = 4, recursive: bool = False,
                     analyze: bool = False) -> dict[str, Any]:
     root = Path(root).resolve()
 
-    def inspect(project):
-        return audit_project(project, include_hidden=include_hidden, inventory=inventory,
-                             evidence_reports=evidence_reports, analyze=analyze)
-
     if not include_nested and ((root / ".cache").is_file() or (root / ".cache").is_symlink()):
-        return inspect(root)
+        return audit_project(root, include_hidden=include_hidden, inventory=inventory,
+                             evidence_reports=evidence_reports, analyze=analyze)
     projects = storage.discover_projects(root, max_depth=max_depth, require_cache=not recursive,
                                          include_nested=include_nested, inventory=inventory)
-    results = [inspect(project) for project in projects]
+    results = [_project_findings(project, include_hidden, inventory, evidence_reports, analyze)
+               for project in projects]
+    totals = _measure_undeclared(results, inventory)
     return {
         "schema": "fixmem.workspace-cache-audit/v1",
         "root": str(root),
@@ -485,7 +494,8 @@ def audit_workspace(root: Path, *, max_depth: int = 4, recursive: bool = False,
             "missingCacheFile": sum(1 for item in results if not item["cacheFile"]["exists"]),
             "undeclared": sum(item["summary"]["undeclared"] for item in results),
             "dangerousRules": sum(item["summary"]["dangerousRules"] for item in results),
-            "undeclaredOwnedAllocatedBytes": sum(item["summary"]["undeclaredOwnedAllocatedBytes"] for item in results),
+            "undeclaredOwnedAllocatedBytes": totals.owned_allocated_bytes,
+            "undeclaredUsage": totals.report(),
         },
         "read_only": True,
     }

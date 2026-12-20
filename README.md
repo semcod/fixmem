@@ -139,6 +139,17 @@ limits. The latter uses Linux storage counters. Retry a stopped audit with
 --resume to finish indexing or rebuild its report. See the [limits and
 checkpoint behavior](docs/scan-integrity-016.md#resource-budget-validation).
 
+### Space accounting across projects
+
+`scan --include-nested` reports each project's matches and counts shared
+files once in workspace totals. The same rule applies to the usage summary
+in audit and planning. Individual entries describe all names inside the
+match and may overlap. Only single-link files contribute to
+`owned_allocated_bytes`. Deleting a name with other links may free no blocks.
+The optimizer credits candidates on the target filesystem, using Linux
+mount IDs when available. `otherFilesystems` reports excluded candidates
+and their sizes. A mount at or below a cleanup candidate blocks its removal.
+
 ### Measured regeneration costs
 
 Use a trusted rebuild command in a disposable copy. In this example the

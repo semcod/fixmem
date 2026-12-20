@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import fcntl
 import os
-import re
 import sqlite3
 import stat
 import tempfile
@@ -17,6 +16,7 @@ from . import index_store, observe
 from .budget import ScanBudget
 from .fileio import pinned_directory
 from .inventory import directory_stamp
+from .mounts import identity as _mount_id, snapshot as _mount_ids
 
 if TYPE_CHECKING:
     from .watch import InventoryWatch
@@ -93,20 +93,6 @@ def _next_generation(connection: sqlite3.Connection, root: str) -> int:
     return generation
 
 
-def _mount_ids() -> dict[str, int]:
-    """Linux mount namespace snapshot, including bind mounts on the same device."""
-    result = {}
-    try:
-        with open("/proc/self/mountinfo", "rb") as stream:
-            for line in stream:
-                fields = line.split()
-                path = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), fields[4])
-                result[os.fsdecode(path)] = int(fields[0])
-    except (OSError, ValueError, IndexError):
-        return {}
-    return result
-
-
 def _kind(info: os.stat_result) -> str:
     if stat.S_ISDIR(info.st_mode):
         return "directory"
@@ -115,10 +101,6 @@ def _kind(info: os.stat_result) -> str:
     if stat.S_ISREG(info.st_mode):
         return "file"
     return "other"
-
-
-def _mount_id(path: Path, mounts: dict[str, int]) -> int | None:
-    return next((mounts[str(folder)] for folder in (path, *path.parents) if str(folder) in mounts), None)
 
 
 def _signature(info: os.stat_result, mount_id: int | None) -> tuple:

@@ -68,6 +68,7 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 - [x] FM-104–107 persist directory errors, stage generations and lock the database.
 - [x] FM-301 repeat the million-entry benchmark after generation changes.
 - [x] Publish by generation pointer and reconcile bounded inotify batches.
-- [ ] Check mount-specific planning.
+- [x] Check mount-specific planning and deduplicate matching paths and
+      shared inodes in project and workspace summaries.
 - [ ] FM-401 negotiate versions with installed adapters and run distribution
       and offline E2E checks across Linux, macOS and Windows.

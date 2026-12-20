@@ -84,7 +84,7 @@ class Inventory:
                 child = current / name
                 stack.append((child, self.children(child, "directory")))
 
-    def measure(self, path: Path) -> dict[str, int] | None:
+    def _range(self, path: Path):
         """Use a bounded primary-key range, without interpreting paths as globs."""
         self.check_budget()
         relative = path.relative_to(self.root).as_posix()
@@ -106,6 +106,26 @@ class Inventory:
         else:
             clause = "path=?"
             args = key
+        return clause, args
+
+    def files(self, path: Path):
+        """Stream a single target range for matching and inode accounting."""
+        selected = self._range(path)
+        if selected is None:
+            raise StaleListing(f"measurement target changed, refresh inventory: {path}")
+        clause, args = selected
+        prefix = str(self.root).rstrip("/") + "/"
+        for name, size, blocks, links, device, inode in self.connection.execute(
+            "SELECT path,size,blocks,nlink,dev,ino FROM entries WHERE root=? AND " + clause, args
+        ):
+            self.check_budget(boundary=False)
+            yield prefix + name, size, blocks * 512, links, device, inode
+
+    def measure(self, path: Path) -> dict[str, int] | None:
+        selected = self._range(path)
+        if selected is None:
+            return None
+        clause, args = selected
         result = self.connection.execute(
             "SELECT COUNT(*), COALESCE(SUM(size),0), COALESCE(SUM(blocks),0)*512, "
             "COALESCE(SUM(CASE WHEN nlink=1 THEN blocks ELSE 0 END),0)*512 "

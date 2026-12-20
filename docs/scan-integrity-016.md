@@ -334,3 +334,43 @@ verifies its bytes in isolation and changes its contents. The same saved
 reproduction report then fails verification. Additional cases include
 a second project with the same relative output, stale source text,
 protected paths, malformed reports and a program that prints to stdout.
+
+## Workspace accounting and mount boundaries
+
+PLF-006 acceptance checks cover overlapping directory and file rules, one
+output seen by two nested projects, hard links inside and outside the scanned
+workspace, and measurement failures. Per-path entries retain their original
+name-based sizes. Summary counts include each file identity once per scope.
+The forest of outer matches is read once, either through directory descriptors
+or from SQLite ranges. A private, disk-backed SQLite table tracks possible
+hard-link and bind-mount aliases. A normal single-link file in a single mount
+needs no identity table. Hard links never increase the owned-space estimate.
+
+Planning applies current safety checks before selecting paths to measure.
+Inventory generation metadata stays outside the plan digest. Tests compare
+the live and indexed project and workspace plan IDs. An incomplete workspace
+plan cannot be applied. Cleanup also skips a parent rule that crosses a child
+declaration. The optimizer shares process and Git checks and reports other
+mounts separately. Bind mount scenarios use a simulated Linux mount table.
+
+The benchmark was repeated on Linux with Python 3.12.13 using the same
+one-million-file fixture and explicit directory, with the additional
+`--measure` flag. The measured set includes 1,000 directories plus two
+explicitly selected files inside those directories. The table shows wall
+times and process high-water RSS for this run.
+
+| Phase | Seconds | Peak RSS (KiB) |
+| --- | ---: | ---: |
+| First inventory | 15.917049 | 28,028 |
+| Full unchanged refresh | 14.175348 | 28,252 |
+| Inotify refresh of four entries | 0.058757 | 28,252 |
+| Independent full verification | 12.943964 | 28,380 |
+| Measurement from the published generation | 2.714636 | 29,276 |
+| Measurement from the live tree | 4.739881 | 29,532 |
+
+Both measurements reported exactly 1,000,000 files, 10 logical bytes and
+8,192 allocated and owned bytes. The first inventory used empty files.
+One modification and one creation contributed the data bytes, and one
+deletion offset the new file count. This exercises metadata throughput,
+not read bandwidth for large contents. Setup and teardown are excluded.
+The benchmark completed within its 64 MiB limit and removed its own fixture.
