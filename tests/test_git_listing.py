@@ -133,3 +133,19 @@ class GitListingTests(unittest.TestCase):
     def test_invalid_budget_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "nonnegative"):
             ScanBudget(max_files=-1)
+
+    @unittest.skipUnless(sys.platform == "linux", "limited Linux helpers")
+    def test_missing_limited_helper_is_not_a_negative_check_ignore_match(self):
+        # Python's exec failure also exits 1. Git reserves that value for no matches.
+        with patch.dict(os.environ, {"PATH": str(self.root / "no-tools")}):
+            with self.assertRaisesRegex(BudgetExceeded, "git-limited-query-failed"):
+                safety._git(self.root, "check-ignore", "item", success=(0, 1),
+                            budget=ScanBudget(max_memory_mb=512))
+
+    @unittest.skipUnless(sys.platform == "linux", "limited Linux helpers")
+    def test_resolve_before_applying_the_limit_and_keep_arguments_literal(self):
+        command = gitfiles.limited_command(["git", "-C", str(self.root), "ls-files", "--", "-a b"], 24 << 20)
+        with patch.dict(os.environ, {"PATH": str(self.root / "no-tools")}):
+            completed = subprocess.run(command, capture_output=True, timeout=5)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout, b"")

@@ -126,3 +126,39 @@ count shared mappings more than once. Linux wait counters include CPU and I/O
 blocks even for a short-lived child. A timed observation can stop its own
 POSIX process group. A detached process can outlive that group. The optional
 isolated worker has separate namespace, copy, output and cgroup controls.
+
+### Fleet experiment
+
+The existing CLI workflow in `test_e2e.py` created 104 local Git repositories
+in four groups without templates, remotes or commits. The first run failed
+during the report. At 64 MiB a Python PATH lookup after the helper's address
+space limit could fail during import. Its exit code 1 was ambiguous with Git's
+negative check-ignore result. The fix resolves the executable before limiting
+the helper and uses a distinct launch failure code. Both `test_git_listing`
+and a fresh fleet ran successfully with the original budget.
+
+In `016-criteria-fleet-02.log`, the cold worker measured 733 entries in
+0.112488 s with 26,365,952 bytes peak RSS and 958,464 bytes of storage I/O.
+The independent warm worker reused 733 entries in 0.088786 s with
+26,484,736 bytes peak RSS and 286,720 bytes of storage I/O. A separate
+audit stopped at 313 entries and resumed the remaining 420 in 3.675 s.
+Reusing the completed inventory gave the same 104 project reports.
+The mismatched plan removed zero paths. The reviewed fixture plan
+removed 102 caches. One nested secret and one tracked file blocked two
+declared caches. All 315 control files, including declarations, unknown
+binaries, tracked and protected data, were byte-identical after apply.
+
+A second run under `strace` verified the outcome and counted 507,380
+selected system calls across the entire test including Python startup,
+Git setup, helper processes, checks, receipts and fixture teardown. Of
+these, 14,974 were getdents64, 129,754 openat and 1,060 fsync. The counts
+include unsuccessful probes for absent files. The timings above are
+from the untraced run.
+
+```sh
+export FIXMEM_FLEET_METRICS=1
+export TMPDIR="$(realpath ../../.pytest_cache)"
+.venv/bin/python -m pytest -qs tests/test_e2e.py -k git_fleet
+strace -f -qq -c -e trace=%file,getdents64,fsync,fdatasync -U calls,errors,name \
+    .venv/bin/python -m pytest -qs tests/test_e2e.py -k git_fleet
+```

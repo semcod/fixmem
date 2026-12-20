@@ -1,7 +1,10 @@
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -18,6 +21,95 @@ class CliWorkflowTests(unittest.TestCase):
             capture_output=True, text=True, check=False, env=environment,
         )
         return result
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("git"),
+                         "requires Git, descriptor-based apply and Linux counters")
+    def test_inventory_and_approved_cleanup_of_a_git_fleet(self):
+        count = 104
+        phases = {}
+
+        def run(label, *arguments, status=0):
+            start = time.monotonic()
+            result = self.run_cli(*map(str, arguments), "--jsonl")
+            phases[label] = round(time.monotonic() - start, 6)
+            self.assertEqual(result.returncode, status, result.stderr + result.stdout[:1000])
+            self.assertEqual(len(result.stdout.splitlines()), 1)
+            return json.loads(result.stdout)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            top = Path(temporary).resolve()
+            workspace = top / "fleet"
+            projects = []
+            keep = {}
+            for i in range(count):
+                repo = workspace / f"group-{i % 4}" / f"repo-{i:03}"
+                repo.mkdir(parents=True)
+                projects.append(repo)
+                # No global templates, hooks, user configuration, remotes or commits.
+                env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+                subprocess.run(["git", "init", "--quiet", "--template="], cwd=repo, env=env, check=True)
+                (repo / ".pytest_cache").mkdir()
+                (repo / ".pytest_cache/state").write_text(f"state-{i}")
+                (repo / "runtime").mkdir()
+                (repo / "runtime/unknown.bin").write_bytes(f"unknown-{i}".encode())
+                (repo / ".env").write_text("protected")
+                (repo / ".cache").write_text(json.dumps({
+                    "schema": "wellmanifest.cache/v1",
+                    "entries": [{"pattern": ".pytest_cache", "kind": "directory",
+                                 "disposition": "generated", "cleanup": "after-success",
+                                 "reason": "disposable test cache"}],
+                }) + "\n")
+                for name in (".env", ".cache", "runtime/unknown.bin"):
+                    keep[repo / name] = (repo / name).read_bytes()
+            # One declared cache contains a protected file, another contains tracked data.
+            protected = projects[0] / ".pytest_cache/.env"
+            protected.write_bytes(b"protected nested content")
+            keep[protected] = protected.read_bytes()
+            subprocess.run(["git", "add", "-f", ".pytest_cache/state"], cwd=projects[1], env=env, check=True)
+            for repo in projects[:2]:
+                keep[repo / ".pytest_cache/state"] = (repo / ".pytest_cache/state").read_bytes()
+
+            bench = run("bench", "bench", workspace, "--max-memory-mb", 64)
+            self.assertTrue(bench["complete"] and bench["benchmarkDatabaseRemoved"])
+            self.assertLessEqual(bench["peakRssBytes"], 64 << 20)
+            self.assertEqual(bench["warmReused"], bench["entries"])
+            common = ("audit", workspace, "--recursive", "--include-nested", "--memory-budget", "64MiB")
+            paused = run("pause", *common, "--incremental", "--max-entries", 313, status=1)
+            self.assertFalse(paused["complete"])
+            self.assertEqual(paused["inventory"]["scanned"], 313)
+            resumed = run("resume", *common, "--resume")
+            current = resumed["inventory"]
+            self.assertTrue(resumed["complete"] and current["resumed"])
+            self.assertEqual(current["generation"], paused["inventory"]["generation"])
+            self.assertEqual(current["scanned"] + 313, bench["entries"])
+            self.assertEqual(resumed["projectCount"], count)
+            self.assertEqual({row["root"] for row in resumed["projects"]}, set(map(str, projects)))
+            report = top / "inventory.json"
+            report.write_text(json.dumps(current))
+            reused = run("reuse", *common, "--inventory", report)
+            self.assertEqual(reused["summary"], resumed["summary"])
+            self.assertEqual(reused["projects"], resumed["projects"])
+            clean = ("clean", workspace, "--allow-unverified-open-files")
+            preview = run("plan", *clean, "--dry-run")
+            self.assertEqual(preview["projectCount"], count)
+            self.assertEqual(sum(len(row["candidates"]) for row in preview["projects"]), count - 2)
+            rejected = run("reject", *clean, "--apply", "--yes", "--expect-plan", "wrong", status=1)
+            self.assertEqual(rejected["removed"], 0)
+            self.assertTrue(all((repo / ".pytest_cache/state").is_file() for repo in projects))
+            applied = run("apply", *clean, "--apply", "--yes", "--expect-plan", preview["planId"])
+            self.assertTrue(applied["passed"])
+            self.assertEqual(applied["removed"], count - 2)
+            self.assertEqual(applied["planId"], preview["planId"])
+            self.assertTrue(all(not (repo / ".pytest_cache").exists() for repo in projects[2:]))
+            self.assertTrue(all(any((repo / ".fixmem/receipts").glob("*.json")) for repo in projects))
+            for path, contents in keep.items():
+                self.assertEqual(path.read_bytes(), contents, str(path))
+            if os.environ.get("FIXMEM_FLEET_METRICS") == "1":
+                print(json.dumps({"schema": "fixmem.fleet-test/v1", "repositories": count,
+                                  "phaseSeconds": phases, "protectedOrUnknownChecked": len(keep),
+                                  "approvedRemovals": applied["removed"], "entries": bench["entries"],
+                                  "cold": bench["cold"], "warm": bench["warm"],
+                                  "paused": 313, "remaining": current["scanned"]}, sort_keys=True))
 
     def test_full_workflow_from_cache_to_observe_and_index(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tempfile
 import weakref
@@ -19,19 +20,29 @@ PAGE_BYTES = 64 << 10
 _LIMIT_HELPER = """
 import os, resource, sys
 cap = int(sys.argv[1])
+arguments = tuple(map(os.fsencode, sys.argv[2:]))
 for current in resource.getrlimit(resource.RLIMIT_AS):
     if current >= 0:
         cap = min(cap, current)
-resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
-os.execvp(sys.argv[2], sys.argv[2:])
+try:
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+    os.execv(arguments[0], arguments)
+except BaseException:
+    os._exit(125)
 """
 
 
 def limited_command(command: list[str], headroom: int) -> list[str]:
     if not sys.platform.startswith("linux") or not sys.executable:
         raise BudgetExceeded("memory-unavailable")
-    return [sys.executable, "-I", "-S", "-c", _LIMIT_HELPER, str(headroom), *command]
+    # PATH lookup in execvp can import modules after the helper's address
+    # space has already been capped. Exit 1 would mean "no match" to Git.
+    program = shutil.which(command[0])
+    if not program:
+        raise BudgetExceeded("git-limited-query-failed")
+    return [sys.executable, "-I", "-S", "-c", _LIMIT_HELPER, str(headroom),
+            os.path.abspath(program), *command[1:]]
 
 
 class Listings:
