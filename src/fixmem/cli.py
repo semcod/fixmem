@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import __version__, audit, cachefile, diagnostics, index, memory, observe, optimize, storage, xdg
+from . import __version__, analysis, audit, cachefile, diagnostics, index, memory, observe, optimize, storage, xdg
 
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
@@ -312,6 +312,23 @@ def cmd_index(args: argparse.Namespace) -> int:
     return 0 if report["complete"] else 1
 
 
+def cmd_analyze(args: argparse.Namespace) -> int:
+    report = analysis.analyze_project(
+        Path(args.path), max_files=args.max_files, max_file_bytes=args.max_file_bytes,
+        max_seconds=args.max_seconds,
+    )
+    if args.json:
+        _emit(report, as_json=True)
+    else:
+        print(f"files={report['filesScanned']} findings={report['summary']['findings']} "
+              f"complete={report['complete']}")
+        for item in report["findings"]:
+            evidence = item["evidence"]
+            print(f"{evidence['file']}:{evidence['line']} {item['name']} "
+                  f"({item['disposition']}/{item['cleanup']}, {evidence['operation']})")
+    return 0 if report["complete"] else 1
+
+
 def cmd_cache_list(args: argparse.Namespace) -> int:
     document = cachefile.load_cache(Path(args.path).resolve())
     if args.json:
@@ -434,6 +451,14 @@ def build_parser() -> argparse.ArgumentParser:
     explain.add_argument("path")
     explain.add_argument("--json", action="store_true")
     explain.set_defaults(func=cmd_explain)
+
+    analyze_cmd = sub.add_parser("analyze", help="Statically find write operations referencing cache paths (read-only)")
+    analyze_cmd.add_argument("path", nargs="?", default=".")
+    analyze_cmd.add_argument("--max-files", type=int, default=10_000)
+    analyze_cmd.add_argument("--max-file-bytes", type=int, default=512_000)
+    analyze_cmd.add_argument("--max-seconds", type=float)
+    analyze_cmd.add_argument("--json", action="store_true")
+    analyze_cmd.set_defaults(func=cmd_analyze)
 
     index_cmd = sub.add_parser("index", help="Build or update the incremental SQLite inventory index")
     index_cmd.add_argument("path", nargs="?", default=".")
