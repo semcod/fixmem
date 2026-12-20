@@ -54,10 +54,10 @@ class IntegrityTests(unittest.TestCase):
         (self.root / "child/file").touch()
         scan = index._scan_directory
 
-        def interrupt(connection, root, relative, generation, reset):
+        def interrupt(connection, root, relative, generation, reset, mounts):
             if relative:
                 raise KeyboardInterrupt
-            return scan(connection, root, relative, generation, reset)
+            return scan(connection, root, relative, generation, reset, mounts)
 
         with patch.object(index, "_scan_directory", interrupt):
             with self.assertRaises(KeyboardInterrupt):

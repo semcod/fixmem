@@ -47,3 +47,58 @@ writers across atomic replacement. External editors can bypass these locks.
 
 After integrating main through 95393ae, the local suite passed 98 tests,
 including simultaneous merges of 24 declarations by eight workers.
+
+## Compose safeguards
+
+The standard compose and docker-compose YAML files and their override files
+at the project root are inspected using PyYAML. A host bind protects its
+source, descendants and enclosing directories, including during planning.
+Named volumes and tmpfs mounts are counted separately. Unresolved bind
+variables, aliases, includes, extensions via extends, unreadable files or
+documents above 512 KiB block cleanup planning for that project. This is
+static inspection. It cannot see arbitrary files supplied with docker compose
+-f, live mounts or overrides outside the inspected project.
+
+## Shared measurements
+
+Schema v4 stores blocks in 512-byte units, ctime in nanoseconds, link count
+and a mount ID from Linux mountinfo when available. Upgrading starts a new
+scan instead of resuming a partial older generation. Inventory rows are
+preserved until the new scan completes.
+
+Use a completed scan explicitly when computing several reports.
+
+```python
+from pathlib import Path
+from fixmem import audit_workspace, build_inventory_index, open_inventory
+
+root = Path.cwd()
+scan = build_inventory_index(root)
+if scan["complete"]:
+    with open_inventory(scan) as inventory:
+        usage = inventory.unique_usage()
+        report = audit_workspace(root, recursive=True, inventory=inventory)
+```
+
+The same inventory argument works with audit_project, classify_path,
+cache_coverage and optimize_plan. The reader rejects incomplete or superseded
+generations. It checks the measured path's inode, device and ctime before reuse.
+A change deep inside a directory may leave that directory's ctime unchanged.
+Refresh the index after writes. Discovery and safety checks still run live.
+Apply builds its own plan. unique_usage groups regular files by device and
+inode across the indexed tree. It measures disk usage, not reclaimable space.
+
+### Million-file run
+
+On Linux, two consecutive scans used 1,000 directories containing 1,000
+distinct empty regular files each. The process ran at reduced priority with
+max_files=1100000 and max_memory_mb=64. Both scans completed.
+
+| Scan | Seconds | Reused entries | Peak process RSS (KiB) |
+| --- | ---: | ---: | ---: |
+| Initial | 14.935 | 0 | 24,776 |
+| Repeat | 14.574 | 1,001,000 | 24,928 |
+
+The data was freshly created and the OS cache was not flushed. The second
+pass still traversed every directory. This measures the v4 scanner before
+the later API integration. It does not establish a hard memory bound.

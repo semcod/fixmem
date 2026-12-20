@@ -8,6 +8,8 @@
     "tests/**",
     "docs/**",
     "TODO.md",
+    "pyproject.toml",
+    "uv.lock",
     "CHANGELOG.md",
     "project/**"
   ]

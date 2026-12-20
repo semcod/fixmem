@@ -6,8 +6,9 @@ import os
 from pathlib import Path
 from typing import Any
 
-from . import cachefile, provenance, storage
+from . import cachefile, compose, provenance, storage
 from .fileio import regular_header
+from .inventory import Inventory
 from .profiles import KNOWN_DIRS, KNOWN_FILES, SPECIAL_PATHS
 
 SCHEMA = "fixmem.cache-audit/v1"
@@ -245,7 +246,8 @@ def _check_matches(root: Path, document: dict[str, Any]) -> tuple[set[str], list
     return declared, list(checks.values())
 
 
-def audit_project(root: Path, *, include_hidden: bool = True) -> dict[str, Any]:
+def audit_project(root: Path, *, include_hidden: bool = True,
+                  inventory: Inventory | None = None) -> dict[str, Any]:
     root = Path(root).resolve()
     path = root / ".cache"
     cache_status = cachefile.validate_path(root)
@@ -257,6 +259,7 @@ def audit_project(root: Path, *, include_hidden: bool = True) -> dict[str, Any]:
         document = cachefile.load_cache(root)
         patterns = [entry["pattern"] for entry in document["entries"]]
         declared_paths, checks = _check_matches(root, document)
+    mounts = compose.inspect(root)
     discovered = []
     for candidate in discover_cache_candidates(root, include_hidden=include_hidden):
         candidate = dict(candidate)
@@ -269,7 +272,11 @@ def audit_project(root: Path, *, include_hidden: bool = True) -> dict[str, Any]:
             "cleanup": candidate["cleanup"],
             "reason": candidate["reason"],
         }
-        reason = review_reason(candidate)
+        protection = mounts.reason(root / candidate["path"])
+        if protection:
+            candidate["protection"] = protection
+            candidate["evidence"].append({"source": "compose", "reason": protection})
+        reason = protection or review_reason(candidate)
         if not candidate["declared"] and candidate["suggestedPattern"] in patterns:
             reason = "Existing declaration needs manual review"
         candidate["reviewRequired"] = reason is not None
@@ -277,7 +284,11 @@ def audit_project(root: Path, *, include_hidden: bool = True) -> dict[str, Any]:
         candidate["safeToWrite"] = reason is None
         if not candidate["declared"]:
             try:
-                candidate.update(storage.measure_path(root / candidate["path"]))
+                target = root / candidate["path"]
+                usage = inventory.measure(target) if inventory is not None else None
+                if usage is not None:
+                    candidate["inventoryGeneration"] = inventory.generation
+                candidate.update(usage if usage is not None else storage.measure_path(target))
             except OSError:
                 pass
         discovered.append(candidate)
@@ -295,6 +306,7 @@ def audit_project(root: Path, *, include_hidden: bool = True) -> dict[str, Any]:
             "path": str(path), "exists": path.exists() or path.is_symlink(),
             "valid": cache_status["passed"], "findings": cache_status.get("findings", []),
         },
+        "compose": mounts.report(root),
         "declaredPatterns": patterns,
         "declarationChecks": checks,
         "discovered": discovered,
@@ -331,7 +343,8 @@ def _suggestions_locked(root: Path, project: str | None, include_review: bool) -
         entry = dict(item["suggestedEntry"])
         if entry["pattern"] in seen:
             continue
-        if (item.get("gitStatus") in {"tracked", "unverified"} or entry["pattern"] in report["declaredPatterns"]
+        if (item.get("protection") or item.get("gitStatus") in {"tracked", "unverified"}
+                or entry["pattern"] in report["declaredPatterns"]
                 or (item.get("reviewRequired") and not include_review)):
             skipped_review.append({"pattern": entry["pattern"], "reason": item.get("reviewReason")})
             continue
@@ -362,13 +375,14 @@ def _suggestions_locked(root: Path, project: str | None, include_review: bool) -
 
 
 def audit_workspace(root: Path, *, max_depth: int = 4, recursive: bool = False,
-                    include_nested: bool = False, include_hidden: bool = True) -> dict[str, Any]:
+                    include_nested: bool = False, include_hidden: bool = True,
+                    inventory: Inventory | None = None) -> dict[str, Any]:
     root = Path(root).resolve()
     if not include_nested and ((root / ".cache").is_file() or (root / ".cache").is_symlink()):
-        return audit_project(root, include_hidden=include_hidden)
+        return audit_project(root, include_hidden=include_hidden, inventory=inventory)
     projects = storage.discover_projects(root, max_depth=max_depth, require_cache=not recursive,
                                          include_nested=include_nested)
-    results = [audit_project(project, include_hidden=include_hidden) for project in projects]
+    results = [audit_project(project, include_hidden=include_hidden, inventory=inventory) for project in projects]
     return {
         "schema": "fixmem.workspace-cache-audit/v1",
         "root": str(root),

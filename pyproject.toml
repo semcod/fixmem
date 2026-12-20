@@ -8,6 +8,7 @@ version = "0.2.6"
 description = "RAM and storage lifecycle inspection plus project .cache declarations"
 readme = "README.md"
 requires-python = ">=3.10"
+dependencies = ["PyYAML>=6.0.2"]
 license = "Apache-2.0"
 authors = [{name = "semcod"}, {name = "Tom Sapletta",email = "tom@sapletta.com"}]
 keywords = ["memory", "storage", "cache", "fixos", "fixswap", "cleanup"]

@@ -10,3 +10,6 @@ does not guarantee protection from concurrent replacement of SQLite paths.
 Continuation requested on December 20. Extend classification with versioned
 profiles, evidence from project manifests and Git, and actual declaration
 matches. Never execute project scripts or infer regeneration from ignored status.
+
+Continue scan integrity with SQLite metadata and Compose-aware protection for
+project bind mounts. Use a safe YAML reader without executing Compose.

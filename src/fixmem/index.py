@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -11,7 +12,7 @@ from typing import Any
 
 from . import observe
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 DEFAULT_MAX_FILES = observe.DEFAULT_MAX_FILES
 INDEX_RELATIVE_PATH = Path(".fixmem") / "index.sqlite3"
 
@@ -50,11 +51,19 @@ def _connect(path: Path) -> sqlite3.Connection:
         "id INTEGER PRIMARY KEY, root TEXT NOT NULL, path TEXT NOT NULL)"
     )
     connection.execute("CREATE INDEX IF NOT EXISTS pending_root ON pending(root, id)")
+    connection.execute("BEGIN IMMEDIATE")
     columns = {row[1] for row in connection.execute("PRAGMA table_info(entries)")}
     if "generation" not in columns:
         connection.execute(
             "ALTER TABLE entries ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
         )
+    metadata = ("blocks", "ctime_ns", "nlink", "mount_id")
+    if not set(metadata).issubset(columns):
+        for name in metadata:
+            if name not in columns:
+                connection.execute(f"ALTER TABLE entries ADD COLUMN {name} INTEGER")
+        # A pre-v4 queue cannot attest metadata for already visited directories.
+        connection.execute("DELETE FROM pending")
     connection.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
         (SCHEMA_VERSION,),
@@ -73,14 +82,30 @@ def _next_generation(connection: sqlite3.Connection, root: str) -> int:
     return generation
 
 
+def _mount_ids() -> dict[str, int]:
+    """Linux mount namespace snapshot, including bind mounts on the same device."""
+    result = {}
+    try:
+        with open("/proc/self/mountinfo", "rb") as stream:
+            for line in stream:
+                fields = line.split()
+                path = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), fields[4])
+                result[os.fsdecode(path)] = int(fields[0])
+    except (OSError, ValueError, IndexError):
+        return {}
+    return result
+
+
 def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
-                    generation: int, reset: bool) -> tuple[int, int, int]:
+                    generation: int, reset: bool, mounts: dict[str, int]) -> tuple[int, int, int]:
     """Stream a directory. The caller rolls back this unit on any read error."""
     current = root / relative
     if current.resolve() != current or not current.is_relative_to(root):
         raise ValueError(f"unsafe checkpoint directory: {current}")
     added = changed = reused = 0
     now = time.time()
+    mount_id = next((mounts[str(folder)] for folder in (current, *current.parents)
+                     if str(folder) in mounts), None)
     with os.scandir(current) as iterator:
         for entry in iterator:
             info = entry.stat(follow_symlinks=False)
@@ -98,9 +123,11 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
             key = (str(root), path)
             if kind == "directory":
                 connection.execute("INSERT INTO pending(root,path) VALUES (?,?)", key)
-            signature = (kind, info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino)
+            signature = (kind, info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino,
+                         info.st_blocks, info.st_ctime_ns, info.st_nlink, mounts.get(entry.path, mount_id))
             old = None if reset else connection.execute(
-                "SELECT kind,size,mtime_ns,dev,ino FROM entries WHERE root=? AND path=?", key
+                "SELECT kind,size,mtime_ns,dev,ino,blocks,ctime_ns,nlink,mount_id "
+                "FROM entries WHERE root=? AND path=?", key
             ).fetchone()
             if old == signature:
                 reused += 1
@@ -113,8 +140,8 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
                     changed += 1
                 connection.execute(
                     "INSERT OR REPLACE INTO entries "
-                    "(root,path,kind,size,mtime_ns,dev,ino,updated_at,generation) "
-                    "VALUES (?,?,?,?,?,?,?,?,?)", (*key, *signature, now, generation)
+                    "(root,path,kind,size,mtime_ns,dev,ino,blocks,ctime_ns,nlink,mount_id,updated_at,generation) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (*key, *signature, now, generation)
                 )
     return added, changed, reused
 
@@ -131,6 +158,7 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int = DEF
     database = Path(db_path).expanduser().absolute() if db_path else root / INDEX_RELATIVE_PATH
     started = time.time()
     deadline = time.monotonic() + max_seconds if max_seconds is not None else None
+    mounts = _mount_ids()
     connection = _connect(database)
     try:
         # Serialize writers. Only a committed directory may leave the queue.
@@ -167,7 +195,7 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int = DEF
                 break
             connection.execute("SAVEPOINT directory")
             try:
-                counts = _scan_directory(connection, root, row[1], generation, reset)
+                counts = _scan_directory(connection, root, row[1], generation, reset, mounts)
             except OSError as error:
                 connection.execute("ROLLBACK TO directory")
                 connection.execute("RELEASE directory")
@@ -198,6 +226,8 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int = DEF
                 "DELETE FROM entries WHERE root=? AND generation!=?", (*key, generation)
             )
             removed = 0 if reset else deleted.rowcount
+            connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)",
+                               (f"complete:{root}", str(generation)))
         total = connection.execute("SELECT COUNT(*) FROM entries WHERE root=?", key).fetchone()[0]
         connection.commit()
     finally:

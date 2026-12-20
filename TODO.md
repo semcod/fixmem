@@ -15,7 +15,7 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 - [x] Combine tracked, ignored and untracked Git status with Makefile targets,
       selected pyproject.toml and package.json settings. Ignored
       paths alone never prove that data can be regenerated.
-- [ ] Protect persistent Compose volumes and identify temporary mounts.
+- [x] Protect host bind paths from project Compose files and report tmpfs mounts.
 - [x] Version technology profiles and record evidence for cache, dependency,
       generated, artifact and evidence classifications.
 - [x] Report actual matches and type mismatches per declaration. Guard concurrent
@@ -23,10 +23,11 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
 
 ### Shared inventory
 
-- [ ] Store allocated blocks, ctime, link counts and mount IDs. Deduplicate
+- [x] Store allocated blocks, ctime, link counts and mount IDs. Deduplicate
       hard links across projects and benchmark one million files.
-- [ ] Share indexed metadata across audit, discovery, coverage, classification
-      and optimization, with invalidation and a shared process snapshot.
+- [x] Share indexed size measurements across Python audit, coverage,
+      classification and optimizer reports with an explicit inventory.
+- [ ] Reuse traversal for discovery and add change-based invalidation.
 - [ ] Limit work inside very large directories. Measure and enforce RAM, CPU
       and I/O budgets and support incremental traversal and resumable audit.
 

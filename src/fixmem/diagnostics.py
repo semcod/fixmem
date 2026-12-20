@@ -8,12 +8,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import audit, cachefile, provenance, safety, storage, storage_rules, xdg
+from . import audit, cachefile, compose, provenance, safety, storage, storage_rules, xdg
+from .inventory import Inventory
 
 PROJECT_MARKERS = (
     ".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod",
     "composer.json", "pom.xml", "build.gradle", "build.gradle.kts", "Makefile",
-    "setup.py", "setup.cfg",
+    "setup.py", "setup.cfg", *compose.FILES,
 )
 
 
@@ -38,7 +39,8 @@ def find_project_root(path: Path) -> Path:
     start = path if path.is_dir() else path.parent
     for ancestor in (start, *start.parents):
         if ((ancestor / ".cache").is_file() or (ancestor / ".cache").is_symlink()
-                or (ancestor / ".git").exists()):
+                or (ancestor / ".git").exists()
+                or any((ancestor / name).is_file() for name in compose.FILES)):
             return ancestor
     for ancestor in (start, *start.parents):
         if _has_project_marker(ancestor):
@@ -46,7 +48,7 @@ def find_project_root(path: Path) -> Path:
     return start
 
 
-def classify_path(path: Path) -> dict[str, Any]:
+def classify_path(path: Path, *, inventory: Inventory | None = None) -> dict[str, Any]:
     path = Path(path).absolute()
     try:
         info = os.lstat(path)
@@ -70,6 +72,13 @@ def classify_path(path: Path) -> dict[str, Any]:
             "reviewRequired": False, **xdg_info,
         }
     root = find_project_root(path)
+    protection = compose.inspect(root).reason(path)
+    if protection:
+        return {"schema": "fixmem.classification/v1", "path": str(path), "exists": True,
+                "kind": "directory" if stat.S_ISDIR(info.st_mode) else "file",
+                "classification": "protected", "cleanup": "never", "reason": protection,
+                "evidence": [{"source": "compose", "reason": protection}],
+                "regenerable": False, "regenerationVerified": False, "automatic_delete": False}
     hints = provenance.producers(root).get(path.relative_to(root).as_posix(), [])
     state = provenance.git_states([path]).get(path, "unknown")
     source = None
@@ -114,7 +123,10 @@ def classify_path(path: Path) -> dict[str, Any]:
         result.update(provenance.describe(path, hints, state, source))
         if state in {"tracked", "unverified"} or result["category"] == "evidence":
             result.update(classification="protected", regenerable=False, cleanup="never", reviewRequired=True)
-        result.update(storage.measure_path(path))
+        usage = inventory.measure(path) if inventory is not None else None
+        if usage is not None:
+            result["inventoryGeneration"] = inventory.generation
+        result.update(usage if usage is not None else storage.measure_path(path))
         return result
     header = audit.regular_header(path, 32)
     kind = storage_rules.file_kind(path, header)
@@ -209,6 +221,8 @@ def explain_path(path: Path) -> dict[str, Any]:
             blocked.append("disk-image-unverified")
     usage = storage.measure_path(target) if not target.is_symlink() and target.exists() else None
     classification = classify_path(target)
+    if classification.get("reason") in {"compose-bind", "compose-unverified"}:
+        blocked.append(classification["reason"])
     if classification.get("kind") == "special":
         blocked.append("special-file")
     declared = bool(matching)
@@ -254,10 +268,10 @@ def _project_coverage(report: dict[str, Any]) -> dict[str, Any]:
 
 
 def cache_coverage(path: Path, *, recursive: bool = False, max_depth: int = 4,
-                   include_nested: bool = False) -> dict[str, Any]:
+                   include_nested: bool = False, inventory: Inventory | None = None) -> dict[str, Any]:
     root = Path(path).resolve()
     report = audit.audit_workspace(root, max_depth=max_depth, recursive=recursive,
-                                    include_nested=include_nested)
+                                    include_nested=include_nested, inventory=inventory)
     if report.get("schema") != "fixmem.workspace-cache-audit/v1":
         return {"schema": "fixmem.cache-coverage/v1", "root": str(root),
                 "projects": [_project_coverage(report)], "projectCount": 1, "read_only": True}

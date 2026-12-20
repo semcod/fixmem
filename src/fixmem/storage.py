@@ -12,7 +12,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from . import cachefile, safety
+from . import cachefile, compose, safety
+from .inventory import Inventory
 
 
 def _safe_relative(root: Path, relative: str) -> Path | None:
@@ -84,7 +85,7 @@ DISCOVERY_SKIP = {
 PROJECT_MARKERS = (
     ".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod",
     "composer.json", "pom.xml", "build.gradle", "build.gradle.kts", "Makefile",
-    "setup.py", "setup.cfg",
+    "setup.py", "setup.cfg", *compose.FILES,
 )
 
 
@@ -383,7 +384,8 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
                  allow_hidden_processes: bool = False,
                  image_roots: Sequence[Path] = (),
                  process_snapshot: tuple[set[str], int] | None = None,
-                 git_index: safety.GitIndex | None = None) -> dict[str, Any]:
+                 git_index: safety.GitIndex | None = None,
+                 inventory: Inventory | None = None) -> dict[str, Any]:
     root = Path(root).resolve()
     extra = [Path(item).resolve() for item in image_roots]
     for item in extra:
@@ -409,6 +411,9 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
     ordered = sorted(opened)
     git = git_index if git_index is not None else safety.GitIndex()
     images: safety.DiskImages | None = None
+    mounts = compose.inspect(root)
+    if mounts.unresolved:
+        warnings.append("Compose mount verification failed for " + ", ".join(mounts.unresolved))
     for relative, entries in matches.items():
         entry = _strictest(entries)
         if entry["disposition"] not in {"temporary", "generated"}:
@@ -424,14 +429,18 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
         if path.is_symlink():
             skipped.append({"path": relative, "reason": "symlink"})
             continue
-        reason = safety.check_candidate(path, relative, entry, git=git, opened=ordered)
+        reason = mounts.reason(path) or safety.check_candidate(path, relative, entry, git=git, opened=ordered)
         if reason is None and not safety.is_tool_cache(path, entry["disposition"]):
             images = images or safety.DiskImages(root, *extra)
             reason = images.problem(path)
         if reason:
             skipped.append({"path": relative, "reason": reason})
             continue
-        usage = measure_path(path)
+        usage = inventory.measure(path) if inventory is not None else None
+        if usage is None:
+            usage = measure_path(path)
+        else:
+            usage["inventoryGeneration"] = inventory.generation
         if entry["cleanup"] != "after-success" and not include_manual:
             skipped.append({"path": relative, "reason": "manual-review", **usage})
             continue
