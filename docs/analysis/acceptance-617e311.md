@@ -3,7 +3,7 @@
   "schema": "wellmanifest.docs/document/v1",
   "id": "acceptance-617e311",
   "kind": "analysis",
-  "version": 1,
+  "version": 2,
   "title": "Acceptance checks for fixmem at 617e311",
   "status": "draft",
   "owner": "semcod/fixmem",
@@ -11,9 +11,14 @@
   "created": "2026-12-20",
   "updated": "2026-12-20",
   "review_after": "2027-01-20",
-  "source_revision": "6a652bad0b4fd778d09ae6dd674f6c47d2fc8c8b",
+  "source_revision": "05a092721aa5417f97a8ec2bc0f2e957a3b92d33",
   "affected_repositories": ["semcod/fixmem"],
   "evidence": [
+    "repo://semcod/fixmem/tests/test_portable_adapter.py",
+    "repo://semcod/fixmem/tests/test_reconcile_acceptance.py",
+    "repo://semcod/fixmem/tests/test_command_budgets.py",
+    "repo://semcod/fixmem/tests/test_selection.py",
+    "repo://semcod/fixmem/tests/test_distribution.py",
     "repo://semcod/fixmem/tests/test_e2e.py",
     "repo://semcod/fixmem/tests/benchmark_inventory.py",
     "repo://semcod/fixmem/tests/verify_distribution.py"
@@ -34,9 +39,10 @@ SHA-256 `8b0a7cd4703f22ff41992e37771346afc01427508ea0c17efd773920910aae89`.
 The reviewed upstream revision is `617e311ce7095c59c3bdb62a1e72e885801c7a62`.
 Ticket 016 already contained local changes through `24b36d9` when this
 checklist arrived. See [the earlier validation log](scan-integrity-016.md).
-The tested implementation is `6a652bad0b4fd778d09ae6dd674f6c47d2fc8c8b`
-on `ticket/016-scan-integrity`. Its working version remains 0.2.6.
-The archives are for local testing only.
+The first acceptance run covered `6a652bad0b4fd778d09ae6dd674f6c47d2fc8c8b`.
+The follow-up covers `05a092721aa5417f97a8ec2bc0f2e957a3b92d33` on
+`ticket/016-scan-integrity`. Its working version remains 0.2.6. Both sets
+of archives are for local testing only.
 
 <!-- docs:section method -->
 Run the same behavioral checks on the reviewed source and the candidate.
@@ -65,6 +71,134 @@ some required behavior or platform still needs verification. Removal and
 reproduction tests used disposable fixtures with controlled commands.
 No real project was cleaned. Test names below refer to files under `tests/`.
 The supplied checklist and the `VERSION` file were left unchanged.
+
+## Follow-up verification
+
+The six partial cases still require evidence outside this checkout.
+The following measurements and hashes supersede the earlier results for
+this branch. The sections below retain the original experiments, the
+commands to repeat them and the individual decisions for all 41 cases.
+
+### Open files and declaration conflicts
+
+* **FM-111.** The previous adapter missed open names that `lsof` escapes
+  even in NUL-delimited output. A Linux probe with system `lsof` held 218
+  names open, including control characters, UTF-8 bytes, backslashes and
+  mixed literal carets. The new adapter protected all 218 while reporting
+  visibility as incomplete. An acknowledgement cannot release a known
+  open file. Tests also cover a replacement cleanup lock, a replaced
+  directory and refusal of removal without descriptor support.
+* **FM-213.** Nine commands report `CACHE-DIRECTORY-CONFLICT` for a project
+  that uses a directory at its declaration path. A conflict in a later
+  project stopped both writers before they changed the earlier declaration.
+  An approved workspace cleanup with one eligible sibling removed zero
+  entries. An unmarked grouping folder with a user cache still exposes
+  the projects beneath it. The upstream folder convention is unresolved.
+
+### Resource and fleet measurements
+
+**FM-306.** The Linux run used the [same inventory command](#measured-single-directory-inventory)
+at `240c999`. The driver and package source are identical at `05a0927`.
+Each run used a separate process for each scan and checked that the
+database and fixture were gone. Each peak is for one process. The driver
+peak includes teardown. The machine was busy, and filesystem caches were
+left intact. Elapsed times from different runs are not directly comparable.
+
+| Files | Cold s | Warm s | Worker peak bytes | Driver peak KiB | Indexed audit s | Live audit s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 0.130186 | 0.081926 | 26,382,336 | 27,788 | 0.084208 | 0.013636 |
+| 100,000 | 4.018387 | 3.338640 | 28,528,640 | 30,876 | 1.918841 | 1.583112 |
+| 1,000,000 | 58.122481 | 47.776132 | 28,639,232 | 31,720 | 8.761235 | 16.072614 |
+
+With one million files the cut and resume each covered 500,001 entries,
+including the directory and declaration. The event update scanned four
+entries in 0.063444 s. Independent full verification reused all 1,000,002
+rows. Both audits found exactly 1,000,000 matches and zero invalid files.
+The private receipt `016-criteria-perf-v7-1000000.jsonl` has SHA-256
+`b6547974b5868dfb5174bfae56570a27230cc3edec99e2f59bddbef642b615ec`.
+
+**FM-407.** The read-only fleet test on Linux and under Wine checked the
+bytes of 729 files across 104 projects and their workspace. Only the 26
+valid markers produced suggestions. All 78 invalid markers were ignored
+and no declarations or persistent indexes were written. A separate Linux
+test used 104 Git repositories. The index resumed with 420 entries after
+the first 313. A wrong plan ID removed nothing. The approved plan removed
+102 disposable cache directories and preserved all 315 protected or
+unknown files. The cold and warm workers took 0.396360 and 0.524503 s,
+with peak RSS of 26,484,736 and 26,521,600 bytes respectively.
+
+Repeating that Git test with `strace -f -qq -c -e trace=%file,getdents64,fsync,fdatasync`
+counted 623,750 calls. The totals include Python startup, Git, fixture
+creation, cleanup and teardown. They include 285,886 `lstat`, 148,491
+`openat`, 17,701 `getdents64` and 1,060 `fsync` calls. The 82,172 negative
+syscall results include existence probes. The end-to-end assertions passed.
+
+The portable suite ran 45 tests on Linux and on the Windows build of
+CPython 3.13.17 under Wine 10. Linux passed 44 and skipped the Windows
+junction test. Wine passed 27 and skipped 18, including junction and
+descriptor-specific tests.
+A separate observation probe used private SQLite storage. At 64 MiB the
+interpreter was already over budget, so it stopped before the first entry.
+At 192 MiB both the 1,000-file and 10,000-file fixtures completed, reused
+all unchanged rows on a repeat scan, and identified one addition and one
+modification. Neither created a project index. Persistent indexing and
+cleanup remain disabled without the required capabilities. Wine cannot
+establish native Windows or macOS behavior.
+
+To reproduce the capability checks, run the following from the `tests`
+directory with a trusted Python environment and PyYAML. Use a disposable
+temporary directory on the filesystem being tested. Record the skips as
+well as the passes, especially the reasons for any skipped junction test.
+
+```sh
+python -B -m unittest -v test_portable_adapter.PortableAdapterTests \
+    test_e2e.CliWorkflowTests test_benchmark_acceptance.BenchmarkAcceptanceTests \
+    test_budgets.BudgetTests test_observe.ObserveTests \
+    test_reconcile_acceptance.WorkspaceConflictTests
+```
+
+### Local compatibility and packaging
+
+**FM-403.** The package now includes the digests of the six tested sources
+in `fixmem/contracts/cache-sources.json`. All five cache tests passed with
+the local standards. All 14 event tests passed with the local consumers.
+The strict release check compares the adopted Git commit, tree and checked
+bytes in a trusted checkout. It rejected an invented commit. The real
+cache checkout has no commit or remote and adoption remains pending.
+
+**FM-406.** The pre-install check rejected modified archives containing an
+extra directory, an extra dependency, a changed setup file, a changed
+entry point or a duplicate identity header. Both original archives were
+compared with the checkout before installation. Each passed 25 CLI checks
+in a fresh Linux environment on each of CPython 3.10.20, 3.11.15, 3.12.13,
+3.13.12 and 3.14.4. The ten installations verified 55 package files each.
+These hashes identify one local build. Approval and publication are pending.
+
+The [offline workspace audit](#offline-workspace-audit) also ran for each
+of these ten installations inside a private namespace with only loopback.
+Each stopped at three entries and resumed the remaining twelve in the
+same generation. Both projects were returned, reuse produced identical
+records, unknown files survived and the project source never ran.
+The installed `clean . --dry-run --json` on 3.10 and 3.13 reported zero
+candidates and 755 skips in the ticket checkout.
+
+The [two unfamiliar outputs](#two-unfamiliar-destinations-in-one-build)
+were also checked using the wheel on 3.14 and the source installation on
+3.10. Both runs combined static, observed and reproduced evidence. Neither
+permitted removal or automatic declaration. Tracking one output in Git
+protected it. Editing the other invalidated its reproduction proof.
+
+| Local build at `05a0927` | SHA-256 |
+| --- | --- |
+| `fixmem-0.2.6-py3-none-any.whl` | `52a4def677022c5cd353027b1a9c7f04afaa08daa4b74b43da32ddc53327c5ae` |
+| `fixmem-0.2.6.tar.gz` | `9e3d893b819b9908de6334447eb4e68084a374ba512e2e0fb4f58b0e1938a5c4` |
+
+The [verification instructions](../../README.md#checking-release-artifacts)
+explain how to compare an independently approved pair. During local testing,
+flushing an 8 MiB file changed its allocation from 8,388,608 to 8,392,704
+bytes without changing its timestamps. The correct response was to refuse
+the old plan. The fixture now flushes that file before indexing. A separate
+test verifies that changed allocation alone blocks preview and apply.
 
 ## Operator impact
 
@@ -542,29 +676,34 @@ with published hashes remain separate steps.
 ## Local validation matrix
 
 The complete suite used pytest 9.2.0, PyYAML 6.0.5 and Linux cgroup checks.
-Each row represents one full suite run on `6a652ba`. The last two columns
+Each row represents one full suite run on `05a0927`. The last two columns
 count separate invocations of the installed command in isolated virtual
 environments. Durations include fixture setup and teardown. Some suites
 ran concurrently, so durations are unsuitable for comparing interpreters.
 
 | CPython | Passed | Subtests passed | Skipped | Suite seconds | Wheel CLI | Sdist CLI |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 3.10.20 | 538 | 510 | 3 | 125.15 | 25 | 25 |
-| 3.11.15 | 538 | 510 | 3 | 151.24 | 25 | 25 |
-| 3.12.13 | 538 | 510 | 3 | 134.39 | 25 | 25 |
-| 3.13.12 | 538 | 510 | 3 | 156.79 | 25 | 25 |
-| 3.14.4 | 538 | 510 | 3 | 124.12 | 25 | 25 |
+| 3.10.20 | 564 | 533 | 3 | 435.30 | 25 | 25 |
+| 3.11.15 | 564 | 533 | 3 | 458.82 | 25 | 25 |
+| 3.12.13 | 564 | 533 | 3 | 464.07 | 25 | 25 |
+| 3.13.12 | 564 | 533 | 3 | 328.97 | 25 | 25 |
+| 3.14.4 | 564 | 533 | 3 | 329.41 | 25 | 25 |
 
 Two skips in each suite require explicit external contract sources.
-The separate runs above passed all four cache tests and all 14 event
+The separate runs above passed all five cache tests and all 14 event
 tests. The last skip needs native Windows junctions. Linux and Wine
-results leave that check open. An earlier run exposed a test that
-intercepted every subprocess while checking that Git never started.
-It now intercepts the Git helper specifically so the independent
-SQLite recovery check remains active.
+results leave that check open.
+
+On the initial 3.10 run a 0.5 s fixture deadline interrupted creation of
+the start marker. On 3.14 a 0.6 s deadline expired during preparation.
+Both returned the correct timeout report. The tests now cover expiry
+during setup separately. The process group test allows three seconds
+for the operation and checks that a grandchild acquired and released a
+file lock. All three interruption cases passed with an added 690 ms
+setup delay. The product's deadline behavior is unchanged.
 
 Run these commands from the ticket worktree. Set `PYTHON` to an interpreter
-with pytest and PyYAML. The 3.11 and 3.14 runs also disabled pytest's
+with pytest and PyYAML. The 3.10, 3.11 and 3.14 runs also disabled pytest's
 cache provider while sharing the checkout.
 
 ```sh
@@ -584,6 +723,27 @@ worktree checker reported `GOV-WORKTREE-OVERLAP-001` for tickets 004
 and 008 on `README.md`, `src/fixmem/cli.py` and `src/fixmem/diagnostics.py`.
 Existing worktrees were left intact. Governance adoption, release
 approval and independent CI remain pending. No package was published.
+
+### Documentation and delivery checks
+
+The tracked GitHub workflow declares Ubuntu on 3.10 and 3.13. The local
+matrix provides no independent CI approval. The repository has no
+protected writer lease for this ticket and no release authorization.
+
+The documentation checker at `68b1dedf00b88649ad6fff9e309554d5ee5478d2`
+found no metadata or index issues in either analysis. It returned
+`DOCS_ADOPTION` because `.governance/docs.json` is missing. Against the
+upstream base, it also reported `DOCS_METADATA` for the packaged
+`src/fixmem/contracts/errors/FIXMEM-OPERATION-001.md` runbook.
+The Logs checker accepts this catalog and page. The Docs checker only
+recognizes the runbook exception under a top-level `errors/` directory.
+
+A two-file fixture used the identical bytes at
+`logs-error-catalog.v1.json` and `errors/FIXMEM-OPERATION-001.md`.
+Logs accepted it and Docs recognized the page as a runbook. Those paths
+fall outside ticket 016. Adoption needs an authorized source layout
+and packaging check that retain one canonical runbook and preserve its
+installed location. No governance configuration was changed.
 
 <!-- docs:section hypotheses -->
 ## Interpretation
