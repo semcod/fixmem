@@ -299,10 +299,13 @@ def changes(db: sqlite3.Connection, root: str, generation: int, budget) -> dict:
     root_id = db.execute("SELECT id FROM roots WHERE root=?", (root,)).fetchone()[0]
     params = (root_id, generation)
     result = {"created": {}, "modified": [], "deleted": [], "stoppedReason": None}
-    # Avoid a join over the whole inventory when only a few rows changed.
+    # Drive each side from its generation. Without a birth constraint on
+    # the matching path SQLite can scan the covering children index for
+    # the entire root once per changed row. The previous version predates
+    # this generation and its replacement, if any, starts in this one.
     for path, kind, before in db.execute(
-        "SELECT n.path,n.kind,o.kind FROM versions n LEFT JOIN versions o "
-        "ON o.root_id=n.root_id AND o.path=n.path AND +o.retired=n.born "
+        "SELECT n.path,n.kind,o.kind FROM versions n INDEXED BY births LEFT JOIN versions o "
+        "ON o.root_id=n.root_id AND o.path=n.path AND o.born<n.born AND +o.retired=n.born "
         "WHERE n.root_id=? AND n.born=? AND n.retired IS NULL", params
     ):
         if reason := budget.stop(boundary=False, report=True):
@@ -312,8 +315,10 @@ def changes(db: sqlite3.Connection, root: str, generation: int, budget) -> dict:
         elif kind != "directory" or before != "directory":
             result["modified"].append(path)
     for (path,) in db.execute(
-        "SELECT o.path FROM versions o WHERE o.root_id=? AND o.retired=? AND NOT EXISTS "
-        "(SELECT 1 FROM versions n WHERE n.root_id=o.root_id AND n.path=o.path AND n.retired IS NULL)",
+        "SELECT o.path FROM versions o INDEXED BY retired_rows "
+        "WHERE o.root_id=? AND o.retired=? AND o.born<o.retired AND NOT EXISTS "
+        "(SELECT 1 FROM versions n WHERE n.root_id=o.root_id AND n.path=o.path "
+        "AND n.born=o.retired AND n.retired IS NULL)",
         params
     ):
         if reason := budget.stop(boundary=False, report=True):

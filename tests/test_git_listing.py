@@ -108,7 +108,9 @@ class GitListingTests(unittest.TestCase):
         git_index = self.root / ".git/index"
         with git_index.open("wb") as stream:
             stream.truncate(1 << 30)
-        with patch.object(subprocess, "run", side_effect=AssertionError), redirect_stdout(io.StringIO()) as output:
+        # Check Git specifically. The checkpoint may validate a live WAL
+        # in a separate process to preserve this reader's POSIX locks.
+        with patch.object(safety, "_git", side_effect=AssertionError), redirect_stdout(io.StringIO()) as output:
             status = cli.main(["audit", str(self.root), "--incremental", "--memory-budget", "512MiB", "--json"])
         self.assertEqual(status, 1)
         partial = json.loads(output.getvalue())

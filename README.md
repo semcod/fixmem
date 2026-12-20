@@ -243,7 +243,8 @@ with InventoryWatch(root) as session:
             report = audit_project(root, inventory=inventory)
 ```
 
-See the [million-file benchmark and notification limits](docs/scan-integrity-016.md#continuous-observations-and-a-million-files).
+See the [million-file measurements](docs/acceptance-617e311.md#measured-single-directory-inventory)
+and [notification limits](docs/scan-integrity-016.md#continuous-observations-and-a-million-files).
 
 `discover`, `audit`, `analyze`, `optimize`, `scan`, `cache coverage`,
 `classify` and `explain` share cooperative limits for live and saved

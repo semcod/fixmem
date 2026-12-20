@@ -9,7 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import InventoryWatch, events, index, observe, open_inventory, profiles
+from fixmem import InventoryWatch, events, index, index_store, observe, open_inventory, profiles
+from fixmem.budget import ScanBudget
 
 
 class WatchTests(unittest.TestCase):
@@ -67,6 +68,36 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(idle["scanned"], 0)
         self.assertEqual(idle["filesystemEvents"], [])
         self.compare_full(idle)
+
+    def test_diff_work_tracks_changed_paths_with_both_schema_seven_indexes(self):
+        # A four-entry refresh can still scan every row in the SQL diff.
+        # Count VM instructions independently of filesystem speed or caching.
+        with closing(sqlite3.connect(":memory:")) as db:
+            index_store.initialize(db)
+            db.execute("INSERT INTO roots(id,root,published) VALUES(1,'project',3)")
+            insert = (
+                "INSERT INTO versions(root_id,path,kind,size,mtime_ns,dev,ino,updated_at,parent,born,retired) "
+                "VALUES(1,?,'file',0,0,1,1,0,'',?,?)"
+            )
+            db.executemany(insert, ((str(i), 1, None) for i in range(10_000)))
+            db.executemany(insert, [
+                ("modified", 1, 2), ("modified", 2, 3), ("modified", 3, None),
+                ("back", 1, 2), ("back", 3, None), ("gone", 1, 3), ("transient", 3, 3),
+            ])
+            for layout in ("covering", "original"):
+                if layout == "original":
+                    db.execute("DROP INDEX children")
+                    db.execute("CREATE INDEX children ON versions(root_id,parent,kind,path)")
+                with self.subTest(layout=layout):
+                    ticks = []
+                    db.set_progress_handler(lambda: ticks.append(1), 1_000)
+                    try:
+                        changes = index_store.changes(db, "project", 3, ScanBudget())
+                    finally:
+                        db.set_progress_handler(None, 0)
+                    self.assertEqual(changes, {"created": {"back": "file"}, "modified": ["modified"],
+                                              "deleted": ["gone"], "stoppedReason": None})
+                    self.assertLess(len(ticks), 10, "SQL diff scanned unrelated versions")
 
     def test_create_subtree_move_and_delete(self):
         watch = self.live()
