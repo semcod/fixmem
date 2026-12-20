@@ -47,6 +47,7 @@
 - Count source exclusions and parse errors, and detect an empty file replaced during a read.
 - Check pending directory membership before resuming the index and attach inotify watches through pinned directory descriptors.
 - Reject unrelated files beside an existing SQLite inventory before opening for recovery. Check interrupted initial scans as well as later generations.
+- Reuse indexed file kinds for read-only wildcard validation and verify directory identity after enumeration. New listing indexes cover generation checks.
 - Reject empty reproduction targets as verification evidence, including when a legacy report is reused for planning.
 - Write large CLI reports in batches to avoid holding a second full JSON or JSONL document in memory.
 - Bound transient Python parser allocations on budgeted Linux audits and surface incomplete source analysis in the enclosing project and workspace reports.

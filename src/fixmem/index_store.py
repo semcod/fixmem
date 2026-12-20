@@ -31,7 +31,9 @@ def _schema(db: sqlite3.Connection) -> None:
         "nlink INTEGER, mount_id INTEGER, born INTEGER NOT NULL, retired INTEGER, "
         "UNIQUE(root_id,path,born))"
     )
-    db.execute("CREATE INDEX children ON versions(root_id,parent,kind,path)")
+    # Cover the generation predicate of the entries view during ordered
+    # listings. Existing schema 7 indexes remain valid without a rebuild.
+    db.execute("CREATE INDEX children ON versions(root_id,parent,kind,path,born,retired)")
     db.execute("CREATE INDEX births ON versions(root_id,born)")
     db.execute("CREATE INDEX retired_rows ON versions(root_id,retired) WHERE retired IS NOT NULL")
     # Disqualify the range on born for read planning. Otherwise SQLite

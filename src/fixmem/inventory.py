@@ -6,6 +6,7 @@ import os
 import sqlite3
 import stat
 from contextlib import contextmanager
+from glob import escape
 from itertools import chain
 from pathlib import Path
 from typing import Any, Iterator
@@ -88,7 +89,7 @@ class Inventory:
         except OSError as error:
             raise StaleListing(f"policy unavailable, refresh inventory: {project}") from error
 
-    def children(self, directory: Path, kind: str) -> Iterator[str]:
+    def children(self, directory: Path, kind: str, *, suffixes: tuple[str, ...] = ()) -> Iterator[str]:
         """Iterate direct child names from a completed generation in lexical order."""
         self.check_budget()
         relative = directory.relative_to(self.root).as_posix()
@@ -104,23 +105,33 @@ class Inventory:
             stamp = self.connection.execute(
                 "SELECT value FROM meta WHERE key=?", (f"root-stamp:{self.root}",)
             ).fetchone()[0]
-        try:
-            current = directory_stamp(directory)
-        except OSError as error:
-            raise StaleListing(f"directory unavailable, refresh inventory: {directory}") from error
-        if current != stamp:
-            raise StaleListing(f"directory listing has changed, refresh inventory: {directory}")
+
+        def verify_listing():
+            try:
+                current = directory_stamp(directory)
+            except OSError as error:
+                raise StaleListing(f"directory unavailable, refresh inventory: {directory}") from error
+            if current != stamp:
+                raise StaleListing(f"directory listing has changed, refresh inventory: {directory}")
+
+        # Discovery can discard unrelated files before materializing their
+        # names in Python. Never interpolate caller data into the statement.
+        clause = ""
+        if suffixes:
+            clause = " AND (" + " OR ".join("path GLOB ?" for _ in suffixes) + ")"
+        verify_listing()
         for (path,) in self.connection.execute(
-            "SELECT path FROM entries WHERE root=? AND parent=? AND kind=? ORDER BY path",
-            (str(self.root), parent, kind),
+            "SELECT path FROM entries WHERE root=? AND parent=? AND kind=?" + clause + " ORDER BY path",
+            (str(self.root), parent, kind, *("*" + escape(suffix) for suffix in suffixes)),
         ):
             self.check_budget(boundary=False)
             name = path[len(prefix):]
-            if not path.startswith(prefix) or "/" in name or name in {"", ".", ".."}:
+            if not path.startswith(prefix) or "/" in name or "\0" in name or name in {"", ".", ".."}:
                 raise ValueError("invalid indexed child path")
             yield name
+        verify_listing()
 
-    def walk(self, directory: Path, *, include_special: bool = False
+    def walk(self, directory: Path, *, include_special: bool = False, file_suffixes: tuple[str, ...] = ()
              ) -> Iterator[tuple[Path, list[str], Iterator[str]]]:
         """Allow os.walk-style pruning without materializing a directory of files."""
         stack = [(directory, self.children(directory, "directory"))]
@@ -129,7 +140,7 @@ class Inventory:
             name = next(directories, None)
             if name is None:
                 stack.pop()
-                files = self.children(current, "file")
+                files = self.children(current, "file", suffixes=file_suffixes)
                 if include_special:
                     files = chain(files, self.children(current, "other"), self.children(current, "symlink"))
                 yield current, [], files

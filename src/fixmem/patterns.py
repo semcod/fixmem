@@ -68,14 +68,15 @@ def _listing(directory: Path, inventory: Inventory | None, child: str | None):
         except (FileNotFoundError, NotADirectoryError):
             return
         is_link = fileio.linked(info)
-        yield child, stat.S_ISDIR(info.st_mode) and not is_link, is_link
+        yield child, stat.S_ISDIR(info.st_mode) and not is_link, is_link, None
         return
     if inventory:
         for kind in ("directory", "file", "symlink", "other"):
             for name in inventory.children(directory, kind):
-                yield name, kind == "directory", kind == "symlink"
+                yield name, kind == "directory", kind == "symlink", kind
     else:
-        yield from fileio.directory_entries(directory)
+        for name, folder, linked in fileio.directory_entries(directory):
+            yield name, folder, linked, None
 
 
 def _literal(root: Path, parts: tuple[str, ...]):
@@ -94,6 +95,13 @@ def _literal(root: Path, parts: tuple[str, ...]):
 
 def grouped(root: Path, patterns: list[str], inventory: Inventory | None = None, *, focus: str | None = None):
     """Yield each matching path once, with all matching literal and glob rule numbers."""
+    for path, exists, linked, matched, _ in grouped_with_kind(root, patterns, inventory, focus=focus):
+        yield path, exists, linked, matched
+
+
+def grouped_with_kind(root: Path, patterns: list[str], inventory: Inventory | None = None, *,
+                      focus: str | None = None):
+    """Include the stored kind when a checked inventory listing supplied the match."""
     if focus is not None and (Path(focus).is_absolute() or ".." in Path(focus).parts):
         raise ValueError("focus must stay inside the project")
     if focus == ".":
@@ -115,7 +123,7 @@ def grouped(root: Path, patterns: list[str], inventory: Inventory | None = None,
         # On the way to the requested subtree only one name at each level
         # can matter. Retain ancestor matches and never inspect a sibling.
         child = focus[len(prefix):].split("/", 1)[0] if focus and focus.startswith(prefix) else None
-        for name, folder, linked in _listing(directory, inventory, child):
+        for name, folder, linked, indexed_kind in _listing(directory, inventory, child):
             if name in {".git", ".subactor", ".worktrees", ".fixmem", ".hg", ".svn"}:
                 continue
             matched = set()
@@ -142,14 +150,14 @@ def grouped(root: Path, patterns: list[str], inventory: Inventory | None = None,
                 literal = literals.pop(relative, None)
                 if literal:
                     matched.update(literal[2])
-                yield relative, True, linked, matched
+                yield relative, True, linked, matched, indexed_kind
             if below:
                 yield from visit(directory / name, below, prefix + name + "/")
 
     if active:
         yield from visit(root, active)
     for relative, (exists, linked, matched) in literals.items():
-        yield relative, exists, linked, matched
+        yield relative, exists, linked, matched, None
 
 
 def expand(root: Path, patterns: list[str], inventory: Inventory | None = None):

@@ -1,13 +1,15 @@
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import audit, cachefile, index, open_inventory, patterns
+from fixmem import audit, cachefile, index, open_inventory, patterns, profiles
 
 
 def rule(pattern, kind="any", *, protected=False):
@@ -81,6 +83,84 @@ class StreamingValidationTests(unittest.TestCase):
         check, = live["declarationChecks"]
         self.assertEqual((check["matches"], check["invalidCount"]), (400, 400))
         self.assertEqual(check["invalid"], [f"out/bad-{n:03}" for n in range(64)])
+
+    def test_new_listing_index_covers_visibility_and_old_layout_stays_readable(self):
+        cachefile.write_cache(self.root, [rule("out/*", "file")])
+        report = index.build_index(self.root)
+        with open_inventory(report) as snapshot:
+            baseline = audit.audit_project(self.root, inventory=snapshot)
+            columns = [row[2] for row in snapshot.connection.execute("PRAGMA index_info(children)")]
+            self.assertEqual(columns, ["root_id", "parent", "kind", "path", "born", "retired"])
+        # Reproduce an existing schema 7 installation. Opening it must not
+        # implicitly rebuild a large index outside the caller's budget.
+        with closing(sqlite3.connect(report["database"])) as db:
+            db.execute("DROP INDEX children")
+            db.execute("CREATE INDEX children ON versions(root_id,parent,kind,path)")
+        stopped = index.build_index(self.root, reset=True, max_files=1)
+        self.assertFalse(stopped["complete"])
+        done = index.build_index(self.root, resume=True)
+        with open_inventory(done) as snapshot:
+            actual = audit.audit_project(self.root, inventory=snapshot)
+            self.assertEqual(actual["declarationChecks"], baseline["declarationChecks"])
+            self.assertEqual([row[2] for row in snapshot.connection.execute("PRAGMA index_info(children)")],
+                             ["root_id", "parent", "kind", "path"])
+
+    def test_indexed_wildcards_reuse_kinds_and_preserve_invalid_counts(self):
+        names = {self.root / "out" / f"part-{n}" for n in range(256)}
+        for path in names:
+            path.touch()
+        (self.root / "out/link").symlink_to(self.root / "sub")
+        os.mkfifo(self.root / "out/fifo")
+        cachefile.write_cache(self.root, [rule("out/*", "file"), rule("out/a/*", "directory")])
+        live = audit.audit_project(self.root)
+        stat = os.lstat
+
+        def guarded(path, *args, **kwargs):
+            if not isinstance(path, int) and Path(path) in names:
+                self.fail("indexed validation repeated a per-file lstat")
+            return stat(path, *args, **kwargs)
+
+        with open_inventory(index.build_index(self.root)) as snapshot, patch.object(os, "lstat", guarded):
+            cached = audit.audit_project(self.root, inventory=snapshot)
+        self.assertEqual(live["declarationChecks"], cached["declarationChecks"])
+        self.assertEqual(cached["declarationChecks"][0]["invalid"], ["out/a", "out/b", "out/fifo", "out/link"])
+
+    def test_indexed_types_require_a_stable_parent_until_enumeration_ends(self):
+        directory = self.root / "out"
+        with open_inventory(index.build_index(self.root)) as snapshot:
+            names = snapshot.children(directory, "file")
+            self.assertEqual(next(names), "four")
+            (directory / "two").unlink()
+            (directory / "two").symlink_to(self.root / "sub")
+            with self.assertRaisesRegex(ValueError, "listing has changed"):
+                list(names)
+
+    def test_indexed_discovery_filters_files_only_for_builtin_names(self):
+        names = {".coverage", "a.pyc", "b.pyo", "Ω.egg-info"}
+        for name in names | {"custom-vectors", "records.sqlite", "ordinary.txt"}:
+            (self.root / "out" / name).touch()
+        with open_inventory(index.build_index(self.root)) as snapshot:
+            original = snapshot.children
+            seen = set()
+
+            def observed(directory, kind, **kwargs):
+                for name in original(directory, kind, **kwargs):
+                    if kind == "file" and directory == self.root / "out":
+                        seen.add(name)
+                    yield name
+
+            with patch.object(snapshot, "children", observed):
+                builtins = audit.discover_cache_candidates(self.root, inventory=snapshot)
+            self.assertEqual(seen, names)
+            self.assertEqual(builtins, audit.discover_cache_candidates(self.root))
+            self.assertTrue({"out/" + name for name in names} <= {item["path"] for item in builtins})
+            rules = [profiles.OutputRule("vectors", "1", "out/custom-*", "file", "generated", "example")]
+            custom = audit.discover_cache_candidates(self.root, inventory=snapshot, profile_rules=rules)
+            self.assertEqual(custom, audit.discover_cache_candidates(self.root, profile_rules=rules))
+            self.assertIn("out/custom-vectors", {item["path"] for item in custom})
+            with patch.object(audit.provenance, "producers", return_value={"out/custom-vectors": []}):
+                configured = audit.discover_cache_candidates(self.root, inventory=snapshot)
+            self.assertIn("out/custom-vectors", {item["path"] for item in configured})
 
     def test_retained_descendant_stays_partial_even_with_include_review(self):
         for pattern in ("**/__pycache__/one", "sub/__pycache__/later", "sub/__pycache__/*"):

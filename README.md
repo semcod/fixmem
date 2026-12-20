@@ -365,8 +365,14 @@ Refresh older reports with `index`. A changed built-in policy invalidates
 the report and restarts a pending scan or active watch. Project checks
 compare device, inode, size, mtime and ctime for declarations and
 configuration, including those in nested projects. Additional profile files
-are evaluated on each request. Run `index` again after changes. Timestamp checks on directory
-listings cannot detect all in-place edits inside a measured subtree.
+are evaluated on each request. Indexed audits reuse file kinds for wildcard
+checks and verify the parent directory before and after each listing.
+Built-in file discovery filters names in SQLite when no manifest hints or
+custom profiles require the full list. New databases include generation
+columns in the listing index. Existing schema 7 databases stay readable
+without an implicit rebuild. Run `index` again after changes. Timestamp
+checks on directory listings cannot detect all in-place edits inside a
+measured subtree.
 Classification still reads headers and configuration, and planning still
 checks live safety conditions. Inventory reuse never enables an apply.
 For concurrent readers, use Python's `open_inventory` transaction.

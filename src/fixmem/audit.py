@@ -11,13 +11,14 @@ from typing import Any
 
 from . import accounting, cachefile, compose, correlation, profiles, provenance, safety, storage
 from .fileio import UNCHECKED, checked_path, linked as is_linked, regular_header, walk_live
-from .patterns import grouped, has_literal_parent, matches, related as related_path, suggestion, unrestricted
+from .patterns import grouped_with_kind, has_literal_parent, matches, related as related_path, suggestion, unrestricted
 from .inventory import Inventory
 from .profiles import KNOWN_DIRS as KNOWN_DIRS, KNOWN_FILES as KNOWN_FILES, SPECIAL_PATHS as SPECIAL_PATHS
 
 SCHEMA = "fixmem.cache-audit/v1"
 
 CACHEDIR_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+_FILE_SUFFIXES = (".pyc", ".pyo", ".egg-info")
 
 
 def has_cachedir_tag(directory: Path) -> bool:
@@ -60,7 +61,7 @@ def discover_cache_candidates(root: Path, *, include_hidden: bool = True,
     return _discover(root, include_hidden, inventory, related, profile_rules, focus=focus)
 
 
-def _discovery_tree(root: Path, inventory: Inventory | None, focus: str | None):
+def _discovery_tree(root: Path, inventory: Inventory | None, focus: str | None, file_suffixes: tuple[str, ...]):
     """Offer the path to one target for pruning, then enumerate its subtree."""
     current = root
     if focus is not None:
@@ -83,7 +84,10 @@ def _discovery_tree(root: Path, inventory: Inventory | None, focus: str | None):
             if not descend:
                 return
             current = path
-    yield from inventory.walk(current) if inventory is not None else walk_live(current)
+    if inventory is None:
+        yield from walk_live(current)
+    else:
+        yield from inventory.walk(current, file_suffixes=file_suffixes)
 
 
 def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
@@ -122,7 +126,10 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
             return False
         return True
 
-    tree = _discovery_tree(root, inventory, focus)
+    # Configured outputs can have arbitrary names. The SQL suffix filter
+    # is only a superset of the built-in checks performed below.
+    suffixes = () if hints or profile_rules else (*KNOWN_FILES, *_FILE_SUFFIXES)
+    tree = _discovery_tree(root, inventory, focus, suffixes)
     for current, dirs, files in tree:
         current_path = Path(current)
         parent = current_path.relative_to(root).as_posix()
@@ -145,7 +152,7 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
         dirs[:] = keep
         for name in files:
             relative = prefix + name
-            if (not profile_rules and name not in KNOWN_FILES and not name.endswith((".pyc", ".pyo", ".egg-info"))
+            if (not profile_rules and name not in KNOWN_FILES and not name.endswith(_FILE_SUFFIXES)
                     and relative not in hints):
                 continue
             path = current_path / name
@@ -303,11 +310,13 @@ def _check_matches(root: Path, document: dict[str, Any], inventory: Inventory | 
             directory = directory.rpartition("/")[0]
         return policies, above
 
-    for relative, exists, linked, numbers in grouped(root, patterns, inventory):
-        if inventory is not None:
+    for relative, exists, linked, numbers, stored_kind in grouped_with_kind(root, patterns, inventory):
+        # Inventory.children checks its budget and the directory's identity
+        # around each listing. Only live and literal matches need a new stat.
+        if inventory is not None and stored_kind is None:
             inventory.check_budget(boundary=False)
-        kind = None
-        if exists and not linked:
+        kind = stored_kind if stored_kind in ("directory", "file") else None
+        if stored_kind is None and exists and not linked:
             try:
                 info = os.lstat(root_prefix + relative)
                 if not is_linked(info):
