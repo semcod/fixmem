@@ -111,15 +111,17 @@ class IntegrityTests(unittest.TestCase):
                     self.assertEqual(diagnostics.classify_path(path)["kind"], "special")
                 self.assertFalse(audit.has_cachedir_tag(self.root))
 
-    def test_age_and_unverified_visibility(self):
+    def test_age_and_incomplete_visibility(self):
         path = self.root / "data"
         path.touch()
         day = 86_400_000_000_000
-        for offset in (-1, 10):
-            with patch("time.time_ns", return_value=path.stat().st_mtime_ns + offset * day):
+        for offset in (-1, 10, 30):
+            with patch("time.time_ns", return_value=path.stat().st_mtime_ns + offset * day), \
+                    patch("fixmem.safety.open_paths", return_value=(set(), 1)):
                 result = diagnostics.classify_path(path)
             self.assertEqual(result["age_days"], max(0, offset))
-            self.assertEqual(result["process_visibility"], "unverified")
+            self.assertEqual(result["process_visibility"], "incomplete")
+            self.assertIsNone(result["open_by_process"])
 
     def test_partial_coverage_and_nested_project(self):
         cachefile.write_cache(self.root, [{

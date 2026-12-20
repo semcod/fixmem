@@ -93,6 +93,15 @@ is exceeded. It marks conditional destinations and follows simple changes
 of working directory. Dynamic expressions and unknown directory descriptors
 can still hide writes. Syntax errors and undecodable source mark a report
 incomplete. Analysis never executes the source or reads environment variables.
+Source exclusions appear in `exclusions` with reasons for special files,
+symbolic links and the size limit. `summary` gives exact counts, including
+`parseErrors` and `exclusionCounts`. The two example lists retain at most
+64 items each. The file budget counts excluded source names too.
+
+`classify` shares a process snapshot across the requested paths. A detected
+open file protects itself and its directory. When visibility is incomplete
+and no holder was observed, `open_by_process` is `null`. These results
+remain advisory. Cleanup performs live checks.
 
 The Python analyzer can follow simple path constants imported from
 `settings.py`, `config.py` or `paths.py` at the project root and explicit

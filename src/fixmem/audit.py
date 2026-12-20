@@ -464,7 +464,8 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
         "compose": mounts.report(root),
         "evidenceSummary": related.summary(),
         **({"analysis": {name: analysis[name] for name in
-                         ("complete", "errors", "filesScanned", "stoppedReason", "summary")}} if analyze else {}),
+                         ("complete", "errors", "exclusions", "filesScanned", "stoppedReason", "summary")}}
+           if analyze else {}),
         "declaredPatterns": patterns,
         "declarationChecks": checks,
         "declarationIssues": issues,

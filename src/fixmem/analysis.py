@@ -11,12 +11,14 @@ import stat
 import subprocess
 import sys
 import time
+from bisect import insort
+from collections import Counter
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import audit, literals, profiles, python_writes, safety
 from .budget import BudgetExceeded, ScanBudget
-from .fileio import regular_header, walk_live
+from .fileio import checked_read, linked, regular_header, walk_live
 from .inventory import Inventory
 
 ANALYSIS_SKIP = {
@@ -242,12 +244,29 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
     check = checkpoint if budget is not None or deadline is not None else None
     findings: list[dict[str, Any]] = []
     errors: list[str] = []
+    exclusions: list[tuple[str, str]] = []
+    counts: Counter[str] = Counter()
+    errors_total = parse_errors = examined = 0
     files_scanned = 0
     truncated = False
     stopped_reason: str | None = None
     catalog = {}
     deferred = []
     deferred_bytes = name_bytes = 0
+
+    def failure(message: str, *, parse: bool = False):
+        nonlocal errors_total, parse_errors
+        errors_total += 1
+        parse_errors += int(parse)
+        if len(errors) < 64 or message < errors[-1]:
+            insort(errors, message)
+            del errors[64:]
+
+    def exclude(relative: str, reason: str):
+        counts[reason] += 1
+        if len(exclusions) < 64 or relative < exclusions[-1][0]:
+            insort(exclusions, (relative, reason))
+            del exclusions[64:]
 
     def analyze_source(relative, language, raw, *, settings=None):
         nonlocal truncated, stopped_reason
@@ -274,7 +293,7 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
             stopped_reason = "max-seconds"
             return
         except (SyntaxError, RecursionError, ValueError, OverflowError) as error:
-            errors.append(f"cannot analyze {relative}: {type(error).__name__}")
+            failure(f"cannot analyze {relative}: {type(error).__name__}", parse=True)
             return
         if rows:
             digest = hashlib.sha256(raw).hexdigest()
@@ -285,8 +304,8 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
                 truncated = True
                 stopped_reason = "max-findings"
 
-    tree = (inventory.walk(root) if inventory is not None else
-            walk_live(root, onerror=lambda error: errors.append(str(error))))
+    tree = (inventory.walk(root, include_special=True) if inventory is not None else
+            walk_live(root, include_links=True, onerror=lambda error: failure(str(error))))
     for current, dirs, names in tree:
         if deadline is not None and time.monotonic() >= deadline:
             truncated = True
@@ -304,23 +323,25 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
                         else SOURCE_LANGUAGES.get(entry.suffix.casefold()))
             if language is None or safety.protected_name(name):
                 continue
-            if max_files is not None and files_scanned >= max_files:
+            if max_files is not None and examined >= max_files:
                 truncated = True
                 stopped_reason = "max-files"
                 break
+            examined += 1
+            relative = entry.relative_to(root).as_posix()
             try:
                 info = entry.lstat()
-                if not stat.S_ISREG(info.st_mode) or info.st_size > max_file_bytes:
+                if linked(info) or not stat.S_ISREG(info.st_mode):
+                    exclude(relative, "symlink" if linked(info) else "special-file")
+                    continue
+                if info.st_size > max_file_bytes:
+                    exclude(relative, "max-file-bytes")
                     continue
                 files_scanned += 1
-                raw = regular_header(entry, max_file_bytes + 1)
-                if len(raw) != info.st_size:
-                    errors.append(f"unreadable or changed source: {entry}")
-                    continue
+                raw = checked_read(entry, max_file_bytes + 1, info)
             except OSError as error:
-                errors.append(str(error))
+                failure(f"unreadable or changed source: {relative} ({type(error).__name__})")
                 continue
-            relative = entry.relative_to(root).as_posix()
             if language == "python" and entry.stem in _SETTINGS:
                 if len(catalog) >= 32:
                     truncated = True
@@ -360,7 +381,7 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
         if raw is None:
             raw = regular_header(root / relative, max_file_bytes + 1)
             if hashlib.sha256(raw).digest() != expected:
-                errors.append(f"unreadable or changed source: {relative}")
+                failure(f"unreadable or changed source: {relative}")
                 continue
         analyze_source(relative, "python", raw, settings=dict(_imports(relative, catalog)))
     unique: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -377,8 +398,11 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
         "truncated": truncated,
         "stoppedReason": stopped_reason,
         "errors": errors,
+        "exclusions": [{"path": name, "reason": reason} for name, reason in exclusions],
         "findings": ordered,
         "summary": {
+            "examined": examined, "excluded": sum(counts.values()), "exclusionCounts": dict(sorted(counts.items())),
+            "errors": errors_total, "parseErrors": parse_errors,
             "findings": len(ordered),
             "candidates": len({item["name"] for item in ordered if item["cleanup"] != "never"}),
             "reviewRequired": sum(1 for item in ordered if item["reviewRequired"]),

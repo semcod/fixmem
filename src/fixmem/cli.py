@@ -12,7 +12,7 @@ from typing import Any
 
 from . import (
     __version__, analysis, audit, cachefile, correlation, diagnostics, index, integrations,
-    memory, observe, optimize, profiles, regeneration, repro, selection, storage, xdg,
+    memory, observe, optimize, profiles, regeneration, repro, safety, selection, storage, xdg,
 )
 from .budget import BudgetExceeded, ScanBudget
 from .fileio import checked_path
@@ -310,7 +310,9 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
 def cmd_classify(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
     reports = correlation.read_reports(args.evidence)
     rules = profiles.load_profiles(args.profile_file)
-    results = [diagnostics.classify_path(Path(raw), inventory=inventory, evidence_reports=reports, profile_rules=rules)
+    processes = safety.ProcessSnapshot()
+    results = [diagnostics.classify_path(Path(raw), inventory=inventory, evidence_reports=reports,
+                                         profile_rules=rules, processes=processes)
                for raw in args.paths]
     payload = {"schema": "fixmem.classification-report/v1", "results": results, "read_only": True}
     if args.json:

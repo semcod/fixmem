@@ -26,6 +26,8 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Share observed process use across classification and explanation, including open descendants and incomplete visibility.
+- Count source exclusions and parse errors, and detect an empty file replaced during a read.
 - Check pending directory membership before resuming the index and attach inotify watches through pinned directory descriptors.
 - Reject empty reproduction targets as verification evidence, including when a legacy report is reused for planning.
 - Write large CLI reports in batches to avoid holding a second full JSON or JSONL document in memory.

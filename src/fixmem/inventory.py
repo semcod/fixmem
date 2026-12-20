@@ -6,6 +6,7 @@ import os
 import sqlite3
 import stat
 from contextlib import contextmanager
+from itertools import chain
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -91,7 +92,8 @@ class Inventory:
                 raise ValueError("invalid indexed child path")
             yield name
 
-    def walk(self, directory: Path) -> Iterator[tuple[Path, list[str], Iterator[str]]]:
+    def walk(self, directory: Path, *, include_special: bool = False
+             ) -> Iterator[tuple[Path, list[str], Iterator[str]]]:
         """Allow os.walk-style pruning without materializing a directory of files."""
         stack = [(directory, self.children(directory, "directory"))]
         while stack:
@@ -99,7 +101,10 @@ class Inventory:
             name = next(directories, None)
             if name is None:
                 stack.pop()
-                yield current, [], self.children(current, "file")
+                files = self.children(current, "file")
+                if include_special:
+                    files = chain(files, self.children(current, "other"), self.children(current, "symlink"))
+                yield current, [], files
                 continue
             descend = [name]
             yield current, descend, iter(())

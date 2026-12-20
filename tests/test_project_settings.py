@@ -153,21 +153,16 @@ class ProjectSettingsTests(unittest.TestCase):
 
     def test_change_during_a_deferred_read_invalidates_analysis(self):
         read = analysis.regular_header
-        reads = 0
-
         def read_twice(path, size):
-            nonlocal reads
             if path == self.writer:
-                reads += 1
-                if reads == 2:
-                    return b"open('other', 'wb')"
+                return b"open('other', 'wb')"
             return read(path, size)
 
         self.writer.write_text(self.writer.read_text() + "#" + "x" * 2048)
         with patch.object(analysis, "_MAX_PENDING_BYTES", 1024), \
-                patch.object(analysis, "regular_header", side_effect=read_twice):
+                patch.object(analysis, "regular_header", side_effect=read_twice) as reread:
             report = analysis.analyze_project(self.root)
-        self.assertEqual(reads, 2)
+        reread.assert_called_once()
         self.assertFalse(report["complete"])
         self.assertEqual(report["findings"], [])
         self.assertIn("changed source", report["errors"][0])

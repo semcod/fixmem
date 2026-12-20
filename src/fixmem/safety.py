@@ -10,6 +10,7 @@ import struct
 import subprocess
 import time
 from bisect import bisect_left
+from functools import cached_property
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -473,6 +474,27 @@ def open_paths() -> tuple[set[str], int]:
                 result.add(os.path.realpath(target))
         hidden += int(incomplete)
     return result, hidden
+
+
+class ProcessSnapshot:
+    """Share one visibility check across a diagnostic request, only when needed."""
+
+    @cached_property
+    def observed(self) -> tuple[set[str], int]:
+        return open_paths()
+
+    @cached_property
+    def ordered(self) -> list[str]:
+        return sorted(self.observed[0])
+
+    @property
+    def visibility(self) -> str:
+        return "incomplete" if self.observed[1] else "complete"
+
+    def in_use(self, path: Path) -> bool | None:
+        if _covered(str(path), self.ordered):
+            return True
+        return None if self.observed[1] else False
 
 
 def is_tool_cache(path: Path, disposition: str) -> bool:

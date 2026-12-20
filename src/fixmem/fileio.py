@@ -87,6 +87,20 @@ def open_regular(path: Path, *, dir_fd=None):
         yield stream
 
 
+def checked_read(path: Path, size: int, expected: os.stat_result) -> bytes:
+    """Keep an open failure distinct from a genuinely empty source."""
+    with open_regular(path) as stream:
+        before = os.fstat(stream.fileno())
+        if not os.path.samestat(expected, before) or expected.st_ctime_ns != before.st_ctime_ns:
+            raise OSError(f"file changed before reading: {path}")
+        data = stream.read(size)
+        after = os.fstat(stream.fileno())
+        if (len(data) != min(before.st_size, size) or before.st_size != after.st_size
+                or before.st_ctime_ns != after.st_ctime_ns or before.st_mtime_ns != after.st_mtime_ns):
+            raise OSError(f"file changed during read: {path}")
+        return data
+
+
 def regular_header(path: Path, size: int) -> bytes:
     """Read only regular files, including when a link or FIFO replaces a file."""
     try:
@@ -149,7 +163,7 @@ def directory_entries(directory: Path) -> Generator[tuple[str, bool, bool], None
                 yield entry.name, stat.S_ISDIR(info.st_mode) and not is_link, is_link
 
 
-def walk_live(root: Path, *, onerror: Callable[[OSError], None] | None = None
+def walk_live(root: Path, *, onerror: Callable[[OSError], None] | None = None, include_links: bool = False
               ) -> Iterator[tuple[Path, list[str], list[str]]]:
     """Offer one prunable subdirectory or at most 512 file names at a time."""
     stack = [(root, directory_entries(root))]
@@ -171,9 +185,9 @@ def walk_live(root: Path, *, onerror: Callable[[OSError], None] | None = None
                     files = []
                 continue
             name, folder, is_link = item
-            if is_link:
+            if is_link and not include_links:
                 continue
-            if not folder:
+            if is_link or not folder:
                 files.append(name)
                 if len(files) == 512:
                     yield current, [], files

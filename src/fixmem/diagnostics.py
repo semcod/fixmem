@@ -12,7 +12,7 @@ from . import (
     accounting, audit, cachefile, compose, correlation, patterns, profiles, provenance, safety, storage,
     storage_rules, xdg,
 )
-from .fileio import checked_path, linked
+from .fileio import checked_path, checked_read, linked
 from .inventory import Inventory
 
 PROJECT_MARKERS = (
@@ -49,7 +49,8 @@ def find_project_root(path: Path, *, boundary: Path | None = None) -> Path:
 
 def classify_path(path: Path, *, inventory: Inventory | None = None,
                   evidence_reports: correlation.Reports = (),
-                  profile_rules: profiles.Rules = ()) -> dict[str, Any]:
+                  profile_rules: profiles.Rules = (),
+                  processes: safety.ProcessSnapshot | None = None) -> dict[str, Any]:
     path = Path(path).absolute()
     try:
         if any(linked(part.lstat()) for part in reversed(path.parents)):
@@ -59,16 +60,19 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
         info = os.lstat(path)
     except OSError as error:
         return {"schema": "fixmem.classification/v1", "path": str(path), "exists": False,
+                "cleanup": "never", "automatic_delete": False,
                 "classification": "unknown", "regenerable": False, "reason": str(error)}
     if linked(info):
         return {"schema": "fixmem.classification/v1", "path": str(path), "exists": True,
                 "kind": "symlink", "classification": "protected", "regenerable": False,
+                "cleanup": "never", "automatic_delete": False,
                 "reason": "Symlink target is never classified by link name"}
     if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
         return {"schema": "fixmem.classification/v1", "path": str(path), "exists": True,
                 "kind": "special", "classification": "protected", "regenerable": False,
+                "cleanup": "never", "automatic_delete": False,
                 "reason": "Special files are never sampled"}
-    path = path.resolve()
+    path = Path(os.path.normpath(path))
     xdg_info = xdg.classify_path(path)
     if xdg_info and xdg_info["xdgKind"] != "cache":
         return {
@@ -98,6 +102,8 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
     known = profiles.identify(relative if relative != "." else path.name, node_kind,
                               tagged=node_kind == "directory" and audit.has_cachedir_tag(path))
     source = known.get("source", "profile") if known else None
+    processes = processes or safety.ProcessSnapshot()
+    in_use = processes.in_use(path)
     if node_kind == "directory":
         if known:
             result = {
@@ -122,7 +128,8 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
             result = {"kind": "directory", **xdg_info}
         result.update({"schema": "fixmem.classification/v1", "path": str(path), "exists": True})
         result.update(provenance.describe(path, hints, state, source, outputs))
-        result.update(automatic_delete=False, evidenceSummary=related.summary())
+        result.update(automatic_delete=False, evidenceSummary=related.summary(),
+                      open_by_process=in_use, process_visibility=processes.visibility)
         if result["regenerationVerified"]:
             result.update(regenerable=True, reviewRequired=True,
                           reason="Current contents match a supplied isolated reproduction report")
@@ -133,19 +140,29 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
         if state in {"tracked", "unverified"} or result["category"] == "evidence":
             result.update(classification="protected", regenerable=False, cleanup="never", reviewRequired=True,
                           reason="Git status or evidence retention requires protection")
+        if in_use:
+            result.update(classification="protected", regenerable=False, cleanup="never", reviewRequired=True,
+                          reason="open-by-process")
+        elif in_use is None:
+            result["reviewRequired"] = True
         usage = inventory.measure(path) if inventory is not None else None
         if usage is not None:
             result["inventoryGeneration"] = inventory.generation
         result.update(usage if usage is not None else storage.measure_path(path))
         return result
-    header = audit.regular_header(path, 32)
+    try:
+        header = checked_read(path, 32, info)
+    except OSError as error:
+        return {"schema": "fixmem.classification/v1", "path": str(path), "exists": None,
+                "classification": "protected", "regenerable": False, "automatic_delete": False,
+                "cleanup": "never", "reason": f"unreadable or changed file: {error}"}
     kind = storage_rules.file_kind(path, header)
     age_days = max(0.0, (time.time_ns() - info.st_mtime_ns) / 86_400_000_000_000)
     allocated = getattr(info, "st_blocks", 0) * 512
     row = {
         "path": str(path), "kind": kind, "allocated_bytes": allocated,
-        "link_count": info.st_nlink, "process_visibility": "unverified",
-        "open_pids": [], "active_swap": False, "sparse": hasattr(info, "st_blocks") and allocated < info.st_size,
+        "link_count": info.st_nlink, "process_visibility": processes.visibility,
+        "open_by_process": in_use, "active_swap": False, "sparse": hasattr(info, "st_blocks") and allocated < info.st_size,
         "age_days": age_days,
     }
     decision = storage_rules.decide_file(row)
@@ -165,7 +182,7 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
         **evidence,
         "classification": decision["decision"],
         "rule_id": decision["rule_id"],
-        "process_visibility": row["process_visibility"], "age_days": age_days,
+        "process_visibility": row["process_visibility"], "open_by_process": in_use, "age_days": age_days,
         "regenerable": decision["decision"] != "protected" and (
             evidence["regenerationVerified"] or decision["rule_id"] in {"CACHE_REVIEW", "GENERATED_OUTPUT"}),
         "cleanup": "never", "reviewRequired": True,
@@ -178,7 +195,8 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
 
 
 def _explain_rules(root: Path, relative: str, document: dict[str, Any] | None, inventory: Inventory | None,
-                   blocked: list[str], *, regular: bool) -> tuple[list[dict[str, Any]], str, str]:
+                   blocked: list[str], *, regular: bool,
+                   processes: safety.ProcessSnapshot) -> tuple[list[dict[str, Any]], str, str]:
     """Keep actual target hits and policy decisions, never a project-sized match list."""
     if document is None:
         return [], "none", "unverified"
@@ -192,8 +210,8 @@ def _explain_rules(root: Path, relative: str, document: dict[str, Any] | None, i
     visibility = "unverified"
     checks = None
     if regular and relative != "." and any(patterns.matches(name, relative) for name in names):
-        opened, hidden = safety.open_paths()
-        visibility = "incomplete" if hidden else "complete"
+        opened, hidden = processes.observed
+        visibility = processes.visibility
         if hidden:
             blocked.append("open-files-unverified")
         checks = storage.CandidateChecks(root, opened)
@@ -226,8 +244,9 @@ def explain_path(path: Path, *, inventory: Inventory | None = None,
                  evidence_reports: correlation.Reports = (),
                  profile_rules: profiles.Rules = ()) -> dict[str, Any]:
     target = Path(path).absolute()
+    processes = safety.ProcessSnapshot()
     classification = classify_path(target, inventory=inventory, evidence_reports=evidence_reports,
-                                   profile_rules=profile_rules)
+                                   profile_rules=profile_rules, processes=processes)
     if classification.get("reason") == "symlink-ancestor":
         return {"schema": "fixmem.path-explanation/v1", "path": str(target),
                 "projectRoot": None, "relativePath": None, "cacheFile": None, "declared": False,
@@ -252,7 +271,15 @@ def explain_path(path: Path, *, inventory: Inventory | None = None,
     validation = cachefile.validate_path(root)
     document = cachefile.load_cache(root) if validation["passed"] else None
     blocked: list[str] = []
-    matching, coverage, visibility = _explain_rules(root, relative, document, inventory, blocked, regular=regular)
+    matching, coverage, visibility = _explain_rules(
+        root, relative, document, inventory, blocked, regular=regular, processes=processes
+    )
+    if "open_by_process" in classification:
+        visibility = processes.visibility
+        if classification["open_by_process"]:
+            blocked.append("open-by-process")
+        if visibility != "complete":
+            blocked.append("open-files-unverified")
     discovered = []
     if is_link:
         blocked.append("symlink")
