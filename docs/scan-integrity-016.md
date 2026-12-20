@@ -217,3 +217,25 @@ under it. Analysis reported the directory and file as two evidence records,
 both requiring review, with zero cleanup candidates. An explicit isolated
 reproduction of the directory matched the original bytes. This check used
 separate API calls. The analyzer never starts a reproduction command.
+
+## Versioned inventory (schema 7)
+
+Schema 7 replaces the full staging copy from schema 6. The read-only
+`entries` view resolves each root at its published generation. Unchanged
+entries retain their row IDs and update times. New versions and retirements
+are checkpointed before an atomic publication transaction. A crash during
+publication leaves the old view intact and `--resume` retries publication.
+Collection of retired rows runs after publication in batches of 2048.
+A long directory listing, migration or abandonment of a large partial
+generation can still exceed cooperative limits.
+
+Upgrades import old inventory rows with their relative parent names. A
+legacy pending stack is discarded, because it cannot identify versioned
+rows. A new complete traversal is required. Do not mix different versions
+of fixmem on the same database. Read-only reports pin a SQLite transaction
+and a generation. Reopen them using a fresh completed scan.
+
+Tests cover concurrent readers, read errors, a reset abandoned in favor
+of an ordinary scan, root-specific checkpoints in a shared database,
+directory removal and type changes, dot and bracket names, and a crash
+between staging and publication.

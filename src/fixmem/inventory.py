@@ -10,7 +10,7 @@ from typing import Any, Iterator
 
 from .budget import BudgetExceeded, ScanBudget
 
-SCHEMA_VERSION = "6"
+SCHEMA_VERSION = "7"
 
 
 class StaleListing(ValueError):
@@ -143,8 +143,6 @@ def open_inventory(report: dict[str, Any], *, budget: ScanBudget | None = None) 
         db.execute("BEGIN")
         if db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() != (SCHEMA_VERSION,):
             raise ValueError("inventory schema requires a new scan")
-        if db.execute("SELECT 1 FROM entries WHERE root=? AND parent IS NULL LIMIT 1", (str(root),)).fetchone():
-            raise ValueError("incomplete directory listings")
         values = dict(db.execute("SELECT key,value FROM meta WHERE key IN (?,?)",
                                  (f"generation:{root}", f"complete:{root}")))
         if any(values.get(f"{name}:{root}") != str(generation) for name in ("generation", "complete")):

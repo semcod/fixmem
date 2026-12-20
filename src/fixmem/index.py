@@ -13,10 +13,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from . import observe
+from . import index_store, observe
 from .budget import ScanBudget
 from .fileio import pinned_directory
-from .inventory import SCHEMA_VERSION, directory_stamp
+from .inventory import directory_stamp
 
 DEFAULT_MAX_FILES = observe.DEFAULT_MAX_FILES
 INDEX_RELATIVE_PATH = Path(".fixmem") / "index.sqlite3"
@@ -73,64 +73,11 @@ def _connect(path: Path) -> sqlite3.Connection:
             stream.write("*\n")
     connection = sqlite3.connect(str(path), timeout=30)
     try:
-        connection.execute("PRAGMA trusted_schema=OFF")
-        _initialize(connection)
+        index_store.initialize(connection)
         return connection
     except BaseException:
         connection.close()
         raise
-
-
-def _initialize(connection: sqlite3.Connection) -> None:
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA synchronous=NORMAL")
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-    )
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS entries ("
-        "root TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL, "
-        "size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, dev INTEGER NOT NULL, "
-        "ino INTEGER NOT NULL, updated_at REAL NOT NULL, generation INTEGER NOT NULL DEFAULT 0, "
-        "PRIMARY KEY (root, path))"
-    )
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS pending ("
-        "id INTEGER PRIMARY KEY, root TEXT NOT NULL, path TEXT NOT NULL)"
-    )
-    connection.execute("CREATE INDEX IF NOT EXISTS pending_root ON pending(root, id)")
-    connection.execute("BEGIN IMMEDIATE")
-    if "stamp" not in {row[1] for row in connection.execute("PRAGMA table_info(pending)")}:
-        connection.execute("ALTER TABLE pending ADD COLUMN stamp TEXT")
-    if "error" not in {row[1] for row in connection.execute("PRAGMA table_info(pending)")}:
-        connection.execute("ALTER TABLE pending ADD COLUMN error TEXT")
-        # In-place checkpoints from older versions lack staged rows.
-        connection.execute("DELETE FROM pending")
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(entries)")}
-    if "generation" not in columns:
-        connection.execute(
-            "ALTER TABLE entries ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
-        )
-    if "parent" not in columns:
-        connection.execute("ALTER TABLE entries ADD COLUMN parent TEXT")
-        # A partial v4 scan cannot provide complete directory listings.
-        connection.execute("DELETE FROM pending")
-    connection.execute("CREATE INDEX IF NOT EXISTS children ON entries(root,parent,kind,path)")
-    metadata = ("blocks", "ctime_ns", "nlink", "mount_id")
-    if not set(metadata).issubset(columns):
-        for name in metadata:
-            if name not in columns:
-                connection.execute(f"ALTER TABLE entries ADD COLUMN {name} INTEGER")
-        # A pre-v4 queue cannot attest metadata for already visited directories.
-        connection.execute("DELETE FROM pending")
-    connection.execute("CREATE TABLE IF NOT EXISTS staged AS SELECT * FROM entries WHERE 0")
-    connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS staged_paths ON staged(root,path)")
-    connection.execute(
-        "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value!=excluded.value",
-        (SCHEMA_VERSION,),
-    )
-    connection.commit()
 
 
 def _next_generation(connection: sqlite3.Connection, root: str) -> int:
@@ -168,8 +115,8 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
     if stamp is not None and stamp != initial:
         raise OSError(f"directory changed before resume: {current}")
     stopped = None
-    added = changed = reused = 0
-    now = time.time()
+    listing = index_store.Directory(connection, str(root), relative, generation, reset,
+                                    stamp is not None, time.time())
     mount_id = next((mounts[str(folder)] for folder in (current, *current.parents)
                      if str(folder) in mounts), None)
     with os.scandir(current) as iterator:
@@ -182,9 +129,8 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
             if stopped and stopped != "max-files":
                 break
             # scandir order is not stable. Never skip by ordinal on resume.
-            if stamp is not None and connection.execute(
-                "SELECT 1 FROM staged WHERE root=? AND path=? AND generation=?", (*key, generation)
-            ).fetchone():
+            old = listing.lookup(path)
+            if listing.visited(old):
                 stopped = None
                 continue
             if stopped:
@@ -204,25 +150,11 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
                 connection.execute("INSERT INTO pending(root,path) VALUES (?,?)", key)
             signature = (kind, info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino,
                          info.st_blocks, info.st_ctime_ns, info.st_nlink, mounts.get(entry.path, mount_id))
-            old = None if reset else connection.execute(
-                "SELECT kind,size,mtime_ns,dev,ino,blocks,ctime_ns,nlink,mount_id,updated_at "
-                "FROM entries WHERE root=? AND path=?", key
-            ).fetchone()
-            if old is not None and old[:-1] == signature:
-                reused += 1
-                updated = old[-1]
-            else:
-                added += int(old is None)
-                changed += int(old is not None)
-                updated = now
-            connection.execute(
-                "INSERT INTO staged "
-                "(root,path,kind,size,mtime_ns,dev,ino,blocks,ctime_ns,nlink,mount_id,updated_at,generation,parent) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (*key, *signature, updated, generation, relative)
-            )
+            listing.record(path, old, signature)
     if directory_stamp(current) != initial:
         raise OSError(f"directory changed during scan: {current}")
-    return added, changed, reused, stopped, initial
+    listing.finish(stopped is not None)
+    return listing.added, listing.changed, listing.reused, stopped, initial
 
 
 def build_index(root: Path, *, db_path: Path | None = None, max_files: int | None = DEFAULT_MAX_FILES,
@@ -259,13 +191,18 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
         # FIFO keeps an interrupted parent ahead of its newly queued children.
         pending_sql = "SELECT id,path,stamp FROM pending WHERE root=? ORDER BY id LIMIT 1"
         first = connection.execute(pending_sql, key).fetchone() if resume else None
-        resumed = first is not None
+        ready_key = f"ready:{root}"
+        ready = bool(resume and first is None and connection.execute(
+            "SELECT 1 FROM meta r JOIN meta g ON r.value=g.value WHERE r.key=? AND g.key=?",
+            (ready_key, f"generation:{root}"),
+        ).fetchone())
+        resumed = first is not None or ready
         restarted = False
         reset_key = f"reset:{root}"
         stamp_key = f"root-stamp:{root}"
         root_stamp = directory_stamp(root)
         report_only = False
-        if resume and resume_report and first is None:
+        if resume and resume_report and not resumed:
             marker = connection.execute(
                 "SELECT value FROM meta WHERE key=?", (f"audit-pending:{root}",)
             ).fetchone()
@@ -293,13 +230,12 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
                     restarted = True
             resumed = not restarted
         if not resumed:
-            report_only = False
-            connection.execute("DELETE FROM meta WHERE key=?", (f"audit-pending:{root}",))
+            report_only = ready = False
+            connection.execute("DELETE FROM meta WHERE key IN (?,?)", (ready_key, f"audit-pending:{root}"))
             generation = _next_generation(connection, str(root))
             connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (stamp_key, root_stamp))
             connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (reset_key, str(int(reset))))
-            connection.execute("DELETE FROM staged WHERE root=?", key)
-            connection.execute("DELETE FROM pending WHERE root=?", key)
+            index_store.restart(connection, str(root))
             connection.execute("INSERT INTO pending(root,path) VALUES (?, '')", key)
         added = changed = reused = removed = scanned = 0
         stopped_reason = None
@@ -347,22 +283,30 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
         truncated = stopped_reason is not None and stopped_reason != "unreadable"
         complete = not pending and not errors and not truncated
         if complete and not report_only:
-            # Publish only after every directory has succeeded. Readers see
-            # either the previous snapshot or the entire new generation.
-            if not reset:
-                removed = connection.execute(
-                    "SELECT count(*) FROM entries e WHERE root=? AND NOT EXISTS "
-                    "(SELECT 1 FROM staged s WHERE s.root=e.root AND s.path=e.path)", key
-                ).fetchone()[0]
-            connection.execute("DELETE FROM entries WHERE root=?", key)
-            connection.execute("INSERT INTO entries SELECT * FROM staged WHERE root=?", key)
-            connection.execute("DELETE FROM staged WHERE root=?", key)
-            connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)",
-                               (f"complete:{root}", str(generation)))
-        total = connection.execute("SELECT COUNT(*) FROM entries WHERE root=?", key).fetchone()[0]
+            if not ready:
+                connection.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (ready_key, str(generation)))
+                connection.commit()
+                connection.execute("BEGIN IMMEDIATE")
+            stopped_reason = budget.stop(report=True)
+            if stopped_reason:
+                complete, truncated = False, True
+            else:
+                index_store.publish(connection, str(root), generation)
+                connection.execute("DELETE FROM meta WHERE key=?", (ready_key,))
+        total, working, retired = connection.execute(
+            "SELECT total,working,removed FROM roots WHERE root=?", key
+        ).fetchone()
         if not complete and not total:
-            total = connection.execute("SELECT COUNT(*) FROM staged WHERE root=?", key).fetchone()[0]
+            total = working
+        if complete and not reset and not report_only:
+            removed = retired
         connection.commit()
+        # A retired row remains invisible even when collection is deferred.
+        # Never charge an unbounded cleanup transaction to publication.
+        if complete and not report_only:
+            while index_store.collect(connection, str(root), generation) == 2048:
+                if budget.stop(report=True):
+                    break
     budget.reserve_wal = False
     return {
         "schema": "fixmem.index/v1",

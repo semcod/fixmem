@@ -38,3 +38,10 @@ Use only trusted temporary test commands. Track other requests in TODO.md.
 
 FM-206 classification follow-up. Extract literal write destinations and
 simple Python path expressions. Keep unfamiliar paths as evidence only.
+
+December audit continuation against 617e311. Reduce inventory writes while
+preserving complete generations and bounded checkpoint recovery. Measure
+cold, warm and observed incremental scans against the PLF-002 goals. Reuse
+the inventory for workspace accounting (PLF-006) and correlate source,
+observation and reproduction evidence without authorizing removal. Keep
+the other Planfile requests separate, including release and housekeeping.
