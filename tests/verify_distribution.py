@@ -174,10 +174,11 @@ def workflow(binary, folder, version):
     subprocess.run(["git", "init", "-q"], cwd=root, env=environment, check=True)
     (root / "pyproject.toml").write_text('[project]\nname = "sample"\n')
     (root / "source.txt").write_text("data")
-    (root / "settings.py").write_text("INDEX_DIR = 'runtime/custom-index'\n")
+    (root / "settings.py").write_text("from pathlib import Path\nRUNTIME = Path('runtime')\n")
     (root / "build.py").write_text(
         "from pathlib import Path\n"
-        "from settings import INDEX_DIR\n"
+        "from settings import RUNTIME\n"
+        "INDEX_DIR = RUNTIME / 'custom-index'\n"
         "Path('.pytest_cache').mkdir(exist_ok=True)\n"
         "Path('.pytest_cache/state').write_bytes(Path('source.txt').read_bytes() * 2097152)\n"
         "Path(INDEX_DIR).mkdir(parents=True, exist_ok=True)\n"
@@ -264,7 +265,7 @@ def workflow(binary, folder, version):
     require(stale_plan["passed"] is False and "regeneration inputs changed" in stale_plan["error"],
             "stale measured selection accepted")
     (root / "source.txt").write_text("data")
-    (root / "settings.py").write_text("INDEX_DIR = 'elsewhere'\n")
+    (root / "settings.py").write_text("from pathlib import Path\nRUNTIME = Path('elsewhere')\n")
     changed = report("classify", root / "runtime/custom-index", *evidence)["results"][0]
     require(not any(item.get("source") == "static-analysis" for item in changed["evidence"]),
             "changed settings left stale static evidence")

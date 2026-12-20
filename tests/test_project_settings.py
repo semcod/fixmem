@@ -68,6 +68,41 @@ class ProjectSettingsTests(unittest.TestCase):
             self.assertEqual(stale.ignored["stale-source"], 1)
             file.write_bytes(original)
 
+    def test_explicit_path_expressions_do_not_require_a_known_constant_suffix(self):
+        self.settings.write_text(
+            "from pathlib import Path as P\n"
+            "import os\n"
+            "RUNTIME = P('runtime') / 'indexes'\n"
+            "ENGINE = P(os.getenv('ENGINE_OUTPUT', '.custom-engine'))\n"
+            "PRODUCTS = ENGINE.joinpath('generated')\n"
+            "OPAQUE = 'unrelated-value'\n"
+            "CREDENTIALS = P('private-value')\n"
+            "API_TOKEN = P('another-private-value')\n"
+            "UNSUPPORTED = unknown.Path('unverified')\n"
+        )
+        self.writer.write_text(
+            "import settings as cfg\n"
+            "from settings import RUNTIME\n"
+            "(RUNTIME / 'custom-vectors').mkdir()\n"
+            "cfg.PRODUCTS.mkdir()\n"
+            "open(cfg.OPAQUE, 'wb')\n"
+            "cfg.CREDENTIALS.touch()\n"
+            "cfg.API_TOKEN.touch()\n"
+            "cfg.UNSUPPORTED.mkdir()\n"
+        )
+        with patch.dict(os.environ, ENGINE_OUTPUT="not-read"):
+            live = analysis.analyze_project(self.root)
+            with open_inventory(index.build_index(self.root)) as inventory:
+                indexed = analysis.analyze_project(self.root, inventory=inventory)
+        self.assertEqual(live, indexed)
+        found = {row["path"]: row for row in live["findings"]}
+        self.assertEqual(set(found), {"runtime/indexes/custom-vectors", ".custom-engine/generated"})
+        self.assertTrue(found[".custom-engine/generated"]["evidence"]["usesEnvironmentDefault"])
+        for row in found.values():
+            self.assertEqual(list(row["evidence"]["settings"]), ["settings.py"])
+            self.assertEqual(row["cleanup"], "never")
+            self.assertTrue(row["reviewRequired"])
+
     def test_relative_import_and_unrelated_settings_in_another_package(self):
         self.writer.write_text("import settings as cfg\nopen(cfg.INDEX_DIR / 'data', 'wb')\n")
         package = self.root / "pkg"

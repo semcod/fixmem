@@ -146,8 +146,11 @@ remain advisory. Cleanup performs live checks.
 The Python analyzer can follow simple path constants imported from
 `settings.py`, `config.py` or `paths.py` at the project root and explicit
 relative imports from a sibling module. For example, a script can import
-`INDEX_DIR` and write `Path(INDEX_DIR) / "vectors"`. Only small declarative
-modules in the scan qualify. Imported destinations always require review.
+`INDEX_DIR` and write `Path(INDEX_DIR) / "vectors"`. An uppercase name
+like `RUNTIME = Path("runtime") / "indexes"` also qualifies when the
+expression explicitly builds a path. Plain strings still require a path
+name such as `INDEX_DIR`. Only small declarative modules in the scan
+qualify. Imported destinations always require review.
 Reusing their evidence checks the digests of the writer and each contributing
 module. Imports from other packages, runtime configuration and chained project
 imports remain unresolved.

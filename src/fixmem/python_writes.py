@@ -211,11 +211,25 @@ def _origins(expr: ast.AST, bindings: Bindings) -> frozenset[str]:
     return frozenset(sources)
 
 
+def _explicit_path(node: ast.AST | None, paths: set[str]) -> bool:
+    """Follow a path constructor or a prior path through literal joins."""
+    while True:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            node = node.left
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath":
+            node = node.func.value
+        elif isinstance(node, ast.Call):
+            return _qualified(node.func) in {"pathlib.Path", "pathlib.PurePath", "os.path.join"}
+        else:
+            return isinstance(node, ast.Name) and node.id in paths
+
+
 def path_constants(text: str) -> dict[str, tuple[str, bool]]:
     """Only take single-assignment path names from small declarative modules."""
     tree = ast.parse(text)
     _resolve_imports(tree)
     bound: dict[str, Value] = {}
+    paths: set[str] = set()
     seen = set()
     for node in tree.body:
         if isinstance(node, ast.Import) and all(alias.name in {"pathlib", "os", "os.path"} for alias in node.names):
@@ -235,12 +249,19 @@ def path_constants(text: str) -> dict[str, tuple[str, bool]]:
             return {}
         name = target.id
         seen.add(name)
-        if (not re.fullmatch(r"(?:[A-Z0-9]+_)*(?:DIR|ROOT|PATH|CACHE|FOLDER|FILE|OUT|OUTPUT|DEST|INDEX)", name)
-                or set(name.split("_")) & {"SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "KEY"}):
+        if (not re.fullmatch(r"[A-Z][A-Z0-9_]*", name) or set(name.split("_")) & {
+                "SECRET", "SECRETS", "TOKEN", "TOKENS", "PASSWORD", "PASSWORDS",
+                "CREDENTIAL", "CREDENTIALS", "KEY", "KEYS", "APIKEY"}):
+            continue
+        explicit = _explicit_path(node.value, paths)
+        if not explicit and name.rsplit("_", 1)[-1] not in {
+                "DIR", "ROOT", "PATH", "CACHE", "FOLDER", "FILE", "OUT", "OUTPUT", "DEST", "INDEX"}:
             continue
         value = _literal(node.value, bound)
         if value and len(value) <= 512 and len(bound) < 16:
             bound[name] = value, _origins(node.value, bound)
+            if explicit:
+                paths.add(name)
     return {name: (value, ENV in origins) for name, (value, origins) in bound.items()}
 
 
