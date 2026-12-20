@@ -324,6 +324,20 @@ Other candidates and older reports without input fingerprints use labelled
 heuristic costs. Refresh measurements after toolchain or environment changes.
 Offline timing excludes downloads. Reports are unsigned.
 
+Use `optimize --require-offline-repro --repro-report FILE` to restrict the
+selection to current single-output measurements. Repeat `--repro-report`
+for more paths. Without a matching report, strict mode leaves the path out
+and counts it in `excludedUnverified`. A successful isolated rebuild used
+zero network download bytes in that run. Heuristic rows report unknown
+download cost as `null`. The planner never probes the network.
+
+Paths containing measured inputs, scripts or manifests stay out of the
+selection and appear in `retainedRegenerationInputs`. Measured rows bind
+the current tool, input file names and digests, and the reproduced output.
+The plan omits command arguments and captured output. Plan review checks
+these dependencies again without executing the producer. Regenerate older
+measured plans without these checks before applying them.
+
 The default strategy is min-regeneration-cost. Use largest-first to prioritize
 space. --include-manual includes reviewed manual entries. --image-root and
 --allow-unverified-open-files have the same meaning as in clean. The command

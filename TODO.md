@@ -43,8 +43,10 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
       single-path reproduction reports with a labelled heuristic fallback.
 - [x] Explain differences for every output and revalidate multi-output
       builds as a group when evidence is reused.
-- [ ] Add OS-level isolation for untrusted builds and account for downloads,
-      network availability, missing dependencies and toolchain changes.
+- [x] Support verified offline selections. Protect measured inputs and
+      invalidate reviewed plans when inputs, tools or output contents change.
+- [ ] Independently assess isolation for untrusted builds and account for
+      network-dependent recovery, download costs and transitive dependencies.
 - [x] Bind execution to exactly the approved optimizer selection under
       project locks. Recheck all selected entries before the first removal.
 - [ ] Evaluate optional LiteLLM interpretation for ambiguous evidence only.

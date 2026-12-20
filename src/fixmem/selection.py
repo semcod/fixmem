@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
-from . import mounts, optimize, safety, storage
+from . import mounts, optimize, regeneration, safety, storage
 
 PLAN_BYTES = 8 << 20
 Record = dict[str, Any]
@@ -24,6 +24,8 @@ def _group(root: Path, report: Record, expected: str | None, scope: Record) -> d
         raise ValueError("optimization root or safety options changed")
     if report.get("targetAchieved") is not True or report.get("achievable") is not True:
         raise ValueError("optimization cannot achieve its target")
+    if type(report.get("requireOfflineRepro", False)) is not bool:
+        raise ValueError("invalid offline regeneration policy")
     selected = report.get("selected")
     if (not isinstance(selected, list) or type(report.get("selectedCount")) is not int
             or report["selectedCount"] != len(selected)):
@@ -44,6 +46,8 @@ def _group(root: Path, report: Record, expected: str | None, scope: Record) -> d
             raise ValueError("optimization operation outside the current project scope")
         if project / path in seen:
             raise ValueError("duplicate optimization operation")
+        if report.get("requireOfflineRepro") and row.get("regenerationCostSource") != "measured":
+            raise ValueError("offline regeneration required for every selected path")
         seen.add(project / path)
         grouped.setdefault(project, []).append(row)
         total += row["reclaimBytes"]
@@ -63,6 +67,7 @@ def _validate(root: Path, grouped: dict[Path, list[Record]], report: Record,
     processes = safety.open_paths()
     git = safety.GitIndex()
     plans = {}
+    selected_paths = {project / row["path"] for project, rows in grouped.items() for row in rows}
     for project, selected in grouped.items():
         plan = storage.cleanup_plan(project, include_manual=include_manual, image_roots=image_roots,
                                     allow_hidden_processes=allow_hidden_processes,
@@ -83,6 +88,7 @@ def _validate(root: Path, grouped: dict[Path, list[Record]], report: Record,
                     or item["observation"]["dev"] != filesystem["device"]
                     or mounts.identity(project / item["path"], table) != filesystem["mountId"]):
                 raise ValueError(f"selected operation changed: {requested['absolutePath']}")
+            regeneration.check_selection(project, requested, selected_paths)
             checked.append(item)
         plans[project] = dict(plan, candidates=checked, planId=report["planId"])
     return plans

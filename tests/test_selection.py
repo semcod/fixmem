@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import cachefile, cli, index, open_inventory, optimize, safety, selection, storage
+from fixmem import cachefile, cli, index, inputs, open_inventory, optimize, repro, safety, selection, storage
 
 
 class SelectionTests(unittest.TestCase):
@@ -53,6 +53,104 @@ class SelectionTests(unittest.TestCase):
     def apply(self, report, **kwargs):
         return selection.reviewed_cleanup(self.root, report, apply=True, confirmed=True,
                                            expected_plan_id=report["planId"], **kwargs)
+
+    def measured(self, source="input.txt"):
+        self.project()
+        (self.root / source).write_text("disposable")
+        (self.root / "build.py").write_text(
+            "from pathlib import Path\n"
+            "p = Path('.pytest_cache')\n"
+            "p.mkdir()\n"
+            f"(p / 'state').write_bytes(Path({source!r}).read_bytes())\n"
+            "print('private console message')\n"
+        )
+        sample = repro.run_repro(self.root, [".pytest_cache"], [sys.executable, "build.py", "private-argument"],
+                                 input_paths=[source])
+        self.assertTrue(sample["passed"], sample["stderr"])
+        return sample
+
+    def test_measured_selection_binds_live_inputs_without_retaining_argv_or_output(self):
+        sample = self.measured()
+        plan = self.plan(repro_reports=[sample, sample])
+        selected = plan["selected"][0]
+        self.assertEqual(selected["regenerationSamples"], 2)
+        self.assertEqual(len(selected["regenerationEvidence"]["requirements"]), 1)
+        self.assertNotIn("private-argument", json.dumps(plan))
+        self.assertNotIn("private console message", json.dumps(plan))
+        with patch.object(repro, "run_repro", side_effect=AssertionError), \
+                patch.object(storage, "_apply_locked_plan", side_effect=AssertionError):
+            self.assertTrue(selection.reviewed_cleanup(self.root, plan)["passed"])
+            with patch.object(inputs, "_tool", return_value={"kind": "system", "inode": 0}):
+                with self.assertRaisesRegex(ValueError, "regeneration inputs changed"):
+                    selection.reviewed_cleanup(self.root, plan)
+            for name in ("input.txt", "build.py", "requirements.txt"):
+                with self.subTest(name=name):
+                    path = self.root / name
+                    backup = path.read_bytes() if path.exists() else None
+                    path.write_text("changed")
+                    with self.assertRaisesRegex(ValueError, "regeneration inputs changed"):
+                        self.apply(plan)
+                    if backup is not None:
+                        path.write_bytes(backup)
+        self.assertEqual((self.root / ".pytest_cache/state").read_text(), "disposable")
+
+    def test_incomplete_or_inconsistent_measurement_fails_even_with_a_new_digest(self):
+        plan = self.plan(repro_reports=[self.measured()])
+        evidence = plan["selected"][0]["regenerationEvidence"]
+        guard = evidence["requirements"][0]
+        for modified in (None, {}, dict(evidence, contentSha256="0" * 64), dict(evidence, requirements=[]),
+                         dict(evidence, requirements=[dict(guard, script="../other")]),
+                         dict(evidence, requirements=[dict(guard, declared=[None])]),
+                         dict(evidence, requirements=[dict(guard, files=[])])):
+            with self.subTest(modified=modified):
+                changed = copy.deepcopy(plan)
+                changed["selected"][0]["regenerationEvidence"] = modified
+                changed["planId"] = optimize.plan_id(changed)
+                with self.assertRaisesRegex(ValueError, "regeneration"):
+                    selection.reviewed_cleanup(self.root, changed)
+
+    def test_a_rebuild_input_inside_another_candidate_is_retained(self):
+        sample = self.measured("__pycache__/state")
+        both = optimize.optimize(self.root, target_free_bytes=10**9)
+        target = sum(row["reclaimBytes"] for row in both["selected"])
+        safe = optimize.optimize(self.root, target_free_bytes=target, repro_reports=[sample])
+        self.assertFalse(safe["achievable"])
+        self.assertEqual(safe["retainedRegenerationInputs"], [str(self.root / "__pycache__")])
+        self.assertEqual([row["path"] for row in safe["selected"]], [".pytest_cache"])
+        forged = optimize.optimize(self.root, target_free_bytes=target)
+        forged["selected"] = [safe["selected"][0] if row["path"] == ".pytest_cache" else row
+                              for row in forged["selected"]]
+        forged["planId"] = optimize.plan_id(forged)
+        with self.assertRaisesRegex(ValueError, "required regeneration input"):
+            selection.reviewed_cleanup(self.root, forged)
+        self.assertTrue(selection.reviewed_cleanup(self.root, self.plan(repro_reports=[sample]))["passed"])
+
+    def test_strict_offline_cli_excludes_missing_or_stale_proofs(self):
+        sample = self.measured()
+        path = self.top / "measurement.json"
+        path.write_text(json.dumps(sample))
+        flags = ["optimize", self.root, "--target-free", "1", "--require-offline-repro"]
+        missing = json.loads(self.invoke(*flags, status=1))
+        self.assertEqual(missing["selectedCount"], 0)
+        self.assertEqual(missing["excludedUnverified"], 2)
+        self.assertFalse(missing["targetAchieved"])
+        reviewed = self.invoke(*flags, "--repro-report", path)
+        self.assertTrue(reviewed["requireOfflineRepro"])
+        self.assertEqual(reviewed["excludedUnverified"], 1)
+        self.assertEqual([row["path"] for row in reviewed["selected"]], [".pytest_cache"])
+        self.assertEqual(reviewed["selected"][0]["regenerationDownloadBytes"], 0)
+        self.assertTrue(selection.reviewed_cleanup(self.root, reviewed)["passed"])
+        (self.root / "input.txt").write_text("changed")
+        stale = json.loads(self.invoke(*flags, "--repro-report", path, status=1))
+        self.assertEqual(stale["selected"], [])
+        self.assertEqual(stale["excludedUnverified"], 2)
+        conventional = self.plan(repro_reports=[sample])
+        self.assertTrue(conventional["achievable"])
+        self.assertIsNone(conventional["selected"][0]["regenerationDownloadBytes"])
+        conventional["requireOfflineRepro"] = True
+        conventional["planId"] = optimize.plan_id(conventional)
+        with self.assertRaisesRegex(ValueError, "offline regeneration required"):
+            self.apply(conventional)
 
     def test_cli_preview_then_exact_apply_never_reoptimizes(self):
         self.project()

@@ -347,6 +347,7 @@ def cmd_optimize(args: argparse.Namespace, *, inventory: Inventory | None = None
     report = optimize.optimize(
         Path(args.path), target_free_bytes=target, strategy=args.strategy, inventory=inventory,
         repro_reports=[regeneration.read_report(path) for path in args.repro_report],
+        require_offline_repro=args.require_offline_repro,
         include_manual=args.include_manual, max_depth=args.depth,
         allow_hidden_processes=args.allow_hidden_processes, image_roots=args.image_root,
     )
@@ -781,6 +782,8 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     optimize_cmd.add_argument("path", nargs="?", default=".")
     optimize_cmd.add_argument("--repro-report", action="append", type=Path, default=[], metavar="FILE",
                               help="Use a matching single-path repro JSON timing (repeatable)")
+    optimize_cmd.add_argument("--require-offline-repro", action="store_true",
+                              help="Select only paths with current single-output offline reproduction evidence")
     optimize_cmd.add_argument("--target-free", required=True, help="Target free space, e.g. 30GiB")
     optimize_cmd.add_argument("--strategy", choices=["min-regeneration-cost", "largest-first"],
                               default="min-regeneration-cost")

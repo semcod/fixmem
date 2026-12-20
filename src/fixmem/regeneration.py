@@ -15,6 +15,7 @@ from . import inputs, mounts
 from .fileio import open_regular, pinned_directory
 
 REPORT_LIMIT = 1024 * 1024
+MAX_REPORTS = 16
 
 
 @dataclass
@@ -205,10 +206,12 @@ def project_fingerprint(root: Path, relative: str, *, check_budget=None,
 def apply_timings(candidates: list[dict[str, Any]], reports: Iterable[dict[str, Any]],
                   warnings: list[str]) -> None:
     """Update costs only after live cleanup checks have admitted each candidate."""
-    samples: dict[tuple[str, str], list[tuple[str, float]]] = {}
+    samples: dict[tuple[str, str], list[tuple[str, float, dict[str, Any]]]] = {}
     admitted = {(item["projectRoot"], item["path"]) for item in candidates}
     rejected = 0
-    for report in reports:
+    for number, report in enumerate(reports, 1):
+        if number > MAX_REPORTS:
+            raise ValueError(f"at most {MAX_REPORTS} reproduction reports are supported")
         measurement = sample(report)
         if measurement is None:
             rejected += 1
@@ -217,9 +220,10 @@ def apply_timings(candidates: list[dict[str, Any]], reports: Iterable[dict[str, 
         if (root, path) not in admitted or not inputs.current(Path(root), report):
             rejected += 1
             continue
-        samples.setdefault((root, path), []).append((digest, elapsed))
+        samples.setdefault((root, path), []).append((digest, elapsed, inputs.plan_guard(report)))
     for item in candidates:
-        item["regenerationCostSource"] = "heuristic"
+        item.update(regenerationCostSource="heuristic", regenerationNetwork="unverified",
+                    regenerationDownloadBytes=None)
         timings = samples.pop((item["projectRoot"], item["path"]), [])
         if not timings:
             continue
@@ -228,13 +232,56 @@ def apply_timings(candidates: list[dict[str, Any]], reports: Iterable[dict[str, 
         except (OSError, ValueError, RecursionError):
             rejected += len(timings)
             continue
-        verified = [seconds for digest, seconds in timings if digest == current]
+        verified = []
+        guards = []
+        for digest, seconds, guard in timings:
+            if digest == current:
+                verified.append(seconds)
+                if guard not in guards:
+                    guards.append(guard)
         rejected += len(timings) - len(verified)
         if verified:
+            guards.sort(key=lambda guard: (guard["identitySha256"], guard["program"]))
             item.update(regenerationCostSource="measured", regenerationSamples=len(verified),
                         regenerationCostSeconds=median(verified),
-                        regenerationNetwork="isolated", regenerationInputsMatched=True,
+                        regenerationEvidence={"contentSha256": current, "requirements": guards},
+                        regenerationNetwork="isolated", regenerationDownloadBytes=0, regenerationInputsMatched=True,
                         regenerationReason="Median offline command time for matching inputs and reproduced content")
     rejected += sum(map(len, samples.values()))
     if rejected:
         warnings.append(f"Ignored {rejected} unverified, stale or inapplicable repro report(s)")
+
+
+def required_paths(item: dict[str, Any]) -> set[Path]:
+    """Include enclosing directories so a selected tree cannot consume an input."""
+    project = Path(item["projectRoot"])
+    protected = set()
+    for requirement in item.get("regenerationEvidence", {}).get("requirements", []):
+        for name in requirement["files"]:
+            path = Path(name)
+            protected.update(project / part for part in (path, *path.parents) if part.parts)
+    return protected
+
+
+def check_selection(project: Path, item: dict[str, Any], selected: set[Path]) -> None:
+    """Evidence can invalidate a reviewed operation. It can never make a path eligible."""
+    proof = item.get("regenerationEvidence")
+    if item.get("regenerationCostSource") == "heuristic" and proof is None:
+        return
+    guards = proof.get("requirements") if isinstance(proof, dict) else None
+    if (item.get("regenerationCostSource") != "measured" or not isinstance(guards, list)
+            or not guards or not _digest_string(proof.get("contentSha256"))
+            or item.get("regenerationNetwork") != "isolated" or item.get("regenerationInputsMatched") is not True
+            or type(item.get("regenerationSamples")) is not int
+            or not len(guards) <= item["regenerationSamples"] <= MAX_REPORTS):
+        raise ValueError("invalid or missing measured regeneration evidence")
+    if not all(inputs.guard_current(project, item["path"], guard) for guard in guards):
+        raise ValueError(f"regeneration inputs changed: {project / item['path']}")
+    if required_paths(item) & selected:
+        raise ValueError("selection contains a required regeneration input")
+    try:
+        fresh = project_fingerprint(project, item["path"]) == proof["contentSha256"]
+    except (OSError, ValueError, RecursionError):
+        fresh = False
+    if not fresh:
+        raise ValueError(f"regeneration output changed: {project / item['path']}")

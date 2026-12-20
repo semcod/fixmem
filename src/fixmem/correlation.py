@@ -18,7 +18,7 @@ from .fileio import pinned_directory
 Report = dict[str, Any]
 Reports = Sequence[Report]
 SCHEMAS = ("fixmem.analysis/v1", "fixmem.observe/v1", "fixmem.reproduce/v1")
-MAX_REPORTS = 16
+MAX_REPORTS = regeneration.MAX_REPORTS
 MAX_OUTPUTS = 4096
 MAX_SOURCE = 512_000
 WRITES = frozenset({

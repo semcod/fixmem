@@ -186,12 +186,13 @@ def workflow(binary, folder, version):
         # A concurrent change in free space may make this target a no-op or unreachable.
         target = shutil.disk_usage(root).free + 4 * 1024**2
         plan = report("optimize", root, "--target-free", target, "--dry-run", *options,
-                      "--repro-report", repro_file, *shared, expected=(0, 1))
+                      "--require-offline-repro", "--repro-report", repro_file, *shared, expected=(0, 1))
         require(plan["complete"] and plan["measuredCandidates"] == 1, f"unmeasured candidate {plan}")
         if plan["achievable"] and plan["selectedCount"] == 1:
             break
     require(plan["achievable"] and plan["selectedCount"] == 1, "cannot obtain a nonempty preview")
-    preview = report("clean", root, "--optimization-plan", save("plan", plan), *options, "--dry-run")
+    plan_path = save("plan", plan)
+    preview = report("clean", root, "--optimization-plan", plan_path, *options, "--dry-run")
     require(preview["passed"] and preview["planned"] == [str(root / ".pytest_cache")]
             and preview["dry_run"] and preview["removed"] == 0, "unsafe preview")
     require((root / ".pytest_cache/state").stat().st_size == 8 << 20, "original output changed")
@@ -199,6 +200,9 @@ def workflow(binary, folder, version):
     (root / "source.txt").write_text("changed")
     stale = report("classify", root / ".pytest_cache", "--evidence", repro_file)["results"][0]
     require(not stale["regenerationVerified"], "stale producer input accepted")
+    stale_plan = report("clean", root, "--optimization-plan", plan_path, *options, "--dry-run", expected=(1,))
+    require(stale_plan["passed"] is False and "regeneration inputs changed" in stale_plan["error"],
+            "stale measured selection accepted")
     return checked
 
 

@@ -118,20 +118,27 @@ def _signature(parent: int, relative: str, remaining: int, check_budget, *, exec
 def describe(parent: int, command: Sequence[str], declared: Sequence[str], targets: Sequence[str],
              *, executable: str | None = None, check_budget=None) -> dict[str, Any]:
     """Describe only selected files. Do not copy arguments, environment values or file contents."""
-    if len(declared) > MAX_DECLARED:
-        raise ValueError(f"at most {MAX_DECLARED} reproduction inputs are supported")
     if not command or not all(isinstance(part, str) and "\x00" not in part for part in command):
         raise ValueError("expected a command with string arguments")
     tool = executable if executable is not None else command[0]
+    script = _script(command)
+    if _tool(tool)["kind"] == "project" and (tool != command[0] or not script):
+        raise ValueError("project executable does not match the recorded command")
+    details = _requirements(parent, tool, declared, targets, script, check_budget)
+    invocation = json.dumps([tool, list(command)], separators=(",", ":")).encode("ascii")
+    return {"schema": "fixmem.reproduction-inputs/v1", **details, "network": "isolated",
+            "invocationSha256": hashlib.sha256(invocation).hexdigest()}
+
+
+def _requirements(parent, tool, declared, targets, script, check_budget=None):
+    if len(declared) > MAX_DECLARED:
+        raise ValueError(f"at most {MAX_DECLARED} reproduction inputs are supported")
     identity = _tool(tool)
     inputs = {_relative(value) for value in declared}
     names = {path: "manifest" for path in MANIFESTS}
     names.update(dict.fromkeys(inputs, "declared-source"))
-    script = _script(command)
-    if identity["kind"] == "project" and (tool != command[0] or not script):
-        raise ValueError("project executable does not match the recorded command")
-    if script:
-        names[script] = "script"
+    if script is not None:
+        names[_relative(script)] = "script"
     output = []
     remaining = INPUT_LIMIT
     for name, role in sorted(names.items()):
@@ -148,10 +155,39 @@ def describe(parent: int, command: Sequence[str], declared: Sequence[str], targe
             raise ValueError(f"missing reproduction input: {name}") from None
         remaining -= size
         output.append({"path": name, "role": role, "sha256": digest, "bytes": size})
-    invocation = json.dumps([tool, list(command)], separators=(",", ":")).encode("ascii")
-    return {"schema": "fixmem.reproduction-inputs/v1", "declared": sorted(inputs),
-            "files": output, "network": "isolated", "tool": identity,
-            "invocationSha256": hashlib.sha256(invocation).hexdigest()}
+    return {"declared": sorted(inputs), "files": output, "tool": identity}
+
+
+def _guard(tool: str, details: dict[str, Any]) -> dict[str, Any]:
+    source = {key: details[key] for key in ("declared", "files", "tool")}
+    serialized = json.dumps(source, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return {"program": tool, "declared": list(source["declared"]),
+            "script": next((row["path"] for row in source["files"] if row["role"] == "script"), None),
+            "files": [row["path"] for row in source["files"]],
+            "identitySha256": hashlib.sha256(serialized).hexdigest()}
+
+
+def plan_guard(report: dict[str, Any]) -> dict[str, Any]:
+    """Bind the plan to verified files and tool identity without saving argv or captured output."""
+    return _guard(report["executable"], report["inputs"])
+
+
+def guard_current(root: Path, target: str, guard: dict[str, Any]) -> bool:
+    if (not isinstance(guard, dict) or not isinstance(guard.get("program"), str)
+            or not isinstance(guard.get("declared"), list)):
+        return False
+    try:
+        tool, script = guard["program"], guard.get("script")
+        with pinned_directory(root) as project:
+            details = _requirements(project, tool, guard["declared"], [target], script)
+        if details["tool"]["kind"] == "project":
+            if script is None or _script([tool]) != script:
+                return False
+        elif details["tool"]["kind"] != "system":
+            return False
+        return _guard(tool, details) == guard
+    except (OSError, ValueError):
+        return False
 
 
 def current(root: Path, report: dict[str, Any], *, check_budget=None) -> bool:

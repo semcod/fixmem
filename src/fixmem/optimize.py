@@ -196,7 +196,7 @@ def select_candidates(candidates: Iterable[dict[str, Any]], needed_bytes: int,
 def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regeneration-cost",
              include_manual: bool = False, max_depth: int = 4, allow_hidden_processes: bool = False,
              image_roots: Sequence[Path] = (), inventory: Inventory | None = None,
-             repro_reports: Iterable[dict[str, Any]] = ()) -> dict[str, Any]:
+             repro_reports: Iterable[dict[str, Any]] = (), require_offline_repro: bool = False) -> dict[str, Any]:
     root = Path(root).resolve()
     if not root.exists():
         raise ValueError(f"not found: {root}")
@@ -230,7 +230,25 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
         warnings.append(f"Excluded {len(candidates) - len(eligible)} candidates on other mounts")
     candidates = eligible
     regeneration.apply_timings(candidates, repro_reports, warnings)
-    selected, achievable = select_candidates(candidates, needed, strategy=strategy)
+    required = set()
+    for item in candidates:
+        if item["regenerationCostSource"] == "measured":
+            required.update(regeneration.required_paths(item))
+    retained = []
+    unverified = 0
+    available = []
+    for item in candidates:
+        if required and Path(item["absolutePath"]) in required:
+            retained.append(item["absolutePath"])
+        elif require_offline_repro and item["regenerationCostSource"] != "measured":
+            unverified += 1
+        else:
+            available.append(item)
+    if retained:
+        warnings.append(f"Retained {len(retained)} candidate(s) needed by verified regeneration")
+    if unverified:
+        warnings.append(f"Excluded {unverified} candidate(s) without verified offline regeneration")
+    selected, achievable = select_candidates(available, needed, strategy=strategy)
     selected_bytes = sum(int(item["reclaimBytes"]) for item in selected)
     selected_cost = sum(item["regenerationCostSeconds"] for item in selected)
     resulting_free = current_free + selected_bytes
@@ -248,6 +266,9 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
         "selectedCount": len(selected),
         "selectedReclaimBytes": selected_bytes,
         "measuredCandidates": sum(item["regenerationCostSource"] == "measured" for item in candidates),
+        "requireOfflineRepro": require_offline_repro,
+        "excludedUnverified": unverified,
+        "retainedRegenerationInputs": retained,
         "estimatedRegenerationSeconds": selected_cost,
         "estimatedRegenerationMinutes": round(selected_cost / 60.0, 1),
         "resultingFreeBytes": resulting_free,
