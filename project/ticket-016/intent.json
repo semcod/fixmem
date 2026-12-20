@@ -2,7 +2,7 @@
   "ticket": "ticket-016",
   "status": "IN_PROGRESS",
   "workstream": "application",
-  "scope": "Scan integrity, classification, discovery, allocator, FM-012 regeneration evidence, FM-101 to FM-107 and FM-305 safety, FM-206 write evidence and roadmap",
+  "scope": "Scan integrity, classification, discovery, allocator, FM-012 regeneration evidence, FM-101 to FM-107 and FM-305 safety, FM-206 write evidence, reviewed optimization selection integrity and roadmap",
   "allowedPaths": [
     "src/fixmem/**",
     "tests/**",

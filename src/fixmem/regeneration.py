@@ -99,15 +99,15 @@ def _object(pairs):
     return value
 
 
-def read_json_report(path: Path) -> dict[str, Any]:
+def read_json_report(path: Path, *, limit: int = REPORT_LIMIT) -> dict[str, Any]:
     path = Path(path).absolute()
     try:
         with pinned_directory(path.parent) as parent, open_regular(Path(path.name), dir_fd=parent) as stream:
-            raw = stream.read(REPORT_LIMIT + 1)
+            raw = stream.read(limit + 1)
     except OSError as error:
-        raise ValueError(f"expected a nonempty regular report up to 1 MiB: {path}") from error
-    if not raw or len(raw) > REPORT_LIMIT:
-        raise ValueError(f"expected a nonempty regular report up to 1 MiB: {path}")
+        raise ValueError(f"expected a nonempty regular report up to {limit // (1 << 20)} MiB: {path}") from error
+    if not raw or len(raw) > limit:
+        raise ValueError(f"expected a nonempty regular report up to {limit // (1 << 20)} MiB: {path}")
     try:
         report = json.loads(raw, object_pairs_hook=_object)
     except (ValueError, RecursionError) as error:

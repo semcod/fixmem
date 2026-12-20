@@ -12,7 +12,7 @@ from typing import Any
 
 from . import (
     __version__, analysis, audit, cachefile, correlation, diagnostics, index, integrations,
-    memory, observe, optimize, profiles, regeneration, repro, storage, xdg,
+    memory, observe, optimize, profiles, regeneration, repro, selection, storage, xdg,
 )
 from .budget import BudgetExceeded, ScanBudget
 from .inventory import Inventory, StaleListing, open_inventory, open_snapshot
@@ -343,8 +343,9 @@ def cmd_optimize(args: argparse.Namespace, *, inventory: Inventory | None = None
                   f"{item['regenerationReason']})")
         for warning in report["warnings"]:
             print(f"warning: {warning}")
+        print(f"planId: {report['planId']}")
         print("dry-run only: nothing was deleted")
-    return 0 if report["targetAchieved"] else 1
+    return 0 if report["targetAchieved"] and report["complete"] else 1
 
 
 def _observe_tokens(args: argparse.Namespace) -> tuple[Path, list[str], bool, int, float | None, float | None, float | None]:
@@ -615,6 +616,18 @@ def cmd_scan(args: argparse.Namespace, *, inventory: Inventory | None = None) ->
 
 
 def cmd_clean(args: argparse.Namespace) -> int:
+    if args.optimization_plan is not None:
+        if args.apply and (not args.yes or not args.expect_plan):
+            print("refusing optimization --apply without --yes and --expect-plan PLAN_ID")
+            return 2
+        report = regeneration.read_json_report(args.optimization_plan, limit=selection.PLAN_BYTES)
+        result = selection.reviewed_cleanup(
+            Path(args.path), report, apply=args.apply, confirmed=args.yes, expected_plan_id=args.expect_plan,
+            max_depth=args.depth, include_manual=args.include_manual, image_roots=args.image_root,
+            allow_hidden_processes=args.allow_hidden_processes, allow_unreceipted=args.allow_unreceipted,
+        )
+        _emit(result, as_json=args.json)
+        return 0 if result["passed"] else 1
     root = Path(args.path).resolve()
     workspace = root.is_dir() and not _is_project_root(root)
     options: dict[str, Any] = {
@@ -779,6 +792,8 @@ def build_parser() -> argparse.ArgumentParser:
     clean.add_argument("--yes", action="store_true")
     clean.add_argument("--include-manual", action="store_true",
                        help="Also select entries declared with cleanup=manual; review the dry run first")
+    clean.add_argument("--optimization-plan", type=Path, metavar="FILE",
+                       help="Check only this optimization selection. Apply also needs --yes and --expect-plan")
     clean.add_argument("--expect-plan", metavar="PLAN_ID",
                        help="Require the current planId to match this dry-run plan before applying")
     clean.add_argument("--allow-unverified-open-files", dest="allow_hidden_processes",

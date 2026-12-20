@@ -55,3 +55,10 @@ report across existing read-only commands. Bind a report to the database,
 project root and completed generation. Never supply cached safety decisions
 to apply. Record the second million-file accounting run and cross-version
 test outcomes in the validation report.
+
+Continue the December request to bind a reviewed optimizer selection to
+the existing clean workflow. Keep optimize read-only. Validate the plan
+digest, original scope, project membership, live device, declaration and
+per-target observations before the first removal. Never widen the reviewed
+set. Require operator confirmation and preserve the receipt path. Exercise
+apply only in disposable test projects. No workspace cleanup or publication.

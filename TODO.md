@@ -43,7 +43,8 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
       single-path reproduction reports with a labelled heuristic fallback.
 - [ ] Add OS-level isolation for untrusted builds and account for downloads,
       network availability, missing dependencies and toolchain changes.
-- [ ] Bind execution to exactly the approved optimizer selection.
+- [x] Bind execution to exactly the approved optimizer selection under
+      project locks. Recheck all selected entries before the first removal.
 - [ ] Evaluate optional LiteLLM interpretation for ambiguous evidence only.
 
 ### Integration

@@ -264,6 +264,32 @@ space. --include-manual includes reviewed manual entries. --image-root and
 --allow-unverified-open-files have the same meaning as in clean. The command
 exits nonzero when the free-space target is unreachable.
 
+### Apply a reviewed selection
+
+Save the optimizer's JSON outside the project. Inspect `selected`, the policy
+options and `planId`. Preview the saved selection with the existing clean command.
+
+```sh
+fixmem optimize ./project --target-free 30GiB --json > selection.json
+fixmem clean ./project --optimization-plan selection.json --dry-run --json
+```
+
+Only after reviewing the operations, supply the independently recorded ID.
+
+```sh
+fixmem clean ./project --optimization-plan selection.json --expect-plan "$REVIEWED_PLAN_ID" --apply --yes
+```
+
+Repeat the same `--depth`, `--image-root`, `--include-manual` and
+`--allow-unverified-open-files` settings. The plan must be a complete,
+achievable report up to 8 MiB. Its ID binds the full JSON object except
+the ID itself. It is an integrity check. Keep the approved ID separate from
+the unsigned file. Fresh cleanup checks for all selected projects must pass
+under their locks before removal begins. New candidates stay out of scope.
+Free space can change after planning. Execution never recalculates the
+selection or substitutes other files. The receipts record the reviewed ID
+and actual operations. A later I/O failure can leave partial results.
+
 
 `fixmem xdg --json` resolves `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME` and `XDG_CONFIG_HOME` (with spec defaults) and lists cache entries as reviewable generated data; XDG state, data and config paths are reported as durable/protected and cleanup blocks them with `xdg-durable`. `fixmem discover PATH --recursive` lists project roots without requiring `.cache`; add `--include-nested` to include projects inside a monorepo or repository. Directories containing a valid `CACHEDIR.TAG` signature are reported as `source: cachedir-tag` cache candidates, require review before `.cache` is written, and are classified as `generated` / `cleanup: manual`. CLI commands recognize projects without `.cache` from standard repository manifests, while a directory that only groups nested projects is treated as a workspace. `--depth` counts the root as depth 0 and is exact.
 

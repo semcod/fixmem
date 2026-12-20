@@ -8,6 +8,7 @@
 - Read-only `audit --analyze` and repeatable `--evidence` on audit, classify and explain correlate source, observation and reproduction reports with current files
 - `fixmem repro PATH --remove REL -- COMMAND...` requires unprivileged Linux Bubblewrap isolation and compares all output contents
 - Reproduction evidence tracks local scripts, manifests, lockfiles and repeatable `--input` sources. Changes invalidate measured costs and reproduction claims.
+- `clean --optimization-plan` previews an exact saved selection. Applying it requires a separately reviewed plan ID, explicit confirmation and a fresh eligibility check for every selected project.
 - Read-only `fixmem integrations --json` report for sibling tools and capability boundaries; E2E CLI workflow tests
 - Stable Python API metadata (`API_VERSION`, `api_info()`) plus expanded `fixmem` exports; global `--jsonl` emits compact one-object-per-line JSON
 - `fixmem index` and `fixmem observe` accept `--max-seconds`/`--max-memory-mb` budgets and report `stoppedReason`; `fixmem bench PATH --json` measures cold/warm index scans and cleans up its temporary DB

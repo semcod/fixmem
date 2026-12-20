@@ -35,7 +35,6 @@ def parse_size(value: str) -> int:
 
 def estimate_regeneration_cost(path: str, reason: str, disposition: str, cleanup: str) -> dict[str, Any]:
     lowered = path.casefold()
-    text = f"{path} {reason}".casefold()
     if "__pycache__" in lowered or lowered.endswith((".pyc", ".pyo")):
         return {"regenerationClass": "bytecode", "regenerationCostSeconds": 2,
                 "regenerationReason": "Re-import Python modules"}
@@ -73,14 +72,30 @@ def estimate_regeneration_cost(path: str, reason: str, disposition: str, cleanup
             "regenerationReason": "Conservative estimate for an unknown producer"}
 
 
-def _candidates(root: Path, *, max_depth: int, include_manual: bool, allow_hidden_processes: bool = False,
-                image_roots: Sequence[Path] = (), inventory: Inventory | None = None) -> tuple[list[dict[str, Any]], list[str]]:
-    root = Path(root).resolve()
+def projects_for(root: Path, max_depth: int, inventory: Inventory | None = None) -> list[Path]:
     if (root / ".cache").is_file() and not (root / ".cache").is_symlink():
-        projects = [root]
-    else:
-        projects = storage.discover_projects(root, max_depth=max_depth, require_cache=True,
-                                             include_nested=True, inventory=inventory)
+        return [root]
+    return storage.discover_projects(root, max_depth=max_depth, require_cache=True,
+                                     include_nested=True, inventory=inventory)
+
+
+def plan_id(report: dict[str, Any]) -> str:
+    """Bind the entire reviewed JSON payload, including selection and safety options."""
+    return storage._plan_hash({key: value for key, value in report.items() if key != "planId"})
+
+
+def scope(root: Path, max_depth: int, include_manual: bool,
+          allow_hidden_processes: bool, image_roots: Sequence[Path]) -> dict[str, Any]:
+    return {"root": str(root), "rootInode": root.stat().st_ino,
+            "includeManual": include_manual, "allowUnverifiedOpenFiles": allow_hidden_processes,
+            "maxDepth": max_depth, "imageRoots": sorted({str(Path(item).resolve()) for item in image_roots})}
+
+
+def _candidates(root: Path, *, max_depth: int, include_manual: bool, allow_hidden_processes: bool = False,
+                image_roots: Sequence[Path] = (), inventory: Inventory | None = None,
+                errors: list[str] | None = None) -> tuple[list[dict[str, Any]], list[str]]:
+    root = Path(root).resolve()
+    projects = projects_for(root, max_depth, inventory)
     candidates: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
     options = {"inventory": inventory} if inventory is not None else {}
@@ -91,6 +106,8 @@ def _candidates(root: Path, *, max_depth: int, include_manual: bool, allow_hidde
                                     allow_hidden_processes=allow_hidden_processes, **options)
         if not plan.get("passed"):
             warnings.append(f"{project}: {plan.get('error', 'cleanup plan failed')}")
+            if errors is not None:
+                errors.append(warnings[-1])
             continue
         for warning in plan.get("warnings", []):
             if warning not in warnings:
@@ -182,9 +199,10 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
         raise ValueError(f"not found: {root}")
     current_free = shutil.disk_usage(root).free
     needed = max(0, int(target_free_bytes) - current_free)
+    errors: list[str] = []
     candidates, warnings = _candidates(
         root, max_depth=max_depth, include_manual=include_manual,
-        allow_hidden_processes=allow_hidden_processes, image_roots=image_roots, inventory=inventory)
+        allow_hidden_processes=allow_hidden_processes, image_roots=image_roots, inventory=inventory, errors=errors)
     table = mounts.snapshot()
     target_device = root.stat().st_dev
     target_mount = mounts.identity(root, table)
@@ -213,9 +231,10 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
     selected_bytes = sum(int(item["reclaimBytes"]) for item in selected)
     selected_cost = sum(item["regenerationCostSeconds"] for item in selected)
     resulting_free = current_free + selected_bytes
-    return {
+    report = {
         "schema": "fixmem.optimize-plan/v1",
-        "root": str(root),
+        **scope(root, max_depth, include_manual, allow_hidden_processes, image_roots),
+        "complete": not errors,
         "strategy": strategy,
         "targetFilesystem": {"device": target_device, "mountId": target_mount},
         "otherFilesystems": list(excluded.values()),
@@ -232,8 +251,9 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
         "targetAchieved": resulting_free >= int(target_free_bytes),
         "achievable": achievable,
         "candidatesConsidered": len(candidates),
-        "includeManual": include_manual,
         "warnings": warnings,
         "dryRun": True,
         "readOnly": True,
     }
+    report["planId"] = plan_id(report)
+    return report
