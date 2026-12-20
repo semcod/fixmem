@@ -501,6 +501,7 @@ def _repro_tokens(args: argparse.Namespace):
     as_json = args.json
     sandbox_root = args.sandbox_root
     keep_sandbox = args.keep_sandbox
+    require_cgroup = args.require_cgroup
     timeout = args.timeout
     removals = list(args.remove or [])
     sources = list(args.input or [])
@@ -512,6 +513,8 @@ def _repro_tokens(args: argparse.Namespace):
             as_json = True
         elif token == "--keep-sandbox":
             keep_sandbox = True
+        elif token == "--require-cgroup":
+            require_cgroup = True
         elif token in {"--sandbox-root", "--remove", "--input", "--timeout"}:
             if index + 1 >= len(options):
                 raise ValueError(f"{token} requires a value")
@@ -540,15 +543,15 @@ def _repro_tokens(args: argparse.Namespace):
         else:
             raise ValueError(f"unexpected repro argument: {token}")
         index += 1
-    return Path(path_value), removals, command, as_json, sandbox_root, timeout, keep_sandbox, sources
+    return Path(path_value), removals, command, as_json, sandbox_root, timeout, keep_sandbox, sources, require_cgroup
 
 
 def cmd_repro(args: argparse.Namespace) -> int:
-    path, removals, command, as_json, sandbox_root, timeout, keep_sandbox, sources = _repro_tokens(args)
+    path, removals, command, as_json, sandbox_root, timeout, keep_sandbox, sources, require_cgroup = _repro_tokens(args)
     report = repro.run_repro(
         path, removals, command,
         sandbox_root=Path(sandbox_root) if sandbox_root else None,
-        timeout=timeout, keep_sandbox=keep_sandbox, input_paths=sources,
+        timeout=timeout, keep_sandbox=keep_sandbox, input_paths=sources, require_cgroup=require_cgroup,
     )
     if as_json:
         _emit(report, as_json=True)
@@ -556,6 +559,10 @@ def cmd_repro(args: argparse.Namespace) -> int:
         print(f"command exit: {report['exitCode']}; passed={report['passed']}")
         print(f"content verified: {report['contentVerified']}")
         print(f"inputs unchanged: {report['inputsUnchanged']}")
+        print(f"originals unchanged: {report['originalsUnchanged']}")
+        if limits := report["workerCgroup"]:
+            print(f"worker cgroup: memory={limits['memoryMaxBytes']} B, tasks={limits['tasksMax']}, "
+                  f"empty after exit={limits['emptyAfterExit']}")
         for item in report["regenerated"]:
             print(f"  {item['path']}: {'regenerated' if item['regenerated'] else 'missing'}")
         if report["sandboxPath"]:
@@ -715,6 +722,8 @@ def build_parser() -> argparse.ArgumentParser:
     repro_cmd.add_argument("--json", action="store_true")
     repro_cmd.add_argument("--sandbox-root")
     repro_cmd.add_argument("--keep-sandbox", action="store_true")
+    repro_cmd.add_argument("--require-cgroup", action="store_true",
+                           help="Require a verified transient systemd user scope for all worker processes")
     repro_cmd.add_argument("--timeout", type=float)
     repro_cmd.add_argument("--remove", action="append", default=[])
     repro_cmd.add_argument("--input", action="append", default=[], metavar="REL",

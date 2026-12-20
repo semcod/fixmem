@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Optional `repro --require-cgroup` verifies aggregate memory, swap, task and CPU limits for the isolated worker and checks for remaining children.
 - Explicit, versioned data-only technology profiles on audit, classify and explain via `--profile-file`
 - Reuse the same generation through `--inventory REPORT` on discover, audit, analyze, scan, cache coverage, classify, explain and optimize
 - Read-only `audit --analyze` and repeatable `--evidence` on audit, classify and explain correlate source, observation and reproduction reports with current files
@@ -23,6 +24,7 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Recheck original output contents after reproduction and bind evidence to command arguments and the executable identity.
 - Project updates, observation and cleanup reject linked project roots and ancestors. Direct declaration validation preserves link identity.
 - Stream declaration checks with exact counts and bounded samples. Git tracking queries page through a private file and respect explicit Linux audit memory limits.
 - Coverage data is retained as evidence across discovery, classification and observation. Output patterns respect actual object types and nested project declarations.

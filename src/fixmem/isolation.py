@@ -2,15 +2,74 @@
 
 import math
 import os
+import secrets
 import selectors
 import socket
 import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 OUTPUT_LIMIT = 4000
 BWRAP = "/usr/bin/bwrap"
+SYSTEMD_RUN = "/usr/bin/systemd-run"
+GROUP_MEMORY = 512 << 20
+GROUP_TASKS = 64
+
+
+def _scope(args):
+    """Request a new transient user scope only for this worker."""
+    if not os.access(SYSTEMD_RUN, os.X_OK):
+        raise ValueError("cgroup isolation requires systemd-run and a user manager")
+    unit = "fixmem-repro-" + secrets.token_hex(12) + ".scope"
+    command = [
+        SYSTEMD_RUN, "--user", "--scope", "--quiet", "--collect", "--no-ask-password",
+        "--expand-environment=no", "--unit=" + unit, "--description=fixmem isolated reproduction",
+        "-p", f"MemoryMax={GROUP_MEMORY}", "-p", "MemorySwapMax=0",
+        "-p", f"TasksMax={GROUP_TASKS}", "-p", "CPUQuota=100%", "--", *args,
+    ]
+    return unit, command, {"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}
+
+
+def _limits(folder):
+    memory = int((folder / "memory.max").read_text())
+    swap = int((folder / "memory.swap.max").read_text())
+    tasks = int((folder / "pids.max").read_text())
+    quota, period = map(int, (folder / "cpu.max").read_text().split())
+    if not (0 < memory <= GROUP_MEMORY and swap == 0 and 0 < tasks <= GROUP_TASKS
+            and 0 < quota <= period):
+        raise ValueError("insufficient cgroup resource limits")
+    return {"memoryMaxBytes": memory, "swapMaxBytes": swap, "tasksMax": tasks,
+            "cpuQuotaMicros": quota, "cpuPeriodMicros": period}
+
+
+def _verified_scope(pid, unit):
+    """Check the worker's actual cgroup v2 controls before sending the start byte."""
+    membership = Path(f"/proc/{pid}/cgroup").read_text().splitlines()
+    paths = [Path(row[3:]) for row in membership if row.startswith("0::")]
+    if (len(paths) != 1 or not paths[0].is_absolute() or ".." in paths[0].parts
+            or paths[0].name != unit):
+        raise ValueError("worker did not join the requested cgroup")
+    folder = Path("/sys/fs/cgroup").joinpath(*paths[0].parts[1:])
+    try:
+        return folder, _limits(folder)
+    except (OSError, ValueError) as error:
+        raise ValueError("worker cgroup limits could not be verified") from error
+
+
+def _require_empty(folder):
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            events = (folder / "cgroup.events").read_text().splitlines()
+        except FileNotFoundError:
+            return  # systemd already collected the empty scope
+        if "populated 0" in events:
+            return
+        if time.monotonic() >= deadline:
+            raise ValueError("reproduction cgroup is still populated after worker exit")
+        time.sleep(0.01)
 
 # Start with isolated system Python, before importing any project code. The
 # control socket and mount descriptor must not reach the requested executable.
@@ -71,7 +130,7 @@ def _run(process, channel, timeout):
 
 
 @contextmanager
-def worker(command, timeout):
+def worker(command, timeout, *, require_cgroup=False):
     if sys.platform != "linux" or os.geteuid() == 0 or not os.access(BWRAP, os.X_OK):
         raise ValueError("repro requires non-root Linux with Bubblewrap and user namespaces")
     if not math.isfinite(timeout) or timeout <= 0:
@@ -91,7 +150,10 @@ def worker(command, timeout):
             "--", "/usr/bin/python3", "-I", "-S", "-c", _BOOTSTRAP, str(fd),
             executable, *command[1:],
         ]
-        with subprocess.Popen(args, pass_fds=(fd,), env={}, stdin=subprocess.DEVNULL,
+        unit, env = None, {}
+        if require_cgroup:
+            unit, args, env = _scope(args)
+        with subprocess.Popen(args, pass_fds=(fd,), env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             child.close()
             descriptors = []
@@ -99,8 +161,21 @@ def worker(command, timeout):
                 host.settimeout(5)
                 ready, descriptors, _, _ = socket.recv_fds(host, 1, 1)
                 if ready != b"R" or len(descriptors) != 1:
+                    if unit:
+                        raise ValueError("cgroup or Bubblewrap setup failed, check the systemd user manager")
                     raise ValueError("Bubblewrap setup failed, check user namespaces and system Python")
-                yield descriptors[0], executable, lambda: _run(process, host, timeout)
+                folder, limits = _verified_scope(process.pid, unit) if unit else (None, None)
+
+                def run():
+                    if unit and _verified_scope(process.pid, unit) != (folder, limits):
+                        raise ValueError("worker cgroup changed during project copy")
+                    result = _run(process, host, timeout)
+                    if folder:
+                        _require_empty(folder)
+                    result["workerCgroup"] = {**limits, "emptyAfterExit": True} if limits else None
+                    return result
+
+                yield descriptors[0], executable, run
             finally:
                 if process.poll() is None:
                     process.kill()

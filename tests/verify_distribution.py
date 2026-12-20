@@ -156,8 +156,12 @@ def workflow(binary, folder, version):
     report("cache", "reconcile", root, "--apply", "--yes")
     require((root / ".cache").stat().st_mtime_ns == stamp, "non-idempotent suggestions")
     require(report("cache", "verify", root)["passed"], "declaration verification failed")
-    reproduced = report("repro", "--remove", ".pytest_cache", "--input", "source.txt", root, "--", *command)
+    limits = ["--require-cgroup"] if os.environ.get("FIXMEM_TEST_CGROUP") == "1" else []
+    reproduced = report("repro", "--remove", ".pytest_cache", "--input", "source.txt", root, *limits, "--", *command)
     require(reproduced["passed"] and reproduced["contentVerified"], "reproduction is unverified")
+    require(reproduced["originalsUnchanged"], "live outputs changed")
+    if limits:
+        require(reproduced["workerCgroup"]["emptyAfterExit"], "worker group not empty")
     repro_file = save("repro", reproduced)
     cut = report("index", root, "--max-files", 1, expected=(1,))
     require(not cut["complete"] and cut["stoppedReason"] == "max-files", "inventory did not checkpoint")

@@ -518,3 +518,24 @@ resumes an interrupted inventory and reuses it across reports. The
 unfamiliar output stays evidence-only. A saved optimizer selection uses
 the measured cost and passes the live dry run. The workflow never invokes
 cleanup apply. A final input edit invalidates the reproduction claim.
+
+## Aggregate worker checks on Linux
+
+Set `FIXMEM_TEST_CGROUP=1` to exercise temporary systemd user scopes in
+the distribution test and in `tests/test_worker_scope.py`. The real tests
+need unprivileged user namespaces, Bubblewrap, a systemd user manager,
+cgroup v2 controllers and `systemd-run --expand-environment=no`.
+
+The local run verified the worker's memory, swap, task and CPU controls
+before the copy and again before the command. One trusted producer ran four
+children allocating 16 MiB each. Another started a child in a separate
+session and exceeded a 0.5 s deadline. Both worker groups were empty after
+termination. A changed control prevented the command from starting.
+The host supervisor and input copying remain outside the scope. These
+results cover trusted commands only.
+
+The reproduction verifier checks the live outputs again after the run
+and binds input evidence to the exact invocation. It records local metadata
+for supported system executables. It checks executable project files by
+digest and execute permission. It does not enumerate every interpreter,
+library, imported module or other transitive dependency.

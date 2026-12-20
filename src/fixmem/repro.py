@@ -84,7 +84,8 @@ def _copy(source, destination, omit, remaining, prefix=PurePosixPath(), *, mount
 def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *,
               sandbox_root: Path | None = None, timeout: float | None = None,
               keep_sandbox: bool = False, max_copy_bytes: int = 128 << 20,
-              max_entries: int = 100000, input_paths: Sequence[str] = ()) -> dict[str, Any]:
+              max_entries: int = 100000, input_paths: Sequence[str] = (),
+              require_cgroup: bool = False) -> dict[str, Any]:
     root = Path(root).absolute()
     if not command or not remove_paths:
         raise ValueError("repro requires --remove PATH and a command after --")
@@ -103,7 +104,7 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
         raise ValueError("parent traversal in sandbox root")
     sandbox = None
     paths = list(map(str, checked))
-    with worker(command, 60 if timeout is None else timeout) as (work, executable, run):
+    with worker(command, 60 if timeout is None else timeout, require_cgroup=require_cgroup) as (work, executable, run):
         with pinned_directory(root) as project:
             identity = os.fstat(project)
             try:

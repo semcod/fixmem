@@ -61,9 +61,10 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
       directories and reject linked ancestors.
 - [x] FM-102/305 isolate trusted commands with Bubblewrap, cap copies and
       output buffers and enforce a command deadline.
-- [ ] Verify aggregate cgroup limits and process-tree cleanup under load
-      before considering untrusted commands. Review portable cleanup on
-      each supported platform.
+- [x] Verify optional cgroup v2 limits for a trusted worker, concurrent
+      children and a timeout with a detached child on Linux.
+- [ ] Independently evaluate isolation before considering untrusted commands.
+      Review portable cleanup on each supported platform.
 - [x] FM-206 report unknown literal write destinations as evidence. Resolve
       simple Python assignments and Path expressions.
 - [x] Resolve simple dynamic paths and conditional environment defaults.

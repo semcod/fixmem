@@ -239,6 +239,17 @@ files can contain secrets. Per-process limits (512 MiB address space, 30 CPU
 seconds) are not aggregate limits across children. The default command
 timeout is 60 seconds. Each output stream retains its last 4000 bytes.
 
+For an aggregate limit across the worker and its children, add
+`--require-cgroup` or call `run_repro(..., require_cgroup=True)`. This
+requires cgroup v2 and a systemd user manager with delegated memory,
+process and CPU controls. Fixmem requests one temporary user scope with
+512 MiB of memory, no swap, 64 tasks and a combined quota of one CPU.
+It verifies those controls before releasing the trusted command and
+checks that the group is empty after exit, including on timeout.
+`workerCgroup` reports the verified values and is null in the default
+mode. If the requested controls are unavailable, the command cannot
+start. The scope excludes the host supervisor and its copy buffers.
+
 The copy omits the requested paths, protected state, common credentials,
 symbolic and hard links and special files. Crossing a mount boundary fails
 the copy. Copy, optional export, original output comparison and regenerated
