@@ -139,12 +139,14 @@ def workflow(binary, folder, version):
     subprocess.run(["git", "init", "-q"], cwd=root, env=environment, check=True)
     (root / "pyproject.toml").write_text('[project]\nname = "sample"\n')
     (root / "source.txt").write_text("data")
+    (root / "settings.py").write_text("INDEX_DIR = 'runtime/custom-index'\n")
     (root / "build.py").write_text(
         "from pathlib import Path\n"
+        "from settings import INDEX_DIR\n"
         "Path('.pytest_cache').mkdir(exist_ok=True)\n"
         "Path('.pytest_cache/state').write_bytes(Path('source.txt').read_bytes() * 2097152)\n"
-        "Path('runtime/custom-index').mkdir(parents=True, exist_ok=True)\n"
-        "Path('runtime/custom-index/entries').write_text('keep')\n"
+        "Path(INDEX_DIR).mkdir(parents=True, exist_ok=True)\n"
+        "(Path(INDEX_DIR) / 'entries').write_text('keep')\n"
         "print('build complete')\n"
     )
     command = [sys.executable, "build.py"]
@@ -157,7 +159,8 @@ def workflow(binary, folder, version):
     require((root / ".cache").stat().st_mtime_ns == stamp, "non-idempotent suggestions")
     require(report("cache", "verify", root)["passed"], "declaration verification failed")
     limits = ["--require-cgroup"] if os.environ.get("FIXMEM_TEST_CGROUP") == "1" else []
-    reproduced = report("repro", "--remove", ".pytest_cache", "--input", "source.txt", root, *limits, "--", *command)
+    reproduced = report("repro", "--remove", ".pytest_cache", "--input", "source.txt",
+                        "--input", "settings.py", root, *limits, "--", *command)
     require(reproduced["passed"] and reproduced["contentVerified"], "reproduction is unverified")
     require(reproduced["originalsUnchanged"], "live outputs changed")
     if limits:
@@ -175,6 +178,8 @@ def workflow(binary, folder, version):
     unknown = next(item for item in combined["discovered"] if item["path"] == "runtime/custom-index")
     require(unknown["evidenceOnly"] and not unknown["safeToWrite"] and unknown["cleanup"] == "never",
             "unknown evidence was promoted")
+    require(any(item.get("settingsFiles") == ["settings.py"] for item in unknown["evidence"]),
+            "imported settings missing from static evidence")
     verified = report("classify", root / ".pytest_cache", *shared, *evidence)["results"][0]
     require(verified["regenerationVerified"], "reproduction missing from classification")
     require(report("scan", root, *shared)["passed"], "scan failed")
@@ -203,6 +208,13 @@ def workflow(binary, folder, version):
     stale_plan = report("clean", root, "--optimization-plan", plan_path, *options, "--dry-run", expected=(1,))
     require(stale_plan["passed"] is False and "regeneration inputs changed" in stale_plan["error"],
             "stale measured selection accepted")
+    (root / "source.txt").write_text("data")
+    (root / "settings.py").write_text("INDEX_DIR = 'elsewhere'\n")
+    changed = report("classify", root / "runtime/custom-index", *evidence)["results"][0]
+    require(not any(item.get("source") == "static-analysis" for item in changed["evidence"]),
+            "changed settings left stale static evidence")
+    require(any(item.get("source") == "observe" for item in changed["evidence"]),
+            "changing settings erased the independent observation")
     return checked
 
 

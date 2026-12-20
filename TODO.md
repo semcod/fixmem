@@ -75,7 +75,9 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
       Correlate sources with discovery, observe and repro.
 - [x] Follow bounded Python control flow, working directories and standard
       library aliases. Keep conditional source findings review-only.
-- [ ] Resolve imported project settings and nonliteral build configuration.
+- [x] Bind simple local Python path settings to the script and recheck
+      every contributing source when using the evidence.
+- [ ] Resolve chained project settings and nonliteral build configuration.
 - [x] Detect conflicting or redundant declarations and a .cache directory
       occupying the declaration path.
 - [x] FM-104–107 persist directory errors, stage generations and lock the database.

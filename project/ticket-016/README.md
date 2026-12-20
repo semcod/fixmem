@@ -68,3 +68,8 @@ literal discovered names, align path explanations with live eligibility checks
 and test non-UTF-8 scan errors through reset and resume. Carry verified
 multi-output reproduction evidence into diagnostics. Do not assign a joint
 duration to an individual output or infer permission to clean from evidence.
+
+FM-206 follow-up for project configuration. Resolve simple path constants
+from local Python settings already included in the source scan. Keep the
+analysis bounded, never import project code and bind the result to both
+the writer and its settings before reusing it as review-only evidence.

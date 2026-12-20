@@ -10,7 +10,10 @@ from pathlib import Path
 
 MAX_BRANCHES = 8
 CWD = "$cwd"  # Reserved state key, never a Python identifier.
-Bindings = dict[str, tuple[str, bool]]
+ENV = "$default"
+Value = tuple[str, frozenset[str]]
+Bindings = dict[str, Value | dict[str, Value]]
+Settings = dict[str, dict[str, tuple[str, bool]]]
 WRITE_CALLS = {
     "open", "write_text", "write_bytes", "mkdir", "makedirs", "unlink",
     "remove", "rmtree", "rename", "replace", "touch", "truncate",
@@ -81,12 +84,24 @@ def _call_name(node: ast.Call) -> str:
     return ""
 
 
+def _binding(node, bindings):
+    if isinstance(node, ast.Name):
+        bound = bindings.get(node.id)
+        if isinstance(bound, tuple):
+            return bound
+    elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        module = bindings.get(node.value.id)
+        if isinstance(module, dict) and node.attr in module:
+            return module[node.attr]
+    return None, frozenset()
+
+
 def _literal(node, bindings):
     """Fold simple literal expressions without importing code or reading the environment."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value if len(node.value) <= 4096 else None
-    if isinstance(node, ast.Name):
-        return bindings.get(node.id, (None, False))[0]
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        return _binding(node, bindings)[0]
     if isinstance(node, ast.JoinedStr):
         parts = []
         for item in node.values:
@@ -172,10 +187,47 @@ def _destination(node, bindings):
     return node.args[offset] if len(node.args) > offset else target
 
 
-def _uses_default(expr: ast.AST, bindings: Bindings) -> bool:
-    return any((isinstance(item, ast.Name) and bindings.get(item.id, (None, False))[1]) or
-               (isinstance(item, ast.Call) and _qualified(item.func) in {"os.getenv", "os.environ.get"})
-               for item in ast.walk(expr))
+def _origins(expr: ast.AST, bindings: Bindings) -> frozenset[str]:
+    sources = set()
+    for item in ast.walk(expr):
+        if isinstance(item, ast.Call) and _qualified(item.func) in {"os.getenv", "os.environ.get"}:
+            sources.add(ENV)
+        elif isinstance(item, (ast.Name, ast.Attribute)):
+            sources.update(_binding(item, bindings)[1])
+    return frozenset(sources)
+
+
+def path_constants(text: str) -> dict[str, tuple[str, bool]]:
+    """Only take single-assignment path names from small declarative modules."""
+    tree = ast.parse(text)
+    _resolve_imports(tree)
+    bound: dict[str, Value] = {}
+    seen = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import) and all(alias.name in {"pathlib", "os", "os.path"} for alias in node.names):
+            continue
+        if (isinstance(node, ast.ImportFrom) and not node.level and node.module in {"pathlib", "os", "os.path"}
+                and all(alias.name != "*" for alias in node.names)):
+            continue
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+        elif isinstance(node, ast.AnnAssign):
+            target = node.target
+        else:
+            return {}
+        if not isinstance(target, ast.Name) or target.id in seen:
+            return {}
+        name = target.id
+        seen.add(name)
+        if (not re.fullmatch(r"(?:[A-Z0-9]+_)*(?:DIR|ROOT|PATH|CACHE|FOLDER|FILE|OUT|OUTPUT|DEST|INDEX)", name)
+                or set(name.split("_")) & {"SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "KEY"}):
+            continue
+        value = _literal(node.value, bound)
+        if value and len(value) <= 512 and len(bound) < 16:
+            bound[name] = value, _origins(node.value, bound)
+    return {name: (value, ENV in origins) for name, (value, origins) in bound.items()}
 
 
 def _merge(states: list[Bindings]) -> list[Bindings]:
@@ -224,8 +276,13 @@ class _EnoughFindings(Exception):
 
 
 class _Visitor(ast.NodeVisitor):
-    def __init__(self, tree, record, checkpoint):
-        self.states: list[Bindings] = [{CWD: (".", False)}]
+    def __init__(self, tree, record, checkpoint, settings):
+        self.states: list[Bindings] = [{CWD: (".", frozenset())}]
+        self.settings = {
+            module: {name: (value, frozenset([module, ENV] if default else [module]))
+                     for name, (value, default) in values.items()}
+            for module, values in settings.items()
+        }
         self.record = record
         self.checkpoint = checkpoint
         self.nodes = 0
@@ -256,6 +313,35 @@ class _Visitor(ast.NodeVisitor):
     def visit_alias(self, node):
         self._forget(node.asname or node.name.split(".")[0])
 
+    def visit_ImportFrom(self, node):
+        module = "." * node.level + (node.module or "")
+        for alias in node.names:
+            self.visit_alias(alias)
+            if alias.name == "*":
+                for state in self.states:
+                    for name in set(state) - {CWD}:
+                        del state[name]
+            elif alias.name in self.settings.get(module, {}):
+                for state in self.states:
+                    state[alias.asname or alias.name] = self.settings[module][alias.name]
+            elif module == "." and "." + alias.name in self.settings:
+                for state in self.states:
+                    state[alias.asname or alias.name] = self.settings["." + alias.name]
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            self.visit_alias(alias)
+            if alias.name in self.settings and (alias.asname or "." not in alias.name):
+                for state in self.states:
+                    state[alias.asname or alias.name] = self.settings[alias.name]
+
+    def visit_Attribute(self, node):
+        if isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.value, ast.Name):
+            for state in self.states:
+                if isinstance(state.get(node.value.id), dict):
+                    state.pop(node.value.id)
+        self.generic_visit(node)
+
     def visit_Assign(self, node):
         if isinstance(node.value, ast.IfExp):
             value = node.value
@@ -272,7 +358,7 @@ class _Visitor(ast.NodeVisitor):
                 if value is None:
                     state.pop(target.id, None)
                 else:
-                    state[target.id] = value, _uses_default(node.value, state)
+                    state[target.id] = value, _origins(node.value, state)
 
     def visit_AnnAssign(self, node):
         if node.value is not None:
@@ -416,8 +502,8 @@ class _Visitor(ast.NodeVisitor):
                 target = node.args[0] if node.args else None
                 directory = _literal(target, state)
                 if function == "os.chdir" and directory and CWD in state:
-                    cwd, default = state[CWD]
-                    state[CWD] = str(Path(cwd) / directory), default or _uses_default(target, state)
+                    cwd, origins = state[CWD]
+                    state[CWD] = str(Path(cwd) / directory), origins | _origins(target, state)
                 else:
                     state.pop(CWD, None)
             return
@@ -427,26 +513,29 @@ class _Visitor(ast.NodeVisitor):
             expr = _destination(node, state)
             value = _literal(expr, state)
             if value and CWD in state:
-                cwd, default = state[CWD]
+                cwd, origins = state[CWD]
                 value = str(Path(cwd) / value)
-                destinations[value] = destinations.get(value, False) or default or _uses_default(expr, state)
+                # The mode argument can decide whether open() is a write.
+                source = node if _call_name(node) == "open" else expr
+                destinations[value] = destinations.get(value, frozenset()) | origins | _origins(source, state)
             else:
                 unknown = True
         conditional = bool(self.guarded or unknown or len(destinations) > 1)
-        for value, uses_default in destinations.items():
-            if not self.record(node.lineno, _call_name(node), value, uses_default, conditional):
+        for value, origins in destinations.items():
+            if not self.record(node.lineno, _call_name(node), value, ENV in origins,
+                               conditional, sorted(origins - {ENV})):
                 raise _EnoughFindings
         self.generic_visit(node)
 
 
-def inspect(relative: str, text: str, record: Callable[[int, str, str, bool, bool], bool],
-            *, checkpoint: Callable[[], None] | None = None) -> None:
+def inspect(relative: str, text: str, record: Callable[[int, str, str, bool, bool, list[str]], bool],
+            *, checkpoint: Callable[[], None] | None = None, settings: Settings | None = None) -> None:
     try:
         tree = ast.parse(text, filename=relative)
         if checkpoint is not None:
             checkpoint()
         _resolve_imports(tree)
-        _Visitor(tree, record, checkpoint).visit(tree)
+        _Visitor(tree, record, checkpoint, settings or {}).visit(tree)
     except _EnoughFindings:
         pass
 
@@ -485,7 +574,8 @@ def _worker(output_limit: int, headroom: int) -> int:
         return True
 
     try:
-        inspect("<source>", sys.stdin.buffer.read().decode("utf-8"), send)
+        settings = json.loads(sys.stdin.buffer.readline())
+        inspect("<source>", sys.stdin.buffer.read().decode("utf-8"), send, settings=settings)
         send("done", time.process_time())
     except MemoryError:
         return 80

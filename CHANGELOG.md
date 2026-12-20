@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Python analysis follows local path constants and verifies the writer and settings digests before reusing a finding.
 - Opt in to verified offline regeneration with `optimize --require-offline-repro`. Preserve inputs and recheck measured dependencies, tool identity and output before acting on a saved selection.
 - Optional `repro --require-cgroup` verifies aggregate memory, swap, task and CPU limits for the isolated worker and checks for remaining children.
 - Explicit, versioned data-only technology profiles on audit, classify and explain via `--profile-file`

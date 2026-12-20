@@ -90,10 +90,24 @@ Source references cannot prove that a command ran or that its output is
 reproducible. The Python analyzer keeps up to eight alternative sets of
 bindings through branches. It preserves only shared values when that limit
 is exceeded. It marks conditional destinations and follows simple changes
-of working directory. Unknown directory descriptors, imported application
-settings and dynamic expressions can still hide writes. Syntax errors and
-undecodable source mark a report incomplete. Analysis never executes the
-source or reads environment variables.
+of working directory. Dynamic expressions and unknown directory descriptors
+can still hide writes. Syntax errors and undecodable source mark a report
+incomplete. Analysis never executes the source or reads environment variables.
+
+The Python analyzer can follow simple path constants imported from
+`settings.py`, `config.py` or `paths.py` at the project root and explicit
+relative imports from a sibling module. For example, a script can import
+`INDEX_DIR` and write `Path(INDEX_DIR) / "vectors"`. Only small declarative
+modules in the scan qualify. Imported destinations always require review.
+Reusing their evidence checks the digests of the writer and each contributing
+module. Imports from other packages, runtime configuration and chained project
+imports remain unresolved.
+
+Each settings file may contribute up to 16 single-assignment path constants
+from at most 4 KiB of source. The analyzer buffers up to 1 MiB of scripts
+waiting for settings. For larger sets it reopens the extra scripts and
+verifies their digests. More than 32 settings modules, 4,096 waiting scripts
+or 1 MiB of waiting filenames marks the analysis incomplete.
 
 `fixmem observe PATH -- COMMAND...` runs an operator-supplied command on the
 host. Use trusted commands. Observation stores its baseline in a private

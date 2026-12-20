@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import audit, literals, profiles, python_writes, safety
 from .budget import BudgetExceeded, ScanBudget
@@ -102,7 +102,7 @@ def _record(findings, relative, line, language, operation, literal):
         findings.append(item)
 
 
-def _limited_python(text, record, budget: ScanBudget, headroom: int):
+def _limited_python(text, record, budget: ScanBudget, headroom: int, settings=None):
     """Contain transient AST allocations that sampled parent RSS cannot see."""
     if not sys.platform.startswith("linux") or not sys.executable:
         raise BudgetExceeded("memory-unavailable")
@@ -120,7 +120,8 @@ def _limited_python(text, record, budget: ScanBudget, headroom: int):
     if timeout is not None and timeout <= 0:
         raise BudgetExceeded(reason)
     try:
-        result = subprocess.run(command, input=text.encode("utf-8"), stdout=subprocess.PIPE,
+        payload = json.dumps(settings or {}).encode("ascii") + b"\n" + text.encode("utf-8")
+        result = subprocess.run(command, input=payload, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, check=False, timeout=timeout)
     except subprocess.TimeoutExpired as error:
         raise BudgetExceeded(reason) from error
@@ -143,15 +144,23 @@ def _limited_python(text, record, budget: ScanBudget, headroom: int):
     raise BudgetExceeded("parser-limited-query-failed")
 
 
+class _SettingsModule(NamedTuple):
+    file: str
+    digest: str
+    constants: dict[str, tuple[str, bool]]
+
+
 class _AnalysisTimeout(Exception):
     pass
 
 
 def _analyze_python(relative: str, text: str, *, limit: int | None = None,
-                    budget: ScanBudget | None = None, checkpoint=None) -> list[dict[str, Any]]:
+                    budget: ScanBudget | None = None, checkpoint=None,
+                    settings=None) -> list[dict[str, Any]]:
     findings = []
+    constants = {module: data.constants for module, data in (settings or {}).items()}
 
-    def record(line, operation, literal, uses_default, conditional):
+    def record(line, operation, literal, uses_default, conditional, modules):
         start = len(findings)
         _record(findings, relative, line, "python", operation, literal)
         for row in findings[start:]:
@@ -160,16 +169,42 @@ def _analyze_python(relative: str, text: str, *, limit: int | None = None,
             if conditional:
                 row["evidence"]["conditional"] = True
                 row.update(reviewRequired=True, confidence="low")
+            if modules:
+                row["evidence"]["settings"] = {settings[key].file: settings[key].digest for key in modules}
+                row.update(disposition="evidence", cleanup="never", confidence="low",
+                           reviewRequired=True, reason="Destination inferred from local settings")
         return limit is None or len(findings) < limit
 
     headroom = budget.helper_memory_bytes() if budget is not None else None
     # Small, sparse files stay in process. Large or dense Python sources can
     # use hundreds of bytes of parser workspace per character.
     if headroom is not None and len(text) * 2048 > headroom:
-        _limited_python(text, record, budget, headroom)
+        _limited_python(text, record, budget, headroom, constants)
     else:
-        python_writes.inspect(relative, text, record, checkpoint=checkpoint)
+        python_writes.inspect(relative, text, record, checkpoint=checkpoint, settings=constants)
     return findings
+
+
+_SETTINGS = ("settings", "config", "paths")
+_MAX_PENDING_BYTES = 1 << 20
+_MAX_PENDING_NAMES = 4096
+_IMPORT_SETTINGS = re.compile(
+    rb"(?m)^[ \t]*(?:from[ \t]+\.?|(?:from[ \t]+\.[ \t]+)?import[ \t]+)(?:settings|config|paths)\b"
+)
+
+
+def _imports(relative, catalog):
+    """Resolve root and sibling module names only from sources already scanned."""
+    parent = Path(relative).parent
+    for module in _SETTINGS:
+        filename = module + ".py"
+        sibling = (parent / filename).as_posix()
+        # A package may run as a script or module. Do not select one of
+        # two different files when a bare name is ambiguous.
+        if catalog.get(filename) and (sibling == filename or sibling not in catalog):
+            yield module, catalog[filename]
+        if sibling != filename and catalog.get(sibling):
+            yield "." + module, catalog[sibling]
 
 
 def _analyze_text(relative: str, text: str, language: str, *, limit: int | None = None) -> list[dict[str, Any]]:
@@ -210,6 +245,46 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
     files_scanned = 0
     truncated = False
     stopped_reason: str | None = None
+    catalog = {}
+    deferred = []
+    deferred_bytes = name_bytes = 0
+
+    def analyze_source(relative, language, raw, *, settings=None):
+        nonlocal truncated, stopped_reason
+        room = max_findings - len(findings)
+        try:
+            # Dropping malformed bytes can turn a different destination
+            # into an apparent literal match for a real project file.
+            text = raw.decode("utf-8-sig")
+            if language == "python":
+                if relative in catalog and len(raw) <= 4096:
+                    headroom = budget.helper_memory_bytes() if budget is not None else None
+                    if headroom is not None and len(text) * 2048 > headroom:
+                        raise BudgetExceeded("max-memory")
+                    constants = python_writes.path_constants(text)
+                    if constants:
+                        catalog[relative] = _SettingsModule(relative, hashlib.sha256(raw).hexdigest(), constants)
+                rows = _analyze_python(relative, text, limit=room + 1, budget=budget,
+                                       checkpoint=check, settings=settings)
+            else:
+                rows = _analyze_text(relative, text, language, limit=room + 1)
+            checkpoint()
+        except _AnalysisTimeout:
+            truncated = True
+            stopped_reason = "max-seconds"
+            return
+        except (SyntaxError, RecursionError, ValueError, OverflowError) as error:
+            errors.append(f"cannot analyze {relative}: {type(error).__name__}")
+            return
+        if rows:
+            digest = hashlib.sha256(raw).hexdigest()
+            for row in rows:
+                row["evidence"]["sourceSha256"] = digest
+            findings.extend(rows[:room])
+            if len(rows) > room:
+                truncated = True
+                stopped_reason = "max-findings"
+
     tree = (inventory.walk(root) if inventory is not None else
             walk_live(root, onerror=lambda error: errors.append(str(error))))
     for current, dirs, names in tree:
@@ -246,33 +321,48 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
                 errors.append(str(error))
                 continue
             relative = entry.relative_to(root).as_posix()
-            room = max_findings - len(findings)
-            try:
-                # Dropping malformed bytes can turn a different destination
-                # into an apparent literal match for a real project file.
-                text = raw.decode("utf-8-sig")
-                rows = (_analyze_python(relative, text, limit=room + 1, budget=budget, checkpoint=check)
-                        if language == "python"
-                        else _analyze_text(relative, text, language, limit=room + 1))
-                checkpoint()
-            except _AnalysisTimeout:
-                truncated = True
-                stopped_reason = "max-seconds"
-                break
-            except (SyntaxError, RecursionError, ValueError, OverflowError) as error:
-                errors.append(f"cannot analyze {relative}: {type(error).__name__}")
-                continue
-            if rows:
-                digest = hashlib.sha256(raw).hexdigest()
-                for row in rows:
-                    row["evidence"]["sourceSha256"] = digest
-                findings.extend(rows[:room])
-                if len(rows) > room:
+            if language == "python" and entry.stem in _SETTINGS:
+                if len(catalog) >= 32:
                     truncated = True
-                    stopped_reason = "max-findings"
+                    stopped_reason = "max-settings-modules"
+                    break
+                # Even a dynamic sibling shadows a project-level name.
+                catalog[relative] = None
+            # Delay only potential consumers, so a writer listed before its
+            # settings sees the same facts in a live walk and an inventory.
+            if language == "python" and _IMPORT_SETTINGS.search(raw):
+                name_bytes += len(relative.encode("utf-8", "surrogatepass"))
+                if len(deferred) >= _MAX_PENDING_NAMES or name_bytes > _MAX_PENDING_BYTES:
+                    truncated = True
+                    stopped_reason = "max-settings-sources"
+                    break
+                if deferred_bytes + len(raw) <= _MAX_PENDING_BYTES:
+                    deferred.append((relative, raw, None))
+                    deferred_bytes += len(raw)
+                else:
+                    deferred.append((relative, None, hashlib.sha256(raw).digest()))
+                if budget is not None:
+                    budget.check_report()
+            else:
+                analyze_source(relative, language, raw)
+                if truncated:
                     break
         if truncated:
             break
+
+    for relative, raw, expected in deferred:
+        if stopped_reason in {"max-seconds", "max-findings"}:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            truncated = True
+            stopped_reason = "max-seconds"
+            break
+        if raw is None:
+            raw = regular_header(root / relative, max_file_bytes + 1)
+            if hashlib.sha256(raw).digest() != expected:
+                errors.append(f"unreadable or changed source: {relative}")
+                continue
+        analyze_source(relative, "python", raw, settings=dict(_imports(relative, catalog)))
     unique: dict[tuple[Any, ...], dict[str, Any]] = {}
     for item in findings:
         key = (item["evidence"]["file"], item["evidence"]["line"], item["name"], item["path"], item["evidence"]["operation"])
