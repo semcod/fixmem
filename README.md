@@ -603,7 +603,27 @@ extents can change the result. Avoid summing overlapping measurements.
 
 An exclusive lock on the project folder (`flock`) prevents concurrent `fixmem clean --apply` runs. It needs no disk space and ends with the process, so a full disk or a killed run never leaves the project locked. On hosts with descriptor support, removal walks parent components with `O_NOFOLLOW` directory descriptors, deletes entries relative to those descriptors and rechecks identities, mount boundaries and protected content before removing the checked entries.
 
-The Python package exposes `API_VERSION`, `api_info()` and the main analysis, diagnostics, index, observe, optimize, XDG and workspace functions from `fixmem`. Commands accept `--jsonl` (globally before a `--` command separator) for compact one-object-per-line JSON, suitable for logs and pipelines.
+## Python and CLI consumers
+
+Import public functions from `fixmem`. Use `fixmem.API_VERSION` or
+`fixmem.api_info()["apiVersion"]` to check the API and `api_info()["exports"]`
+to check optional capabilities. The v1 contract accepts earlier positional
+and named arguments. Inventory readers, live watches and reproduction are
+available as `open_inventory`, `InventoryWatch` and `run_repro`. For apply,
+supply both `confirmed=True` and the reviewed `expected_plan_id`. Older
+callers omitting the ID must preview and review a new plan.
+
+Use `--jsonl` before the child separator for one compact JSON object on
+stdout. Parse the `schema` field, tolerate additional fields and check
+`complete` or `passed` where supplied. Child output from `observe` goes
+to stderr. A completed audit may still report findings. A budget stop,
+refused action or unreachable optimization goal exits 1. Invalid arguments
+or missing approval flags exit 2. Cancellation of a budgeted operation
+exits 130. A completed observation returns the child's exit code.
+
+The [acceptance report](docs/acceptance-617e311.md) records the consumer
+and offline installation tests. Treat command output as local operational
+data, since plans and observation reports may include paths or arguments.
 
 `fixmem integrations --json` reports whether sibling commands (`fixos`, `fixswap`, `hostguard`, `wellman`) are available on PATH and documents capability boundaries: cache schema, JSONL, advisory-only hostguard integration, and no LLM/network requirement.
 

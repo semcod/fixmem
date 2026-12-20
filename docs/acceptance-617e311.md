@@ -162,3 +162,10 @@ export TMPDIR="$(realpath ../../.pytest_cache)"
 strace -f -qq -c -e trace=%file,getdents64,fsync,fdatasync -U calls,errors,name \
     .venv/bin/python -m pytest -qs tests/test_e2e.py -k git_fleet
 ```
+
+## P2. Interfaces, standards and distribution
+
+| ID | Status | What the test establishes |
+| --- | --- | --- |
+| FM-405 | Pass | `test_consumers` binds both minimal and fully specified previous call signatures. All 26 exports at tag v0.2.6 (`2b8a51a`) and all 46 at `617e311` remain available. It exercises an import with site packages disabled, JSONL framing, stdout and stderr separation, schema fields, error statuses and child exit 17. Argument compatibility does not waive the additional approval required by FM-112. |
+| FM-407 | Partial | The Linux fleet experiment above ran twice on 104 disposable repositories. The suite also exercises unavailable capabilities and portable safety checks. Native macOS and Windows runs are pending in PLF-003. |
