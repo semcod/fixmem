@@ -539,3 +539,29 @@ and binds input evidence to the exact invocation. It records local metadata
 for supported system executables. It checks executable project files by
 digest and execute permission. It does not enumerate every interpreter,
 library, imported module or other transitive dependency.
+
+## One directory with a million files
+
+On Linux with CPython 3.12.13, `tests/benchmark_inventory.py --files 1000000
+--width 1000000 --audit --require-events --measure` created one directory
+of empty files and a declaration. GNU time measured **29,656 KiB peak RSS**
+(28.96 MiB) for the entire process, including fixture setup and teardown.
+The benchmark removes the names it created one by one to avoid buffering
+the directory during teardown. Total wall time was 132.94 s.
+
+| Phase | Wall seconds | Result |
+| --- | ---: | --- |
+| Cold scan | 19.734 | 1,000,002 records |
+| Warm scan | 13.950 | Full enumeration, all records reused |
+| Active Linux watch | 0.031 | One create, modification and removal plus the parent |
+| Full verification | 15.081 | All records reused |
+| Size measurement, indexed / live | 6.400 / 6.633 | Both reported 10 logical bytes and 8,192 allocated |
+| Rule validation, indexed / live | 12.637 / 6.373 | Both returned 1,000,000 valid matches |
+| Live discovery / source analysis | 0.422 / 7.108 | Both completed |
+
+These are observations on one synthetic tree. The watcher stayed attached
+during the changes. A stand-alone warm scan still enumerates the tree.
+Live discovery, analysis and disk-image checks now read files in batches
+of at most 512, with prunable child directories. Returned projects,
+findings, image references and caller-requested match lists still consume
+space proportional to their result counts.

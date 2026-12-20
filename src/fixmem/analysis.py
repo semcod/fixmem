@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import os
 import re
 import stat
 import time
@@ -12,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import audit, literals, profiles, safety
-from .fileio import regular_header
+from .fileio import regular_header, walk_live
 from .inventory import Inventory
 
 ANALYSIS_SKIP = {
@@ -283,7 +282,7 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
     truncated = False
     stopped_reason: str | None = None
     tree = (inventory.walk(root) if inventory is not None else
-            os.walk(root, onerror=lambda error: errors.append(str(error)), followlinks=False))
+            walk_live(root, onerror=lambda error: errors.append(str(error))))
     for current, dirs, names in tree:
         if deadline is not None and time.monotonic() >= deadline:
             truncated = True

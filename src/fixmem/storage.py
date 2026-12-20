@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import accounting, cachefile, compose, mounts, safety
-from .fileio import atomic_write, check_parents, checked_path, linked, pinned_directory
+from .fileio import atomic_write, check_parents, checked_path, directory_entries, linked, pinned_directory
 from .inventory import Inventory
 from .removal import CheckedTree, LinkUpdates, stamp
 
@@ -138,21 +138,15 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
             elif not include_nested:
                 return []
         if depth < max_depth:
-            try:
-                if inventory is None:
-                    entries = sorted(current.iterdir(), key=lambda item: item.name)
-                else:
-                    entries = (current / name for name in inventory.children(current, "directory"))
-            except OSError:
-                entries = []
-            for entry in entries:
-                if entry.name.startswith(".") or entry.name in DISCOVERY_SKIP:
+            names = (inventory.children(current, "directory") if inventory is not None else
+                     (name for name, folder, link in directory_entries(current) if folder and not link))
+            for name in names:
+                if name.startswith(".") or name in DISCOVERY_SKIP:
                     continue
-                try:
-                    if entry.is_symlink() or not entry.is_dir():
-                        continue
-                except OSError:
-                    continue
+                entry = current / name
+                info = entry.lstat()
+                if linked(info) or not stat.S_ISDIR(info.st_mode):
+                    raise OSError(f"project directory changed during discovery: {entry}")
                 found += walk(entry, depth + 1)
         if not require_cache and not has_cache and not is_git and _is_project_directory(current):
             if include_nested:
@@ -161,7 +155,7 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
                 return [current]
         return found
 
-    return walk(root, 0)
+    return sorted(walk(root, 0), key=lambda path: path.parts)
 
 def _measure_reports(results, key, *, inventory=None, extra=()):
     groups = {Path(result["root"]): [Path(result["root"]) / item["path"] for item in result[key]]

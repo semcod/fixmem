@@ -342,7 +342,7 @@ class DiskImages:
             self.unreadable.append(str(error.filename))
 
         for root in roots:
-            for current, dirs, files in os.walk(root, followlinks=False, onerror=failed):
+            for current, dirs, files in fileio.walk_live(root, onerror=failed):
                 dirs[:] = [name for name in dirs if name != ".git"]
                 for name in files:
                     self._read(os.path.join(current, name))

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import accounting, cachefile, compose, correlation, profiles, provenance, safety, storage
-from .fileio import checked_path, linked as is_linked, regular_header
+from .fileio import checked_path, linked as is_linked, regular_header, walk_live
 from .patterns import grouped, matches
 from .inventory import Inventory
 from .profiles import KNOWN_DIRS as KNOWN_DIRS, KNOWN_FILES as KNOWN_FILES, SPECIAL_PATHS as SPECIAL_PATHS
@@ -91,7 +91,7 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
             return False
         return True
 
-    tree = inventory.walk(root) if inventory is not None else os.walk(root, followlinks=False)
+    tree = inventory.walk(root) if inventory is not None else walk_live(root)
     for current, dirs, files in tree:
         current_path = Path(current)
         parent = current_path.relative_to(root).as_posix()

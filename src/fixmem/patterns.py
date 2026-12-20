@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import stat
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Iterator
@@ -41,19 +39,8 @@ def _listing(directory: Path, inventory: Inventory | None):
         for kind in ("directory", "file", "symlink", "other"):
             for name in inventory.children(directory, kind):
                 yield name, kind == "directory", kind == "symlink"
-    elif fileio.PINNED_READS:
-        with fileio.pinned_directory(directory) as fd, os.scandir(fd) as entries:
-            for entry in entries:
-                yield entry.name, entry.is_dir(follow_symlinks=False), entry.is_symlink()
     else:
-        fileio.check_parents(directory)
-        if fileio.linked(directory.lstat()):
-            raise OSError(f"refusing linked directory: {directory}")
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                info = entry.stat(follow_symlinks=False)
-                linked = fileio.linked(info)
-                yield entry.name, stat.S_ISDIR(info.st_mode) and not linked, linked
+        yield from fileio.directory_entries(directory)
 
 
 def _literal(root: Path, parts: tuple[str, ...]):

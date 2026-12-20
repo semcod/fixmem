@@ -13,7 +13,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import InventoryWatch, accounting, audit_project, build_inventory_index, open_inventory, write_cache
+from fixmem import (
+    InventoryWatch, accounting, analyze_project, audit_project, build_inventory_index, discover_projects,
+    open_inventory, write_cache,
+)
 from fixmem.budget import ScanBudget, storage_bytes
 
 
@@ -68,6 +71,19 @@ def measure_audit(root: Path, expected: int, report: dict, memory_mib: int) -> N
                       "cpu": budget.usage()["cpuSeconds"]}, sort_keys=True), flush=True)
     if check["matches"] != expected or check["invalidCount"] or peak_kib > memory_mib * 1024:
         raise RuntimeError("indexed audit failed the memory or validation goal")
+    for label, call in (
+        ("live-discovery", lambda: discover_projects(root, require_cache=False, include_nested=True) == [root]),
+        ("live-analysis", lambda: analyze_project(root)["complete"]),
+        ("live-audit", lambda: audit_project(root)["declarationChecks"] == summary["declarationChecks"]),
+    ):
+        started = time.monotonic()
+        passed = call()
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_kib = peak // 1024 if sys.platform == "darwin" else peak
+        print(json.dumps({"phase": label, "elapsed": round(time.monotonic() - started, 6),
+                          "peakKiB": peak_kib, "passed": passed}, sort_keys=True), flush=True)
+        if not passed or peak_kib > memory_mib * 1024:
+            raise RuntimeError(f"{label} failed the memory or consistency goal")
 
 
 def benchmark(root: Path, count: int, width: int, memory_mib: int, require_events: bool,
@@ -119,6 +135,29 @@ def benchmark(root: Path, count: int, width: int, memory_mib: int, require_event
         measure_audit(root, count, check, memory_mib)
 
 
+def _release_fixture(parent: int, count: int, width: int) -> None:
+    """Release synthetic names by number so rmtree never buffers a million entries."""
+    for folder in range(math.ceil(count / width)):
+        try:
+            fd = os.open(str(folder), os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        except FileNotFoundError:
+            continue
+        try:
+            for number in range(min(width, count - width * folder)):
+                try:
+                    os.unlink(str(number), dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+            if folder == 0:
+                try:
+                    os.unlink("new", dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+        finally:
+            os.close(fd)
+        os.rmdir(str(folder), dir_fd=parent)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True, help="Existing scratch filesystem")
@@ -132,4 +171,16 @@ if __name__ == "__main__":
     if args.files < 2 or args.width < 2 or args.memory_mib < 1:
         parser.error("need at least two files, width two and a positive memory limit")
     with tempfile.TemporaryDirectory(dir=args.directory.resolve(strict=True), prefix="fixmem-benchmark-") as folder:
-        benchmark(Path(folder), args.files, args.width, args.memory_mib, args.require_events, args.measure, args.audit)
+        parent = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            benchmark(Path(folder), args.files, args.width, args.memory_mib, args.require_events, args.measure, args.audit)
+        finally:
+            try:
+                _release_fixture(parent, args.files, args.width)
+            finally:
+                os.close(parent)
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak_kib = peak // 1024 if sys.platform == "darwin" else peak
+    print(json.dumps({"phase": "after-fixture", "peakKiB": peak_kib}, sort_keys=True), flush=True)
+    if peak_kib > args.memory_mib * 1024:
+        raise RuntimeError("benchmark exceeded the memory goal including teardown")

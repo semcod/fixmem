@@ -3,6 +3,7 @@
 import os
 import secrets
 import stat
+from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -126,6 +127,67 @@ def pinned_directory(path, parent=None, *, create=False):
         yield fd
     finally:
         os.close(fd)
+
+
+def directory_entries(directory: Path) -> Generator[tuple[str, bool, bool], None, None]:
+    """Yield names with directory and link flags, without following a directory alias."""
+    if PINNED_READS:
+        try:
+            with pinned_directory(directory) as fd, os.scandir(fd) as entries:
+                for entry in entries:
+                    yield entry.name, entry.is_dir(follow_symlinks=False), entry.is_symlink()
+        except ValueError as error:
+            raise OSError(str(error)) from error
+    else:
+        check_parents(directory)
+        if linked(directory.lstat()):
+            raise OSError(f"refusing linked directory: {directory}")
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                is_link = linked(info)
+                yield entry.name, stat.S_ISDIR(info.st_mode) and not is_link, is_link
+
+
+def walk_live(root: Path, *, onerror: Callable[[OSError], None] | None = None
+              ) -> Iterator[tuple[Path, list[str], list[str]]]:
+    """Offer one prunable subdirectory or at most 512 file names at a time."""
+    stack = [(root, directory_entries(root))]
+    files = []
+    try:
+        while stack:
+            current, entries = stack[-1]
+            try:
+                item = next(entries, None)
+            except OSError as error:
+                if onerror is None:
+                    raise
+                onerror(error)
+                item = None
+            if item is None:
+                stack.pop()
+                if files:
+                    yield current, [], files
+                    files = []
+                continue
+            name, folder, is_link = item
+            if is_link:
+                continue
+            if not folder:
+                files.append(name)
+                if len(files) == 512:
+                    yield current, [], files
+                    files = []
+                continue
+            descend = [name]
+            yield current, descend, files
+            files = []
+            if descend:
+                child = current / name
+                stack.append((child, directory_entries(child)))
+    finally:
+        for _, entries in reversed(stack):
+            entries.close()
 
 
 def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
