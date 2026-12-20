@@ -599,3 +599,26 @@ success. A timeout, exhausted budget or missing completion record stops
 the report. Small inputs and other languages continue to use cooperative
 checks in the main process. These mechanisms do not impose an aggregate
 kernel memory ceiling.
+
+## Output memory
+
+On Linux with CPython 3.12.13 an existing report held 50,000 synthetic
+findings. Each had a numbered fragment path, a source, a disposition,
+a cleanup policy and a review flag. A text sink counted UTF-8 bytes and
+calculated SHA-256 without retaining the output. Each row used a separate
+process. The first RSS column is the high-water mark with the complete
+Python object already resident.
+
+| Output | Implementation | Bytes | Before KiB | Peak KiB | Seconds |
+| --- | --- | ---: | ---: | ---: | ---: |
+| JSON | Whole string, 3cc5baa | 9,350,023 | 37,112 | 90,872 | 0.334 |
+| JSON | Batched | 9,350,023 | 40,320 | 40,448 | 0.258 |
+| JSONL | Whole string, 3cc5baa | 6,850,015 | 37,404 | 50,716 | 0.096 |
+| JSONL | Batched | 6,850,015 | 37,580 | 37,708 | 0.267 |
+
+Both output digests matched their respective baselines. Compact encoding
+took longer in this run. The writer flushes each batch after 32,768
+characters and preserves one line per JSONL report. Individual string
+tokens can exceed that threshold. The report object, sorted mappings and
+the receiving program can still consume memory proportional to their
+inputs. These are sample peaks and timings, without a kernel limit.

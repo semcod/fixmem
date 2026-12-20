@@ -4,14 +4,35 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 import fixmem  # noqa: E402
+from fixmem import cli  # noqa: E402
 
 
 class ApiAndJsonlTests(unittest.TestCase):
+    def test_large_reports_write_incrementally_with_identical_format_and_escaping(self):
+        class Output:
+            def __init__(self):
+                self.chunks = []
+
+            def write(self, text):
+                self.chunks.append(text)
+                return len(text)
+
+        payload = {"paths": [{"name": "a\nb\udcff", "kind": "katalog-ł", "index": i} for i in range(4096)]}
+        for compact in (True, False):
+            output = Output()
+            options = {"separators": (",", ":")} if compact else {"indent": 2}
+            expected = json.dumps(payload, sort_keys=True, **options) + "\n"
+            with patch.object(cli._emit, "jsonl", compact, create=True), patch.object(sys, "stdout", output):
+                cli._emit(payload, as_json=True)
+            self.assertEqual("".join(output.chunks), expected)
+            self.assertLess(max(map(len, output.chunks)), 128 * 1024)
+
     def test_public_api_is_versioned_and_exports_modules(self):
         self.assertEqual(fixmem.API_VERSION, "1")
         info = fixmem.api_info()

@@ -26,6 +26,7 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Write large CLI reports in batches to avoid holding a second full JSON or JSONL document in memory.
 - Bound transient Python parser allocations on budgeted Linux audits and surface incomplete source analysis in the enclosing project and workspace reports.
 - Track correlated Python branches, standard-library aliases, simple directory changes and environment fallbacks for destinations. Report malformed sources as incomplete.
 - Compare executable status on reproduced files and report per-path differences. Recheck all outputs together for classification without assigning a shared duration to individual paths.

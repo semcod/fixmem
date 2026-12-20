@@ -20,15 +20,25 @@ from .inventory import Inventory, StaleListing, open_inventory, open_snapshot
 
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
-    if as_json:
-        # POSIX names may contain surrogate-escaped bytes. Keep the stream
-        # valid UTF-8 even when stdout uses the surrogateescape error handler.
-        if getattr(_emit, "jsonl", False):
-            print(json.dumps(value, sort_keys=True, separators=(",", ":")))
-        else:
-            print(json.dumps(value, indent=2, sort_keys=True))
-    else:
-        print(value if isinstance(value, str) else json.dumps(value, indent=2, ensure_ascii=False))
+    if not as_json and isinstance(value, str):
+        print(value)
+        return
+    # Keep POSIX surrogate-escaped names representable in machine output.
+    compact = as_json and getattr(_emit, "jsonl", False)
+    encoder = json.JSONEncoder(ensure_ascii=as_json, sort_keys=as_json, indent=None if compact else 2,
+                               separators=(",", ":") if compact else None)
+    # Batch small encoder tokens without building another copy of the report.
+    parts = []
+    length = 0
+    for token in encoder.iterencode(value):
+        parts.append(token)
+        length += len(token)
+        if length >= 32768:
+            sys.stdout.write("".join(parts))
+            parts.clear()
+            length = 0
+    parts.append("\n")
+    sys.stdout.write("".join(parts))
 
 
 def _parse_kv(value: str) -> tuple[str, str]:
