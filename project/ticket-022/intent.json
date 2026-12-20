@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-022",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Portable removal fallback and non-/proc open-file visibility adapter",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}
