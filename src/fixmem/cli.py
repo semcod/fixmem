@@ -236,7 +236,7 @@ def cmd_optimize(args: argparse.Namespace) -> int:
     return 0 if report["targetAchieved"] else 1
 
 
-def _observe_tokens(args: argparse.Namespace) -> tuple[Path, list[str], bool, int, float | None]:
+def _observe_tokens(args: argparse.Namespace) -> tuple[Path, list[str], bool, int, float | None, float | None, float | None]:
     tokens = list(args.tokens)
     if "--" not in tokens:
         raise ValueError("usage: fixmem observe [OPTIONS] [PATH] -- COMMAND...")
@@ -248,25 +248,35 @@ def _observe_tokens(args: argparse.Namespace) -> tuple[Path, list[str], bool, in
     as_json = args.json
     max_files = observe.DEFAULT_MAX_FILES
     timeout = None
+    max_seconds = getattr(args, "max_seconds", None)
+    max_memory_mb = getattr(args, "max_memory_mb", None)
     path_value = "."
     index = 0
     while index < len(options):
         token = options[index]
         if token == "--json":
             as_json = True
-        elif token in {"--max-files", "--timeout"}:
+        elif token in {"--max-files", "--timeout", "--max-seconds", "--max-memory-mb"}:
             if index + 1 >= len(options):
                 raise ValueError(f"{token} requires a value")
             value = options[index + 1]
             index += 1
             if token == "--max-files":
                 max_files = int(value)
-            else:
+            elif token == "--timeout":
                 timeout = float(value)
+            elif token == "--max-seconds":
+                max_seconds = float(value)
+            else:
+                max_memory_mb = float(value)
         elif token.startswith("--max-files="):
             max_files = int(token.split("=", 1)[1])
         elif token.startswith("--timeout="):
             timeout = float(token.split("=", 1)[1])
+        elif token.startswith("--max-seconds="):
+            max_seconds = float(token.split("=", 1)[1])
+        elif token.startswith("--max-memory-mb="):
+            max_memory_mb = float(token.split("=", 1)[1])
         elif token.startswith("-"):
             raise ValueError(f"unknown observe option: {token}")
         elif path_value == ".":
@@ -274,12 +284,13 @@ def _observe_tokens(args: argparse.Namespace) -> tuple[Path, list[str], bool, in
         else:
             raise ValueError(f"unexpected observe argument: {token}")
         index += 1
-    return Path(path_value), command, as_json, max_files, timeout
+    return Path(path_value), command, as_json, max_files, timeout, max_seconds, max_memory_mb
 
 
 def cmd_observe(args: argparse.Namespace) -> int:
-    path, command, as_json, max_files, timeout = _observe_tokens(args)
-    report = observe.run_observe(path, command, max_files=max_files, timeout=timeout)
+    path, command, as_json, max_files, timeout, max_seconds, max_memory_mb = _observe_tokens(args)
+    report = observe.run_observe(path, command, max_files=max_files, timeout=timeout,
+                                 max_seconds=max_seconds, max_memory_mb=max_memory_mb)
     if as_json:
         _emit(report, as_json=True)
     else:
@@ -300,7 +311,7 @@ def cmd_index(args: argparse.Namespace) -> int:
     report = index.build_index(
         Path(args.path), db_path=Path(args.db) if args.db else None,
         max_files=args.max_files, reset=args.reset, resume=args.resume,
-        max_seconds=args.max_seconds,
+        max_seconds=args.max_seconds, max_memory_mb=args.max_memory_mb,
     )
     if args.json:
         _emit(report, as_json=True)
@@ -309,6 +320,17 @@ def cmd_index(args: argparse.Namespace) -> int:
               f"scanned={report['scanned']} reused={report['reused']} added={report['added']} "
               f"changed={report['changed']} removed={report['removed']} "
               f"complete={report['complete']}")
+    return 0 if report["complete"] else 1
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    report = index.benchmark(Path(args.path), max_files=args.max_files,
+                             max_seconds=args.max_seconds)
+    if args.json:
+        _emit(report, as_json=True)
+    else:
+        print(f"entries={report['entries']} cold={report['coldSeconds']}s warm={report['warmSeconds']}s "
+              f"warmReused={report['warmReused']} peakRss={report['peakRssBytes']} B")
     return 0 if report["complete"] else 1
 
 
@@ -440,11 +462,19 @@ def build_parser() -> argparse.ArgumentParser:
     index_cmd.add_argument("--db", help="Override index database path (.fixmem/index.sqlite3)")
     index_cmd.add_argument("--max-files", type=int, default=index.DEFAULT_MAX_FILES)
     index_cmd.add_argument("--max-seconds", type=float, help="Stop cleanly after this scan budget")
+    index_cmd.add_argument("--max-memory-mb", type=float, help="Stop when RSS exceeds this budget")
     index_mode = index_cmd.add_mutually_exclusive_group()
     index_mode.add_argument("--reset", action="store_true", help="Rebuild entries for this root")
     index_mode.add_argument("--resume", action="store_true", help="Resume a checkpointed scan")
     index_cmd.add_argument("--json", action="store_true")
     index_cmd.set_defaults(func=cmd_index)
+
+    bench_cmd = sub.add_parser("bench", help="Benchmark cold/warm incremental index scans")
+    bench_cmd.add_argument("path", nargs="?", default=".")
+    bench_cmd.add_argument("--max-files", type=int, default=index.DEFAULT_MAX_FILES)
+    bench_cmd.add_argument("--max-seconds", type=float)
+    bench_cmd.add_argument("--json", action="store_true")
+    bench_cmd.set_defaults(func=cmd_bench)
 
     optimize_cmd = sub.add_parser("optimize", help="Plan a subset of cleanup candidates to reach a target free space (dry-run)")
     optimize_cmd.add_argument("path", nargs="?", default=".")
@@ -463,6 +493,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     observe_cmd = sub.add_parser("observe", help="Run a command and report filesystem changes (read-only observer)")
     observe_cmd.add_argument("--json", action="store_true")
+    observe_cmd.add_argument("--max-seconds", type=float)
+    observe_cmd.add_argument("--max-memory-mb", type=float)
     observe_cmd.add_argument("tokens", nargs=argparse.REMAINDER)
     observe_cmd.set_defaults(func=cmd_observe)
 
