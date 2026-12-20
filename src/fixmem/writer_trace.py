@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import safety
+from . import command_budget, safety
 
 MAX_RECORDS = 2048
 MAX_PATH_BYTES = 256 << 10
@@ -56,14 +56,16 @@ class WriterTrace:
                 return
         self.records[key] = self.records.get(key, 0) + int(match[4])
 
-    def _drain(self, reader: int, deadline: float | None) -> None:
+    def _drain(self, reader: int, deadline: float | None, pid: int) -> None:
         pending = b""
         with selectors.DefaultSelector() as selector:
             selector.register(reader, selectors.EVENT_READ)
             while True:
                 left = None if deadline is None else deadline - time.monotonic()
-                if (left is not None and left <= 0) or not selector.select(left):
+                if left is not None and left <= 0:
                     raise subprocess.TimeoutExpired("trace", 0)
+                if not selector.select(command_budget.poll_delay(pid, left)):
+                    continue
                 data = os.read(reader, MAX_LINE)
                 if not data:
                     if pending:
@@ -94,8 +96,9 @@ class WriterTrace:
             finally:
                 os.close(writer)
             try:
-                self._drain(reader, deadline)
-                status = process.wait(timeout=None if deadline is None else max(0, deadline - time.monotonic()))
+                command_budget.started()
+                self._drain(reader, deadline, process.pid)
+                status = command_budget.wait(process, deadline)
                 if status:
                     self.reason = self.reason or "trace-or-command-failed"
                 return status

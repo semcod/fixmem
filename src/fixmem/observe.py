@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import audit, correlation, profiles, safety
+from . import audit, command_budget, correlation, profiles, safety
+from .budget import checkpoint
 from .fileio import checked_path
 from .patterns import suggestion
 
@@ -136,6 +137,7 @@ def classify_created(created: list[str], after: dict[str, Any], root: Path) -> l
     candidates: list[dict[str, Any]] = []
     covered: set[str] = set()
     for path in sorted(created, key=lambda item: (len(Path(item).parts), item)):
+        checkpoint()
         if path in covered or any(part.as_posix() in covered for part in Path(path).parents):
             continue
         row = after[path]
@@ -167,8 +169,10 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
 
     trace = WriterTrace(root) if trace_writes else None
     limits = dict(max_files=max_files, max_seconds=max_seconds, max_memory_mb=max_memory_mb)
+    command_budget.phase("snapshot-before")
     with InventoryWatch(root, _private=True) as session:
         before = session.refresh(**limits)
+        command_budget.phase("command")
         started = time.time()
         timed_out = False
         error: str | None = None
@@ -177,9 +181,8 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
             if trace is not None:
                 returncode = trace.run(command, timeout=timeout, stdout=command_stdout)
             else:
-                completed = subprocess.run(list(command), cwd=root, timeout=timeout, check=False,
-                                           stdout=command_stdout)
-                returncode = completed.returncode
+                returncode = command_budget.observe_command(list(command), root=root, timeout=timeout,
+                                                            stdout=command_stdout)
         except subprocess.TimeoutExpired:
             timed_out = True
             returncode = 124
@@ -188,6 +191,7 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
             returncode = 127
             error = str(failure)
         duration = time.time() - started
+        command_budget.phase("snapshot-after", exit_code=returncode)
         after = session.refresh(**limits, capture_changes=before["complete"])
 
     delta = after.get("changes") or {}

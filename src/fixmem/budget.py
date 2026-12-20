@@ -63,6 +63,7 @@ class ScanBudget:
         if max_io_bytes is not None and (not isinstance(max_io_bytes, int) or max_io_bytes < 0):
             raise ValueError("I/O budget must be a nonnegative byte count")
         self.remaining = max_files
+        self.parent: ScanBudget | None = None
         self.deadline = time.monotonic() + max_seconds if max_seconds is not None else None
         self.memory_mb = max_memory_mb
         self.cpu_start = time.process_time()
@@ -76,6 +77,8 @@ class ScanBudget:
         self.until_sample = 0
 
     def stop(self, *, boundary: bool = True, report: bool = False) -> str | None:
+        if self.parent is not None:
+            self.parent.check_report(boundary=boundary)
         if not report and self.remaining is not None and self.remaining <= 0:
             return "max-files"
         if self.deadline is not None and time.monotonic() >= self.deadline:

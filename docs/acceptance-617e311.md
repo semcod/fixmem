@@ -104,8 +104,25 @@ done
 | FM-301 | Pass | A million-entry directory and a million-row previous generation ran under 64 MiB. An exact entry cap stopped in the directory. Resume preserved public rows and counted each remaining entry once. |
 | FM-302 | Pass | `test_inventory_cli` shares one report across nine read paths with live listing or measurement disabled. It rejects changed built-in policy, modified manifests even with restored mtime, interrupted and unrelated generations. Older reports need one refresh. No inventory can authorize apply. |
 | FM-303 | Pass | On Linux the watched small edit examined four entries at all three scales. `test_watch` compares full metadata after queue loss and changes to baseline or profiles and verifies fallback to a full scan. Incremental events require a continuous watcher. |
-| FM-304 | Open | See the resource limits section below. |
+| FM-304 | Pass | `test_operation_budgets` and `test_command_budgets` verify cooperative limits across the eight query commands and the two command runners. Controlled interruption, zero budgets, live and saved reads, two-stage resume, process groups, worker CPU and storage counters and retained partial exports were exercised on Linux. See the limits below. |
 | FM-305 | Pass | `test_repro` and worker tests exercise 8 MiB per output stream, descendants, timeout, copy and export capacity including inode exhaustion. A retained incomplete export has a separate path and no successful attestation. The private tmpfs prevents reflinking across the boundary. |
 | FM-306 | Partial | `test_benchmark_acceptance` checks observed cleanup, failed unlink, incomplete runs and normalized units. Separate cold and warm processes ran at three scales on Linux. Native macOS and Windows measurements remain outstanding. |
 | FM-307 | Pass | `test_accounting`, optimizer and selection tests check mount scope, inode deduplication, overlapping matches and sparse data. Receipts separate an allocated-block estimate from signed observed free-space change. Reflink sharing and unrelated writes can affect the latter. |
 | FM-308 | Pass | Cost tests compare the selected subset with exhaustive solutions on 50 small cases. Verified offline samples include time, CPU, block counters, date and observed range. Inputs must still match. Download cost is zero for verified network-isolated runs and otherwise unknown. Large selection problems may use an explicitly labelled heuristic. Use `--require-offline-repro` for a plan limited to verified local producers. |
+
+### Resource limits
+
+The CLI applies the same deadline across inventory and report generation.
+A cancelled directory rolls back to its last committed cursor. Report
+cancellation leaves the complete generation available. The next invocation
+starts with a fresh budget. Live queries return incomplete status without a
+persistent checkpoint. The two commands that run code never replay it.
+A stop can occur after an operator-supplied process has already changed files.
+Read `commandStarted`, `phase`, `commandExitCode` and `export` before retrying.
+
+RSS and physical storage I/O are sampled. Long system calls can extend the
+elapsed time, transient peaks can escape sampling and summed process RSS can
+count shared mappings more than once. Linux wait counters include CPU and I/O
+blocks even for a short-lived child. A timed observation can stop its own
+POSIX process group. A detached process can outlive that group. The optional
+isolated worker has separate namespace, copy, output and cgroup controls.

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from . import inputs, regeneration, safety
+from .budget import checkpoint
 from .fileio import pinned_directory
 
 Report = dict[str, Any]
@@ -70,6 +71,7 @@ def observation_stamps(root: Path, created: list[str], modified: list[str]) -> d
     """Record a bounded set of identities. A parent mtime change is not a write to its contents."""
     stamps = {}
     for path in islice(chain(created, modified), MAX_OUTPUTS):
+        checkpoint()
         stamp = _identity(root, path)
         if stamp:
             stamps[path] = stamp

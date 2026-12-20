@@ -150,8 +150,24 @@ host. Use trusted commands. Observation stores its baseline in a private
 temporary SQLite database and leaves the project's index alone. Linux
 inotify events can include short-lived writes. The output separates events
 from confirmed creations, modifications and deletions. If either inventory
-is incomplete the diff is withheld. Scan limits include --max-files,
---max-seconds and --max-memory-mb. The CLI returns the command's exit code.
+is incomplete the diff is withheld. Per-scan limits include `--max-files`,
+`--max-seconds` and `--max-memory-mb`. These can stop a snapshot while
+still running the trusted command and returning its exit code.
+
+Use `--operation-timeout 30s` on `observe` or `repro` to include setup,
+execution, scans, verification and optional export. The existing `--timeout`
+only covers the command. Linux also supports `--cpu-budget`, `--io-budget`
+and `--memory-budget` for the whole operation. Place limits before `--`.
+Exhausting a limit before execution prevents launch. A later stop reports
+`phase`, `commandStarted`, the exit code if known and any partial export.
+Check these fields before retrying. No command is automatically rerun.
+
+These are cooperative limits. Linux samples descendants seen in procfs,
+counts shared RSS in each process and collects the worker's CPU and block
+counters at exit. Samples can miss brief peaks and detached processes.
+When stopping a timed observation on POSIX, fixmem signals the new process
+group it owns. The command can still make lasting changes on the host.
+Use `repro` for isolated execution of a trusted build.
 
 On Linux, `observe PATH --trace-writes --json -- COMMAND...` runs the
 requested command under system `strace` with `--kill-on-exit`. If unavailable

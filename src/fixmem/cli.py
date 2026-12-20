@@ -11,10 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from . import (
-    __version__, analysis, audit, cachefile, correlation, diagnostics, index, integrations,
+    __version__, analysis, audit, cachefile, command_budget, correlation, diagnostics, index, integrations,
     memory, observe, optimize, profiles, queries, regeneration, repro, safety, selection, storage, xdg,
 )
-from .budget import ScanBudget
+from .budget import BudgetExceeded, ScanBudget, report_limits
 from .fileio import checked_path
 from .inventory import Inventory
 
@@ -425,65 +425,45 @@ def _show_optimize(report, args) -> int:
     return 0 if report["targetAchieved"] and report["complete"] else 1
 
 
-def _observe_tokens(args: argparse.Namespace) -> tuple[Path, list[str], bool, int, float | None, float | None, float | None, bool]:
-    tokens = list(args.tokens)
-    if "--" not in tokens:
-        raise ValueError("usage: fixmem observe [OPTIONS] [PATH] -- COMMAND...")
-    separator = tokens.index("--")
-    options = tokens[:separator]
-    command = tokens[separator + 1:]
-    if not command:
-        raise ValueError("observe requires a command after --")
-    as_json = args.json
-    max_files = observe.DEFAULT_MAX_FILES
-    trace_writes = args.trace_writes
-    timeout = None
-    max_seconds = getattr(args, "max_seconds", None)
-    max_memory_mb = getattr(args, "max_memory_mb", None)
-    path_value = "."
-    index = 0
-    while index < len(options):
-        token = options[index]
-        if token == "--json":
-            as_json = True
-        elif token == "--trace-writes":
-            trace_writes = True
-        elif token in {"--max-files", "--timeout", "--max-seconds", "--max-memory-mb"}:
-            if index + 1 >= len(options):
-                raise ValueError(f"{token} requires a value")
-            value = options[index + 1]
-            index += 1
-            if token == "--max-files":
-                max_files = int(value)
-            elif token == "--timeout":
-                timeout = float(value)
-            elif token == "--max-seconds":
-                max_seconds = float(value)
-            else:
-                max_memory_mb = float(value)
-        elif token.startswith("--max-files="):
-            max_files = int(token.split("=", 1)[1])
-        elif token.startswith("--timeout="):
-            timeout = float(token.split("=", 1)[1])
-        elif token.startswith("--max-seconds="):
-            max_seconds = float(token.split("=", 1)[1])
-        elif token.startswith("--max-memory-mb="):
-            max_memory_mb = float(token.split("=", 1)[1])
-        elif token.startswith("-"):
-            raise ValueError(f"unknown observe option: {token}")
-        elif path_value == ".":
-            path_value = token
-        else:
-            raise ValueError(f"unexpected observe argument: {token}")
-        index += 1
-    return Path(path_value), command, as_json, max_files, timeout, max_seconds, max_memory_mb, trace_writes
+def _command_options(parser: argparse.ArgumentParser) -> None:
+    _resource_options(parser)
+    parser.add_argument("--timeout", type=_timeout, help="Command-only timeout in seconds")
+    parser.add_argument("--operation-timeout", type=_timeout, help="Total time including preparation and verification")
+    parser.add_argument("--memory-budget", type=optimize.parse_size, help="Cooperative RSS limit including workers")
+    parser.add_argument("path", nargs="?", type=Path, default=Path("."))
+    parser.epilog = "Append -- COMMAND [ARG ...] to run the trusted command exactly once."
+
+
+def _supervised(args, run, render) -> int:
+    if not args.child:
+        raise ValueError(f"{args.command} requires a command after --")
+    budget = command_budget.CommandBudget(seconds=args.operation_timeout, memory_bytes=args.memory_budget,
+                                          cpu_seconds=args.cpu_budget, io_bytes=args.io_budget)
+    try:
+        with report_limits(budget):
+            command_budget.phase("preflight")
+            report = run()
+    except (BudgetExceeded, KeyboardInterrupt) as error:
+        reason = "cancelled" if isinstance(error, KeyboardInterrupt) else str(error)
+        report = queries.incomplete(args.command, args.path, budget.phase, reason, budget)
+        report.update(budget.progress())
+        _emit(report, as_json=args.json)
+        return report["exitCode"]
+    if budget.limited:
+        report["resources"] = budget.usage()
+    return render(report, args.json)
 
 
 def cmd_observe(args: argparse.Namespace) -> int:
-    path, command, as_json, max_files, timeout, max_seconds, max_memory_mb, trace_writes = _observe_tokens(args)
-    report = observe.run_observe(path, command, max_files=max_files, timeout=timeout,
-                                 max_seconds=max_seconds, max_memory_mb=max_memory_mb,
-                                 trace_writes=trace_writes, command_stdout=2 if as_json else None)
+    def run():
+        return observe.run_observe(args.path, args.child, max_files=args.max_files, timeout=args.timeout,
+                                   max_seconds=args.max_seconds, max_memory_mb=args.max_memory_mb,
+                                   trace_writes=args.trace_writes, command_stdout=2 if args.json else None)
+
+    return _supervised(args, run, _show_observe)
+
+
+def _show_observe(report, as_json) -> int:
     if as_json:
         _emit(report, as_json=True)
     else:
@@ -572,70 +552,17 @@ def cmd_integrations(args: argparse.Namespace) -> int:
     return 0
 
 
-def _repro_tokens(args: argparse.Namespace):
-    tokens = list(args.tokens)
-    if "--" not in tokens:
-        raise ValueError("usage: fixmem repro [OPTIONS] [PATH] -- COMMAND...")
-    separator = tokens.index("--")
-    options = tokens[:separator]
-    command = tokens[separator + 1:]
-    if not command:
-        raise ValueError("repro requires a command after --")
-    as_json = args.json
-    sandbox_root = args.sandbox_root
-    keep_sandbox = args.keep_sandbox
-    require_cgroup = args.require_cgroup
-    timeout = args.timeout
-    removals = list(args.remove or [])
-    sources = list(args.input or [])
-    path_value = "."
-    index = 0
-    while index < len(options):
-        token = options[index]
-        if token == "--json":
-            as_json = True
-        elif token == "--keep-sandbox":
-            keep_sandbox = True
-        elif token == "--require-cgroup":
-            require_cgroup = True
-        elif token in {"--sandbox-root", "--remove", "--input", "--timeout"}:
-            if index + 1 >= len(options):
-                raise ValueError(f"{token} requires a value")
-            value = options[index + 1]
-            index += 1
-            if token == "--sandbox-root":
-                sandbox_root = value
-            elif token == "--remove":
-                removals.append(value)
-            elif token == "--input":
-                sources.append(value)
-            else:
-                timeout = float(value)
-        elif token.startswith("--sandbox-root="):
-            sandbox_root = token.split("=", 1)[1]
-        elif token.startswith("--remove="):
-            removals.append(token.split("=", 1)[1])
-        elif token.startswith("--input="):
-            sources.append(token.split("=", 1)[1])
-        elif token.startswith("--timeout="):
-            timeout = float(token.split("=", 1)[1])
-        elif token.startswith("-"):
-            raise ValueError(f"unknown repro option: {token}")
-        elif path_value == ".":
-            path_value = token
-        else:
-            raise ValueError(f"unexpected repro argument: {token}")
-        index += 1
-    return Path(path_value), removals, command, as_json, sandbox_root, timeout, keep_sandbox, sources, require_cgroup
-
-
 def cmd_repro(args: argparse.Namespace) -> int:
-    path, removals, command, as_json, sandbox_root, timeout, keep_sandbox, sources, require_cgroup = _repro_tokens(args)
-    report = repro.run_repro(
-        path, removals, command,
-        sandbox_root=Path(sandbox_root) if sandbox_root else None,
-        timeout=timeout, keep_sandbox=keep_sandbox, input_paths=sources, require_cgroup=require_cgroup,
-    )
+    def run():
+        return repro.run_repro(args.path, args.remove, args.child,
+                               sandbox_root=Path(args.sandbox_root) if args.sandbox_root else None,
+                               timeout=args.timeout, keep_sandbox=args.keep_sandbox,
+                               input_paths=args.input, require_cgroup=args.require_cgroup)
+
+    return _supervised(args, run, _show_repro)
+
+
+def _show_repro(report, as_json) -> int:
     if as_json:
         _emit(report, as_json=True)
     else:
@@ -818,11 +745,10 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     repro_cmd.add_argument("--keep-sandbox", action="store_true")
     repro_cmd.add_argument("--require-cgroup", action="store_true",
                            help="Require a verified transient systemd user scope for all worker processes")
-    repro_cmd.add_argument("--timeout", type=float)
     repro_cmd.add_argument("--remove", action="append", default=[])
     repro_cmd.add_argument("--input", action="append", default=[], metavar="REL",
                            help="Bind the measurement to a local source file (repeatable)")
-    repro_cmd.add_argument("tokens", nargs=argparse.REMAINDER)
+    _command_options(repro_cmd)
     repro_cmd.set_defaults(func=cmd_repro)
 
     integrations_cmd = sub.add_parser("integrations", help="Report availability of sibling tools and capability boundaries (read-only)")
@@ -883,10 +809,11 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     observe_cmd = sub.add_parser("observe", help="Run a command and report filesystem changes (read-only observer)")
     observe_cmd.add_argument("--json", action="store_true")
     observe_cmd.add_argument("--max-seconds", type=float)
+    observe_cmd.add_argument("--max-files", type=int, default=observe.DEFAULT_MAX_FILES)
     observe_cmd.add_argument("--max-memory-mb", type=float)
     observe_cmd.add_argument("--trace-writes", action="store_true",
                              help="Attribute scoped write syscalls to PIDs using Linux strace")
-    observe_cmd.add_argument("tokens", nargs=argparse.REMAINDER)
+    _command_options(observe_cmd)
     observe_cmd.set_defaults(func=cmd_observe)
 
     xdg_cmd = sub.add_parser("xdg", help="Show XDG cache/state/data/config roots and cache entries (read-only)")
@@ -1039,14 +966,16 @@ def main(argv: list[str] | None = None) -> int:
             cleaned.append(token)
     options = cleaned[:cleaned.index("--")] if "--" in cleaned else cleaned
     machine = jsonl or "--json" in options
+    supervised = bool(options) and options[0] in {"observe", "repro"}
     _emit.jsonl = jsonl
     parser = build_parser(json_errors=machine)
     try:
-        args = parser.parse_args(cleaned)
+        args = parser.parse_args(options if supervised else cleaned)
     except ValueError as error:
         return _failure(argparse.Namespace(json=machine), str(error), 2)
-    # observe/repro parse trailing options themselves. Keep child flags
-    # following the separator entirely outside the caller's output policy.
+    # Never parse child options or separators as fixmem flags.
+    if supervised:
+        args.child = cleaned[len(options) + 1:]
     if machine:
         args.json = True
     if getattr(args, "resolver", None):

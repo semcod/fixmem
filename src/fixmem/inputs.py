@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from . import mounts, safety
+from .budget import active_budget
 from .fileio import pinned_directory
 
 MANIFESTS = frozenset({
@@ -131,6 +132,8 @@ def describe(parent: int, command: Sequence[str], declared: Sequence[str], targe
 
 
 def _requirements(parent, tool, declared, targets, script, check_budget=None):
+    if check_budget is None and (limits := active_budget()) is not None:
+        check_budget = limits.check_report
     if len(declared) > MAX_DECLARED:
         raise ValueError(f"at most {MAX_DECLARED} reproduction inputs are supported")
     identity = _tool(tool)

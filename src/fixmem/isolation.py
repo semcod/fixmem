@@ -11,6 +11,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import command_budget
+
 OUTPUT_LIMIT = 4000
 BWRAP = "/usr/bin/bwrap"
 SYSTEMD_RUN = "/usr/bin/systemd-run"
@@ -93,9 +95,9 @@ os.execvp(sys.argv[2], sys.argv[2:])
 def _wait_worker(process, deadline, timeout):
     """Reap this worker only. Concurrent children must not change its resource counts."""
     while True:
-        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
-        if pid:
-            process.returncode = os.waitstatus_to_exitcode(status)
+        command_budget.poll_delay(process.pid, 0)
+        usage = command_budget.reap(process)
+        if usage is not None:
             return process.returncode, {
                 "scope": "isolation-worker", "cpuSeconds": usage.ru_utime + usage.ru_stime,
                 "inputBlocks": usage.ru_inblock, "outputBlocks": usage.ru_oublock,
@@ -111,7 +113,9 @@ def _run(process, channel, timeout):
     truncated = [False, False]
     started = time.monotonic()
     deadline = started + timeout
+    command_budget.poll_delay(process.pid, 0)
     channel.sendall(b"Y")
+    command_budget.started()
     expired = False
     usage = None
     with selectors.DefaultSelector() as streams:
@@ -122,7 +126,7 @@ def _run(process, channel, timeout):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(process.args, timeout)
-                for key, _ in streams.select(remaining):
+                for key, _ in streams.select(command_budget.poll_delay(process.pid, remaining)):
                     chunk = os.read(key.fd, 65536)
                     if not chunk:
                         streams.unregister(key.fileobj)
@@ -176,8 +180,17 @@ def worker(command, timeout, *, require_cgroup=False):
             child.close()
             descriptors = []
             try:
-                host.settimeout(5)
-                ready, descriptors, _, _ = socket.recv_fds(host, 1, 1)
+                setup_deadline = time.monotonic() + 5
+                while True:
+                    left = setup_deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError("isolation setup timed out")
+                    host.settimeout(max(0.001, command_budget.poll_delay(process.pid, left)))
+                    try:
+                        ready, descriptors, _, _ = socket.recv_fds(host, 1, 1)
+                        break
+                    except TimeoutError:
+                        continue
                 if ready != b"R" or len(descriptors) != 1:
                     if unit:
                         raise ValueError("cgroup or Bubblewrap setup failed, check the systemd user manager")

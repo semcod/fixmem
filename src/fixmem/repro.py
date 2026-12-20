@@ -10,7 +10,8 @@ from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
 
-from . import inputs, mounts, safety
+from . import command_budget, inputs, mounts, safety
+from .budget import checkpoint
 from .fileio import pinned_directory
 from .isolation import worker
 from .regeneration import DigestBudget, fingerprint
@@ -74,6 +75,7 @@ def _copy(source, destination, omit, remaining, prefix=PurePosixPath(), *, mount
         mount = mounts.descriptor_mount(source)
     with os.scandir(source) as entries:
         for entry in entries:
+            checkpoint()
             name = entry.name
             path = prefix / name
             remaining[1] -= 1
@@ -111,6 +113,7 @@ def _copy(source, destination, omit, remaining, prefix=PurePosixPath(), *, mount
                     mode = 0o700 if info.st_mode & 0o111 else 0o600
                     with os.fdopen(os.open(name, flags, mode, dir_fd=destination), "wb") as target:
                         while block := stream.read(65536):
+                            checkpoint()
                             remaining[0] -= len(block)
                             if remaining[0] < 0:
                                 raise ValueError("repro copy byte limit exceeded")
@@ -121,6 +124,7 @@ def _copy(source, destination, omit, remaining, prefix=PurePosixPath(), *, mount
 
 def _export(work, base: Path, max_bytes: int, max_entries: int) -> dict[str, Any]:
     result = {"status": "incomplete", "path": None, "partialPath": None, "error": None}
+    command_budget.phase("export", export=result)
     try:
         with pinned_directory(base, create=True) as parent:
             result["estimatedBytes"] = _preflight(work, parent, set(), max_bytes, max_entries)
@@ -170,7 +174,9 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
         raise ValueError("parent traversal in sandbox root")
     export = {"status": "not-requested", "path": None, "partialPath": None, "error": None}
     paths = list(map(str, checked))
+    command_budget.phase("isolation")
     with worker(command, 60 if timeout is None else timeout, require_cgroup=require_cgroup) as (work, executable, run):
+        command_budget.phase("copy")
         with pinned_directory(root) as project:
             identity = os.fstat(project)
             try:
@@ -185,7 +191,9 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
             evidence = inputs.describe(work, command, input_paths, paths, executable=executable)
             if evidence != inputs.describe(project, command, input_paths, paths, executable=executable):
                 raise ValueError("reproduction inputs changed during copy")
+        command_budget.phase("command")
         result = run()
+        command_budget.phase("verification", exit_code=result["exitCode"])
         outputs = []
         statuses = []
         budget = DigestBudget(max_copy_bytes, max_entries)

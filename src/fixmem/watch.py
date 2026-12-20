@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import index, index_store, observe, profiles
-from .budget import ScanBudget
+from .budget import ScanBudget, active_budget
 from .events import Events
 from .fileio import pinned_directory
 
@@ -70,6 +70,7 @@ class InventoryWatch:
         if not self._active:
             raise ValueError("use InventoryWatch inside a with statement")
         budget = ScanBudget(max_files, max_seconds, max_memory_mb, max_cpu_seconds, max_io_bytes)
+        budget.parent = active_budget()
         self._events = []
         self._fallback = None
         self._incremental = False
