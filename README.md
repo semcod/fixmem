@@ -338,6 +338,11 @@ Other candidates and older reports without input fingerprints use labelled
 heuristic costs. Refresh measurements after toolchain or environment changes.
 Offline timing excludes downloads. Reports are unsigned.
 
+Each reproduced output must contain data. An identical empty file or a
+directory containing only empty files can reappear with `allRegenerated`
+true, but its output check reports `empty` and the run stays unverified.
+This also applies when rechecking an older report for planning.
+
 Use `optimize --require-offline-repro --repro-report FILE` to restrict the
 selection to current single-output measurements. Repeat `--repro-report`
 for more paths. Without a matching report, strict mode leaves the path out

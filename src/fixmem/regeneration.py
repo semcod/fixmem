@@ -198,9 +198,16 @@ def project_fingerprint(root: Path, relative: str, *, check_budget=None,
     path = Path(relative)
     if not path.parts or path.is_absolute() or ".." in path.parts or path.as_posix() != relative:
         raise ValueError("invalid reproduction path")
+    if budget is None:
+        budget = DigestBudget()
+    before = budget.bytes_left
     with pinned_directory(root) as project, pinned_directory(path.parent, project) as parent:
-        return fingerprint(Path(path.name), dir_fd=parent, check_budget=check_budget, budget=budget,
-                           mount=mounts.descriptor_mount(project))
+        result = fingerprint(Path(path.name), dir_fd=parent, check_budget=check_budget, budget=budget,
+                             mount=mounts.descriptor_mount(project))
+    # Older reports could label a matching empty tree as regenerated.
+    if before == budget.bytes_left:
+        raise ValueError("empty output cannot establish reproduction")
+    return result
 
 
 def apply_timings(candidates: list[dict[str, Any]], reports: Iterable[dict[str, Any]],

@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import unittest
@@ -104,6 +105,63 @@ class RegenerationTests(unittest.TestCase):
             self.assertFalse(report["contentVerified"])
             self.assertIsNone(report["contentSha256"])
             self.assertEqual(self.plan(report)["measuredCandidates"], 0)
+
+    def test_identical_empty_outputs_are_not_proof_even_in_a_group(self):
+        for path, code in (("blank", "p.touch()"), ("folder", "p.mkdir()"),
+                           ("tree", "p.mkdir(); (p / 'marker').touch()")):
+            with self.subTest(path=path):
+                p = self.project / path
+                if path == "blank":
+                    p.touch()
+                else:
+                    p.mkdir()
+                    if path == "tree":
+                        (p / "marker").touch()
+                for targets in ([path], [".pytest_cache", path]):
+                    script = self.command[-1] if len(targets) > 1 else "from pathlib import Path"
+                    command = [*self.command[:-1], script + f"; p=Path({path!r}); {code}"]
+                    result = repro.run_repro(self.project, targets, command)
+                    self.assertEqual(result["exitCode"], 0, result["stderr"])
+                    self.assertTrue(result["allRegenerated"])
+                    self.assertFalse(result["contentVerified"])
+                    self.assertFalse(result["passed"])
+                    self.assertEqual(result["outputChecks"][-1]["status"], "empty")
+                    self.assertFalse(correlation.correlate(self.project, [result]).paths)
+                with self.assertRaisesRegex(ValueError, "empty"):
+                    regeneration.project_fingerprint(self.project, path)
+
+    def test_legacy_empty_digest_cannot_verify_a_current_empty_output(self):
+        (self.project / ".pytest_cache/state").write_bytes(b"")
+        command = [*self.command[:-1], self.command[-1].replace("'data'", "''")]
+        legacy = repro.run_repro(self.project, [".pytest_cache"], command)
+        digest = regeneration.fingerprint(self.project / ".pytest_cache")
+        legacy.update(passed=True, contentVerified=True, contentSha256=digest)
+        legacy.pop("outputChecks")
+        self.assertFalse(correlation.correlate(self.project, [legacy]).paths)
+        self.assertEqual(self.plan(legacy)["measuredCandidates"], 0)
+
+    def test_host_canary_and_host_loopback_stay_outside_the_worker(self):
+        sentinel = self.root / "host-control"
+        sentinel.write_text("unchanged")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            code = self.command[-1] + f"""
+import socket
+host = Path({str(sentinel)!r})
+for action in (host.read_bytes, lambda: host.write_text('change')):
+    try:
+        action()
+    except OSError:
+        continue
+    raise SystemExit('worker reached host control file')
+with socket.socket() as client:
+    client.settimeout(1)
+    assert client.connect_ex({listener.getsockname()!r}) != 0
+"""
+            result = repro.run_repro(self.project, [".pytest_cache"], [sys.executable, "-c", code])
+        self.assertEqual(sentinel.read_text(), "unchanged")
+        self.assertTrue(result["passed"], result["stderr"])
 
     def test_missing_target_and_multiple_outputs_are_not_measurements(self):
         report = repro.run_repro(self.project, ["new"], [sys.executable, "-c",

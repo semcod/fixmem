@@ -123,6 +123,7 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
         statuses = []
         budget = DigestBudget(max_copy_bytes, max_entries)
         for path, original in zip(checked, originals):
+            before = budget.bytes_left
             try:
                 output = _digest(work, path, budget)
             except (ValueError, OSError):
@@ -133,8 +134,12 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
                     status = "no-original"
                 elif output is None:
                     status = "missing"
+                elif output != original:
+                    status = "different"
                 else:
-                    status = "matched" if output == original else "different"
+                    # A producer can create a directory or placeholder without
+                    # rebuilding data. Require payload bytes for each output.
+                    status = "empty" if before == budget.bytes_left else "matched"
             outputs.append(output)
             statuses.append(status)
         if keep_sandbox:
@@ -154,7 +159,8 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
             )
     except (ValueError, OSError):
         unchanged = False
-    passed = result["exitCode"] == 0 and all(originals) and originals == outputs and stable and unchanged
+    passed = (result["exitCode"] == 0 and all(status == "matched" for status in statuses)
+              and stable and unchanged)
     return {
         "schema": "fixmem.reproduce/v1", **result, "passed": passed,
         "isolation": "bubblewrap", "executable": executable,

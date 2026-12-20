@@ -73,3 +73,12 @@ FM-206 follow-up for project configuration. Resolve simple path constants
 from local Python settings already included in the source scan. Keep the
 analysis bounded, never import project code and bind the result to both
 the writer and its settings before reusing it as review-only evidence.
+
+The supplied `fixmem-TODO-617e311.md` on 20 December adds exact acceptance
+criteria for FM-101–112, 201–214, 301–308 and 401–407. Its SHA-256 is
+`8b0a7cd4703f22ff41992e37771346afc01427508ea0c17efd773920910aae89`.
+Use the existing inventory, diagnostics, analysis, cleanup, observation and
+regeneration paths. Reproduce remaining failures on isolated fixtures before
+fixing them. Record per-ID status, commands and limitations under docs.
+Keep published integrations, CI rollout and release authority in the
+existing Planfile workstreams. No changes to host settings or user data.
