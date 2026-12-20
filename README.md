@@ -62,6 +62,11 @@ fixmem cache verify PATH --recursive        # structural + semantic validation
 
 `.cache` profiles include safe renewable caches (`**/__pycache__`, `**/*.pyc`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.code2llm_cache`) and for artifacts the reproducible `cache/libguestfs` and `code2llm_output`. Broad `work/*`, `build`, `dist` and `node_modules` rules are intentionally not written by default; `fixmem audit` reports them for review and `--semantic` validation flags them.
 
+The optional `project` field in a v1 declaration accepts 1–128 characters
+from `[A-Za-z0-9_.:/-]`, for example `semcod/fixmem`. Omit the field for
+an unnamed project. Review any legacy identifier outside that set before
+merging. Unknown schema versions are rejected without automatic migration.
+
 `audit --write` and `cache reconcile --apply --yes` add only safe cache
 suggestions by default. Review-required suggestions such as `build`, `dist`,
 `node_modules`, `target` and `work/*` require `--include-review`. Review

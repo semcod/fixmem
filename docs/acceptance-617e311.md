@@ -167,5 +167,33 @@ strace -f -qq -c -e trace=%file,getdents64,fsync,fdatasync -U calls,errors,name 
 
 | ID | Status | What the test establishes |
 | --- | --- | --- |
+| FM-403 | Partial | `test_cache_contract` passed against two digest-checked candidate schema copies and 67 conformance fixtures including the two project examples. Migration preserves v1 documents and rejects unrecognized versions. An upstream commit and release pipeline pin are outstanding in PLF-005. |
 | FM-405 | Pass | `test_consumers` binds both minimal and fully specified previous call signatures. All 26 exports at tag v0.2.6 (`2b8a51a`) and all 46 at `617e311` remain available. It exercises an import with site packages disabled, JSONL framing, stdout and stderr separation, schema fields, error statuses and child exit 17. Argument compatibility does not waive the additional approval required by FM-112. |
 | FM-407 | Partial | The Linux fleet experiment above ran twice on 104 disposable repositories. The suite also exercises unavailable capabilities and portable safety checks. Native macOS and Windows runs are pending in PLF-003. |
+
+### Cache schema and adoption
+
+The local cache pack 0.1.0 and the local Wellman source both contain
+`project-cache.schema.json` with SHA-256
+`f56619506d20ed1703b5409e8b7675e56798388393dbd09bb4ab546481928d2f`.
+The external conformance test checks exact hashes for both schema copies,
+the two validators, the specification and the example before comparing
+JSON Schema draft 2020-12 and the pack checks with fixmem. Both validators
+alone accepted characters outside the project identifier pattern.
+Fixmem now follows the schema and rejects explicitly empty identifiers.
+The tagged and audited root declarations both have SHA-256
+`3f3d64c06dbc1e402380c0295db33b7a631db9036f98203c46cbff36a17ad980`.
+
+```sh
+FIXMEM_STANDARDS_ROOT=/home/tom/github/wellmanifest \
+    /usr/bin/python3 -IB -m unittest discover -s tests -p test_cache_contract.py -v
+```
+
+All four tests passed on the explicit run. The ordinary suite omits the
+external comparison when those sources are absent. The local cache
+checkout had no HEAD or remote. The GitHub repository and HEAD endpoints
+both returned HTTP 404. The installed Wellman 0.25.0 did not list the
+cache pack. The matching pack in the local Wellman working tree was
+uncommitted. The candidate byte hashes are reproducible locally. Keep
+the adoption record pending until the standard owner publishes a verifiable
+revision and the release workflow can run the corresponding checker.

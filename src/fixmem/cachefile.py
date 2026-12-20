@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 from contextlib import contextmanager
 from pathlib import Path
@@ -144,9 +145,8 @@ def validate_document(document: object, source: str = ".cache") -> list[dict[str
         findings.append(finding("CACHE-SCHEMA-003", f"schema must be {SCHEMA}", source))
     if "project" in document:
         project = document["project"]
-        if (not isinstance(project, str) or not 1 <= len(project) <= 128
-                or any(c.isspace() for c in project)):
-            findings.append(finding("CACHE-SCHEMA-004", "project must be a bounded identifier", source))
+        if not isinstance(project, str) or not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", project):
+            findings.append(finding("CACHE-SCHEMA-004", "project must match [A-Za-z0-9_.:/-]{1,128}", source))
     entries = document.get("entries")
     if not isinstance(entries, list):
         findings.append(finding("CACHE-SCHEMA-005", "entries must be an array", source))
@@ -323,7 +323,7 @@ def _write_locked(root: Path, entries: Iterable[dict[str, Any]], *, project: str
         if project is None:
             project = existing.get("project")
     document: dict[str, Any] = {"schema": SCHEMA, "entries": new_entries}
-    if project:
+    if project is not None:
         document["project"] = project
     findings = validate_document(document, str(path))
     if findings:
