@@ -77,7 +77,7 @@ def estimate_regeneration_cost(path: str, reason: str, disposition: str, cleanup
 
 
 def projects_for(root: Path, max_depth: int, inventory: Inventory | None = None) -> list[Path]:
-    if (root / ".cache").is_file() and not (root / ".cache").is_symlink():
+    if storage._has_cache(root):
         return [root]
     return storage.discover_projects(root, max_depth=max_depth, require_cache=True,
                                      include_nested=True, inventory=inventory)
@@ -127,6 +127,7 @@ def _candidates(root: Path, *, max_depth: int, include_manual: bool, allow_hidde
                 "projectRoot": str(project),
                 "projectIdentity": plan.get("projectIdentity"),
                 "declarationSha256": plan.get("declarationSha256"),
+                "declarationFile": plan.get("declarationFile"),
                 "absolutePath": absolute,
                 "reclaimBytes": int(item.get("owned_allocated_bytes", 0)),
                 **cost,

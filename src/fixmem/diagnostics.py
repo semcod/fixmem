@@ -274,8 +274,8 @@ def explain_path(path: Path, *, inventory: Inventory | None = None,
         except ValueError:
             relative = target.name
             root = target if target.is_dir() else target.parent
-    cache_file = root / ".cache"
     validation, document, _ = cachefile.validated_snapshot(root)
+    cache_file = Path(validation["file"])
     blocked: list[str] = []
     matching, coverage, visibility = _explain_rules(
         root, relative, document, inventory, blocked, regular=regular, processes=processes
@@ -402,7 +402,7 @@ def verify_cache(path: Path, *, recursive: bool = False, max_depth: int = 4) -> 
         root = checked_path(path)
     except (OSError, ValueError):
         return cachefile.validate_path(Path(path).absolute())
-    if recursive and root.name != ".cache" and root.is_dir() and not storage._has_cache(root):
+    if recursive and root.name not in cachefile.DECLARATION_NAMES and root.is_dir() and not storage._has_cache(root):
         projects = storage.discover_projects(root, max_depth=max_depth, require_cache=True)
         results = []
         for project in projects:
@@ -412,7 +412,7 @@ def verify_cache(path: Path, *, recursive: bool = False, max_depth: int = 4) -> 
                 risky = report.get("dangerousRules", [])
                 findings = [{"code": "CACHE-SEMANTIC-001", "severity": "error",
                              "message": f"dangerous rule {item['pattern']}: {item['reason']}",
-                             "path": str(project / ".cache")} for item in risky]
+                             "path": str(cachefile.declaration_path(project))} for item in risky]
                 validation = {**validation, "passed": not findings,
                               "findings": validation.get("findings", []) + findings}
             results.append(validation)
@@ -422,13 +422,13 @@ def verify_cache(path: Path, *, recursive: bool = False, max_depth: int = 4) -> 
         return payload
     validation = cachefile.validate_path(root)
     if validation["passed"]:
-        project = root if root.is_dir() else root.parent
+        project = root if root.is_dir() and root.name not in cachefile.DECLARATION_NAMES else root.parent
         report = audit.audit_project(project)
         risky = report.get("dangerousRules", [])
         if risky:
             findings = [{"code": "CACHE-SEMANTIC-001", "severity": "error",
                          "message": f"dangerous rule {item['pattern']}: {item['reason']}",
-                         "path": str(project / ".cache")} for item in risky]
+                         "path": str(cachefile.declaration_path(project))} for item in risky]
             validation = {**validation, "passed": False,
                           "findings": validation.get("findings", []) + findings}
     return validation

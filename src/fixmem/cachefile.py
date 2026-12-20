@@ -178,8 +178,8 @@ def validate_document(document: object, source: str = ".cache") -> list[dict[str
                 findings.append(finding("CACHE-PATH-003", "pattern contains a noncanonical path component", location))
             if any("**" in part and part != "**" for part in parts):
                 findings.append(finding("CACHE-PATH-006", "** must be an entire component", location))
-            if pattern == ".cache":
-                findings.append(finding("CACHE-PATH-004", "pattern cannot target .cache itself", location))
+            if pattern == ".cache" or parts[0] == ".cache.json":
+                findings.append(finding("CACHE-PATH-004", "pattern cannot target a reserved cache declaration location", location))
             if any(pattern == prefix or pattern.startswith(prefix + "/")
                    or pattern.split("/")[0] == prefix for prefix in PROTECTED_PREFIXES):
                 findings.append(finding("CACHE-PATH-005", "pattern targets protected repository state", location))
@@ -227,6 +227,35 @@ def declaration_kind(path: Path) -> str | None:
     return "file" if stat.S_ISREG(info.st_mode) else "special"
 
 
+
+DECLARATION_NAMES = (".cache", ".cache.json")
+
+
+class DeclarationConflict(DeclarationDirectory):
+    code = "CACHE-LOCATION-002"
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.message = f"ambiguous or unsafe cache declaration locations: {path}"
+        ValueError.__init__(self, f"{self.code}: {self.message}")
+
+
+def declaration_path(root: Path, *, allow_alternate_create: bool = False) -> Path:
+    primary, alternate = (root / name for name in DECLARATION_NAMES)
+    first, second = declaration_kind(primary), declaration_kind(alternate)
+    if first in (None, "file") and second is None:
+        return primary
+    if first == "directory":
+        if second == "file" or (second is None and allow_alternate_create):
+            return alternate
+        if second is None:
+            raise DeclarationDirectory(primary)
+    raise DeclarationConflict(primary)
+
+
+def declaration_present(root: Path) -> bool:
+    return any(declaration_kind(root / name) is not None for name in DECLARATION_NAMES)
+
 def _check_file(path: Path) -> None:
     kind = declaration_kind(path)
     if kind == "directory":
@@ -268,8 +297,11 @@ def load_cache(root: Path) -> dict[str, Any]:
 
 def load_snapshot(root: Path) -> tuple[dict[str, Any], str]:
     """Return a validated declaration and the digest of the bytes actually parsed."""
-    path = checked_path(root) / ".cache"
+    root = checked_path(root)
+    path = declaration_path(root)
     document, digest = _read_document(path)
+    if declaration_path(root) != path:
+        raise ValueError("declaration location changed during read")
     findings = validate_document(document, str(path))
     if findings:
         raise ValueError("; ".join(f"{item['code']} {item['path']}: {item['message']}" for item in findings))
@@ -285,11 +317,19 @@ def validated_snapshot(path: Path) -> tuple[dict[str, Any], dict[str, Any] | Non
     target = Path(path)
     try:
         path = checked_path(path, allow_missing=True)
-        target = path / ".cache" if path.name != ".cache" and path.is_dir() else path
+        root = path.parent if path.name in DECLARATION_NAMES else path if path.is_dir() else None
+        if root is not None:
+            target = declaration_path(root)
+            if path.name in DECLARATION_NAMES and path != target:
+                raise DeclarationConflict(path)
+        else:
+            target = path
         document, digest = _read_document(target)
+        if root is not None and declaration_path(root) != target:
+            raise ValueError("declaration location changed during validation")
         findings = validate_document(document, str(target))
     except DeclarationDirectory as error:
-        return {"passed": False, "file": str(target), "findings": [error.finding()]}, None, None
+        return {"passed": False, "file": str(error.path), "findings": [error.finding()]}, None, None
     except (OSError, ValueError) as error:
         result = {"passed": False, "file": str(target), "findings": [finding("CACHE-001", str(error), str(target))]}
         return result, None, None
@@ -306,11 +346,11 @@ def default_entries(profile: str = "generic") -> list[dict[str, Any]]:
 
 
 @contextmanager
-def declaration_lock(root: Path):
+def declaration_lock(root: Path, *, allow_alternate_create: bool = False):
     """Lock the stable directory inode across read, merge and atomic replacement."""
     # Report storage conflicts even where writers are unavailable. Writers
     # check again under the lock before reading or publishing a replacement.
-    _check_file(root / ".cache")
+    declaration_path(root, allow_alternate_create=allow_alternate_create)
     try:
         import fcntl
     except ImportError as error:
@@ -321,16 +361,18 @@ def declaration_lock(root: Path):
 
 
 def write_cache(root: Path, entries: Iterable[dict[str, Any]], *, project: str | None = None,
-                merge: bool = False, force: bool = False, expected_sha256=UNCHECKED) -> dict[str, Any]:
+                merge: bool = False, force: bool = False, expected_sha256=UNCHECKED,
+                allow_alternate_create: bool = False) -> dict[str, Any]:
     root = checked_path(root, allow_missing=True)
-    with declaration_lock(root):
+    with declaration_lock(root, allow_alternate_create=allow_alternate_create):
         return _write_locked(root, entries, project=project, merge=merge, force=force,
-                             expected_sha256=expected_sha256)
+                             expected_sha256=expected_sha256, allow_alternate_create=allow_alternate_create)
 
 
 def _write_locked(root: Path, entries: Iterable[dict[str, Any]], *, project: str | None = None,
-                  merge: bool = False, force: bool = False, expected_sha256=UNCHECKED) -> dict[str, Any]:
-    path = root / ".cache"
+                  merge: bool = False, force: bool = False, expected_sha256=UNCHECKED,
+                allow_alternate_create: bool = False) -> dict[str, Any]:
+    path = declaration_path(root, allow_alternate_create=allow_alternate_create)
     _check_file(path)
     existing = None
     new_entries = list(entries)
@@ -357,6 +399,8 @@ def _write_locked(root: Path, entries: Iterable[dict[str, Any]], *, project: str
         raise ValueError("; ".join(f"{item['code']} {item['path']}: {item['message']}" for item in findings))
     if document == existing:
         return document
+    if declaration_path(root, allow_alternate_create=allow_alternate_create) != path:
+        raise ValueError("declaration location changed during update")
     atomic_write(path, json.dumps(document, indent=2, ensure_ascii=False) + "\n", mode=0o644,
                  expected_sha256=revision)
     return document
@@ -380,7 +424,7 @@ def kinds_match(path: Path, entries: Iterable[dict[str, Any]]) -> bool:
 
 def retention_reason(root: Path, relative: str, *, include_manual: bool = True) -> str | None:
     """Check only the path and its ancestors, without a project-wide glob."""
-    if not os.path.lexists(root / ".cache"):
+    if not declaration_present(root):
         return None
     try:
         document = load_cache(root)

@@ -84,6 +84,7 @@ def _validate(root: Path, grouped: dict[Path, list[Record]], report: Record,
             # generation, cost annotations and extra input fields carry no authority.
             fields = {key: requested.get(key) for key in item}
             if (requested.get("declarationSha256") != plan["declarationSha256"]
+                    or requested.get("declarationFile") != plan["declarationFile"]
                     or requested.get("projectIdentity") != plan["projectIdentity"]
                     or storage._plan_hash(fields) != storage._plan_hash(item)
                     or requested["reclaimBytes"] != item["owned_allocated_bytes"]

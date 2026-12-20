@@ -27,7 +27,7 @@ def has_cachedir_tag(directory: Path) -> bool:
 
 
 SKIP_DIRS = {
-    ".cache", ".fixmem", ".ssh", ".gnupg", ".git", ".hg", ".svn", ".venv", "venv", "env", ".worktrees", ".subactor",
+    ".cache", ".cache.json", ".fixmem", ".ssh", ".gnupg", ".git", ".hg", ".svn", ".venv", "venv", "env", ".worktrees", ".subactor",
     "inputs", "heyasa-candidates", "heyasa-lab-images", "runs", "work",
     "project", ".planfile", ".koru", ".idea", ".benchmarks", ".github", ".vscode",
 }
@@ -404,9 +404,9 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
                                    include_hidden=include_hidden)
         evidence_reports = (*evidence_reports, analysis)
     related = correlation.correlate(root, evidence_reports, inventory=inventory)
-    path = root / ".cache"
     cache_status, document, revision = cachefile.validated_snapshot(root)
-    occupied = os.path.lexists(path)
+    path = Path(cache_status["file"])
+    occupied = cachefile.declaration_present(root)
     conflict = any(item["code"] == cachefile.DeclarationDirectory.code for item in cache_status["findings"])
     patterns: list[str] = []
     checks = []
@@ -517,7 +517,7 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
 def write_cache_suggestions(root: Path, *, project: str | None = None,
                              include_review: bool = False,
                              nested_roots: frozenset[Path] = frozenset(),
-                             expected_sha256=UNCHECKED, expected_diff=None,
+                             expected_sha256=UNCHECKED, expected_diff=None, expected_file=None,
                              include_hidden: bool = True) -> dict[str, Any]:
     root = checked_path(root, allow_missing=True)
     with cachefile.declaration_lock(root):
@@ -527,7 +527,8 @@ def write_cache_suggestions(root: Path, *, project: str | None = None,
             raise cachefile.DeclarationDirectory(root / ".cache")
         if state["exists"] and not state["valid"]:
             raise ValueError("existing .cache is invalid, fix it before merging suggestions")
-        if expected_sha256 is not UNCHECKED and expected_sha256 != state["sha256"]:
+        if (expected_file is not None and expected_file != state["path"]
+                or expected_sha256 is not UNCHECKED and expected_sha256 != state["sha256"]):
             raise ValueError(f"declaration changed after preview: {root / '.cache'}")
         preview = preview_suggestions(report, include_review=include_review)
         if expected_diff is not None and expected_diff != preview["diff"]:
@@ -536,7 +537,7 @@ def write_cache_suggestions(root: Path, *, project: str | None = None,
         document = cachefile._write_locked(root, entries, project=project, merge=state["valid"],
                                             expected_sha256=state["sha256"])
         return {
-            "schema": "fixmem.cache-write/v1", "root": str(root), "file": str(root / ".cache"),
+            "schema": "fixmem.cache-write/v1", "root": str(root), "file": str(cachefile.declaration_path(root)),
             "added": len(entries), "entries": len(document["entries"]), "addedEntries": entries,
             **preview,
         }
@@ -548,7 +549,7 @@ def preview_suggestions(report: dict[str, Any], *, include_review: bool = False)
     state = report["cacheFile"]
     entries = []
     skipped_review = []
-    preview = {"baseSha256": state["sha256"], "diff": {"added": entries, "removed": []},
+    preview = {"baseSha256": state["sha256"], "baseFile": state["path"], "diff": {"added": entries, "removed": []},
                "skippedReview": skipped_review}
     if state["exists"] and not state["valid"]:
         return preview
