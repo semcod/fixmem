@@ -60,6 +60,8 @@ The release sequence below is proposed. Keep cleanup opt-in and retain receipts.
       in PLF-001 and PLF-004 before activating external delivery.
 - [x] Check local wheel and source contents and the offline Linux CLI workflow
       using `tests/verify_distribution.py` in isolated installations.
+- [x] Verify both archives against an independently supplied SHA-256 map before
+      installation. Reject unexpected metadata, paths and entry points.
 - [ ] Check the actual published artifacts against the approved release hashes.
 
 ### Follow-up audit of 617e311

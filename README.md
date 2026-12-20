@@ -794,6 +794,28 @@ It relies on the release operator to supply a trusted checkout. The
 current adoption is pending, so a local compatibility pass cannot
 authorize publication.
 
+## Checking release artifacts
+
+From a trusted checkout, check the wheel and source archive before installing
+either one. Put exactly one pair in the artifact directory and supply the
+approved hashes from an independent source.
+
+```sh
+python -IB tests/verify_distribution.py --artifacts "$artifacts" \
+  --archives-only --expected-hashes "$approved_hashes"
+```
+
+The JSON input maps both filenames to their SHA-256 digests, either directly
+or in the `sha256` field of a trusted report. Omitting `--expected-hashes`
+produces a local comparison against the checkout and reports the digests.
+This alone cannot establish the origin of a release.
+
+After checking the pair, install each archive separately in a fresh Linux
+environment. Run the same command with that environment's Python, replacing
+`--archives-only` with `--scratch "$scratch"` for an existing writable
+directory. This checks the installed modules and runs the CLI against
+disposable fixtures. For a release, also pass `--require-cache-revision`.
+
 ## Ownership boundaries
 
 - `semcod/fixswap` owns swap preference policy and bounded page recovery.

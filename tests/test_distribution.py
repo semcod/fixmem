@@ -1,15 +1,21 @@
 """Release checks use disposable inputs and never change the external standards."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+if (Path(__file__).resolve().parents[1] / "PKG-INFO").is_file() and not Path(__file__).with_name(
+        "verify_distribution.py").is_file():
+    raise unittest.SkipTest("release inputs and the verifier live in the source repository")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_distribution as verify
@@ -35,6 +41,58 @@ class DistributionTests(unittest.TestCase):
         cache, = [item for item in adoption["adopt"] if item["id"] == "wellmanifest/cache"]
         cache.update(revision=value, status="verified" if value else "pending_upstream_verification")
         self.adoption.write_text(json.dumps(adoption), encoding="utf-8")
+
+    def test_metadata_requires_exactly_the_declared_runtime_dependency_and_one_identity(self):
+        prefix = b"Name: fixmem\nVersion: 1.2.3\nRequires-Python: >=3.10\n"
+        valid = b"Requires-Dist: PyYAML>=6.0.2\n"
+        verify.check_metadata(prefix + valid + b"\n", "1.2.3")
+        for headers in (b"", b"Requires-Dist: PyYAML-foreign\n", b"Requires-Dist: PyYAML>=5\n",
+                        valid + b"Name: unrelated\n", valid + b"Requires-Python: >=3.12\n",
+                        valid + b"Version: 9.8.7\n", valid + b"Requires-Dist: unexpected\n"):
+            with self.subTest(headers=headers), self.assertRaises(ValueError):
+                verify.check_metadata(prefix + headers + b"\n", "1.2.3")
+
+    def test_expected_pair_must_cover_both_filenames_and_exact_bytes(self):
+        wheel = self.top / "fixmem-1.2.3-py3-none-any.whl"
+        source = self.top / "fixmem-1.2.3.tar.gz"
+        wheel.write_bytes(b"wheel fixture")
+        source.write_bytes(b"source fixture")
+        a, b, digests = verify.distribution_inputs(self.top, "1.2.3")
+        self.assertEqual((a, b), (wheel.read_bytes(), source.read_bytes()))
+        expected = self.top / "comparison.json"
+        for data in (digests, {"sha256": digests}):
+            expected.write_text(json.dumps(data))
+            self.assertEqual(verify.distribution_inputs(self.top, "1.2.3", expected)[2], digests)
+        expected.write_text(json.dumps({wheel.name: digests[wheel.name]}))
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            verify.distribution_inputs(self.top, "1.2.3", expected)
+        expected.write_text(json.dumps(digests))
+        source.write_bytes(b"updated fixture")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            verify.distribution_inputs(self.top, "1.2.3", expected)
+        wheel.rename(self.top / "fixmem-9.9.9-py3-none-any.whl")
+        with self.assertRaisesRegex(ValueError, "versioned wheel"):
+            verify.distribution_inputs(self.top, "1.2.3")
+
+    def test_source_rejects_foreign_directories_and_changed_generated_files(self):
+        (self.root / "LICENSE").write_bytes(b"fixture")
+        for name, body in (("elsewhere", None), ("fixmem-1.2.3/../other", None),
+                           ("fixmem-1.2.3/setup.cfg", b"[metadata]\nname = changed\n"),
+                           ("fixmem-1.2.3/src/fixmem.egg-info/entry_points.txt", b"changed")):
+            with self.subTest(member=name), patch.object(verify, "ROOT", self.root):
+                archive = io.BytesIO()
+                with tarfile.open(fileobj=archive, mode="w") as bundle:
+                    member = tarfile.TarInfo(name)
+                    if body is None:
+                        member.type = tarfile.DIRTYPE
+                        bundle.addfile(member)
+                    else:
+                        member.size = len(body)
+                        bundle.addfile(member, io.BytesIO(body))
+                archive.seek(0)
+                message = "unexpected source directory" if body is None else "stale source member"
+                with tarfile.open(fileobj=archive) as bundle, self.assertRaisesRegex(ValueError, message):
+                    verify.check_source(bundle, "1.2.3", {}, b"package", b"scripts")
 
     def test_strict_check_requires_sources_and_an_exact_revision(self):
         self.revision(None)

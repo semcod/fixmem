@@ -10,6 +10,7 @@
 - Recheck all reviewed targets after preparing receipts. Newly open or tracked paths, new Compose mounts and stale regeneration inputs block the group before the first removal.
 
 ### Added
+- Verify wheel and source contents before installation and optionally compare both SHA-256 digests with an approved report.
 - Ship the digests used for cache compatibility checks. The optional release check verifies the adopted commit and the tested files in a trusted local checkout.
 - Opt in to local operation events with `--event-log`. Inspect the history and export Planfile or Koru records through `integrations --replay`.
 - Use `status --pressure` for finite host samples with index freshness, or `integrations --probe` for read-only protocol checks of trusted sibling tools.

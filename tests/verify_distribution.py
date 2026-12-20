@@ -1,6 +1,7 @@
 """Verify local fixmem archives and an isolated installation without publishing.
 
-Run once for each archive with its isolated interpreter and --artifacts DIR.
+Use --archives-only before installation. Then run once for each archive
+with its isolated interpreter, --scratch DIR and --artifacts DIR.
 The Linux integration workflow needs an unprivileged Bubblewrap installation.
 """
 
@@ -23,7 +24,8 @@ import tempfile
 import zipfile
 from email.parser import BytesParser
 from importlib.metadata import distribution
-from pathlib import Path
+from importlib.util import find_spec
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE_SCHEMA = "cache/schema/project-cache.schema.json"
@@ -131,79 +133,154 @@ def repository_metadata(root, require_cache_revision=False):
 
 def check_metadata(data, version):
     headers = BytesParser().parsebytes(data)
-    require(headers["Name"] == "fixmem" and headers["Version"] == version, "unexpected distribution")
-    require(headers["Requires-Python"] == ">=3.10", "unexpected Python support")
-    require(any(value.lower().startswith("pyyaml") for value in headers.get_all("Requires-Dist", [])),
-            "missing YAML dependency")
+    require(not headers.defects, "invalid package metadata")
+    require(headers.get_all("Name") == ["fixmem"] and headers.get_all("Version") == [version],
+            "unexpected distribution")
+    require(headers.get_all("Requires-Python") == [">=3.10"], "unexpected Python support")
+    dependencies = headers.get_all("Requires-Dist", [])
+    require(len(dependencies) == 1 and re.fullmatch(r"pyyaml\s*>=\s*6\.0\.2", dependencies[0], re.IGNORECASE),
+            "unexpected runtime dependencies")
 
 
-def archives(directory, version):
-    wheel, = directory.glob("*.whl")
-    source, = directory.glob("*.tar.gz")
-    modules = {"fixmem/" + p.name: p.read_bytes() for p in (ROOT / "src/fixmem").glob("*.py")}
-    for name in ("cache-sources.json", "event.schema.json", "errors.json", "errors/FIXMEM-OPERATION-001.md"):
-        path = "fixmem/contracts/" + name
-        modules[path] = (ROOT / "src" / path).read_bytes()
+def archive_bytes(path):
+    before = path.lstat()
+    require(stat.S_ISREG(before.st_mode), f"expected a regular archive: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        require(os.path.samestat(before, os.fstat(stream.fileno())), "archive changed during open")
+        data = stream.read()
+    # Parse the very same bytes whose digest is reported to the operator.
+    require(len(data) == before.st_size, "archive size changed during verification")
+    return data
+
+
+def distribution_inputs(directory, version, expected_hashes=None):
+    wheel = f"fixmem-{version}-py3-none-any.whl"
+    source = f"fixmem-{version}.tar.gz"
+    files = [*directory.glob("*.whl"), *directory.glob("*.tar.gz")]
+    require({path.name for path in files} == {wheel, source}, "expected exactly the versioned wheel and source archive")
+    blobs = {path.name: archive_bytes(path) for path in files}
+    digests = {name: hashlib.sha256(body).hexdigest() for name, body in blobs.items()}
+    if expected_hashes is not None:
+        approved = json.loads(expected_hashes.read_bytes(), object_pairs_hook=unique_fields)
+        require(isinstance(approved, dict) and approved.get("sha256", approved) == digests,
+                "archive names or SHA-256 digests differ from the expected pair")
+    return blobs[wheel], blobs[source], digests
+
+
+def check_wheel(bundle, version, modules, readme):
     info = f"fixmem-{version}.dist-info/"
     metadata = {info + name for name in (
         "licenses/LICENSE", "METADATA", "WHEEL", "entry_points.txt", "top_level.txt", "RECORD"
     )}
-    with zipfile.ZipFile(wheel) as bundle:
-        filenames = bundle.namelist()
-        require(len(filenames) == len(set(filenames)), "duplicate wheel members")
-        require(set(filenames) == set(modules) | metadata, "unexpected or missing wheel members")
-        for member in bundle.infolist():
-            require(not stat.S_ISLNK(member.external_attr >> 16), "wheel link")
-        for name, data in modules.items():
-            require(bundle.read(name) == data, f"stale wheel member {name}")
-        require(bundle.read(info + "licenses/LICENSE") == (ROOT / "LICENSE").read_bytes(), "license mismatch")
-        check_metadata(bundle.read(info + "METADATA"), version)
-        rows = list(csv.reader(io.StringIO(bundle.read(info + "RECORD").decode("utf-8"))))
-        require(sorted(row[0] for row in rows) == sorted(filenames), "incomplete RECORD")
-        for name, digest, length in rows:
-            if name == info + "RECORD":
-                require(not digest and not length, "unexpected RECORD self-hash")
-                continue
-            body = bundle.read(name)
-            encoded = base64.urlsafe_b64encode(hashlib.sha256(body).digest()).decode().rstrip("=")
-            require(digest == "sha256=" + encoded and int(length) == len(body), f"invalid RECORD for {name}")
+    filenames = bundle.namelist()
+    require(len(filenames) == len(set(filenames)), "duplicate wheel members")
+    require(set(filenames) == set(modules) | metadata, "unexpected or missing wheel members")
+    for member in bundle.infolist():
+        require(member.orig_filename == member.filename and stat.S_IFMT(member.external_attr >> 16) in (0, stat.S_IFREG),
+                f"unexpected wheel member type or name: {member.filename}")
+        if member.filename in modules:
+            require(member.file_size == len(modules[member.filename]), f"stale wheel member {member.filename}")
+        else:
+            require(member.file_size <= len(readme) + 65536, "oversize wheel metadata")
+    for name, data in modules.items():
+        require(bundle.read(name) == data, f"stale wheel member {name}")
+    require(bundle.read(info + "licenses/LICENSE") == (ROOT / "LICENSE").read_bytes(), "license mismatch")
+    package = bundle.read(info + "METADATA")
+    check_metadata(package, version)
+    require(package.partition(b"\n\n")[2] == readme, "distribution description differs from README")
+    headers = BytesParser().parsebytes(bundle.read(info + "WHEEL"))
+    require(headers.get_all("Wheel-Version") == ["1.0"] and headers.get_all("Root-Is-Purelib") == ["true"]
+            and headers.get_all("Tag") == ["py3-none-any"], "unexpected wheel format or tags")
+    require(bundle.read(info + "top_level.txt").splitlines() == [b"fixmem"], "unexpected top-level package")
+    scripts = bundle.read(info + "entry_points.txt")
+    require(scripts.splitlines() == [b"[console_scripts]", b"fixmem = fixmem.cli:main"], "unexpected entry points")
+    rows = list(csv.reader(io.StringIO(bundle.read(info + "RECORD").decode("utf-8")), strict=True))
+    require(all(len(row) == 3 for row in rows) and sorted(row[0] for row in rows) == sorted(filenames),
+            "incomplete RECORD")
+    for name, digest, length in rows:
+        if name == info + "RECORD":
+            require(not digest and not length, "unexpected RECORD self-hash")
+            continue
+        body = bundle.read(name)
+        encoded = base64.urlsafe_b64encode(hashlib.sha256(body).digest()).decode().rstrip("=")
+        require(digest == "sha256=" + encoded and length == str(len(body)), f"invalid RECORD for {name}")
+    return package, scripts
 
+
+def check_source(bundle, version, modules, package, scripts):
     expected = {"src/" + key: body for key, body in modules.items()}
     for item in [ROOT / "LICENSE", ROOT / "README.md", ROOT / "pyproject.toml", *(ROOT / "tests").glob("test_*.py")]:
         expected[item.relative_to(ROOT).as_posix()] = item.read_bytes()
-    generated = {"src/fixmem.egg-info/" + name for name in (
-        "PKG-INFO", "SOURCES.txt", "dependency_links.txt", "entry_points.txt", "requires.txt", "top_level.txt"
-    )} | {"PKG-INFO", "setup.cfg"}
-    prefix = f"fixmem-{version}/"
-    with tarfile.open(source, "r:gz") as bundle:
-        files = {}
-        for member in bundle:
-            if member.isdir():
-                continue
-            require(member.isfile() and member.name.startswith(prefix), "unexpected source archive member")
-            name = member.name[len(prefix):]
-            require(name not in files and (name in expected or name in generated), f"unexpected source file {name}")
-            files[name] = member
-        require(set(expected) <= set(files), f"missing source files {sorted(set(expected) - set(files))}")
-        for name, data in expected.items():
-            require(bundle.extractfile(files[name]).read() == data, f"stale source member {name}")
-        check_metadata(bundle.extractfile(files["PKG-INFO"]).read(), version)
-    return modules, {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (source, wheel)}
+    egg = "src/fixmem.egg-info/"
+    expected.update({
+        "PKG-INFO": package,
+        egg + "PKG-INFO": package,
+        egg + "dependency_links.txt": b"\n",
+        egg + "entry_points.txt": scripts,
+        egg + "requires.txt": b"PyYAML>=6.0.2\n",
+        egg + "top_level.txt": b"fixmem\n",
+        "setup.cfg": b"[egg_info]\ntag_build = \ntag_date = 0\n\n",
+    })
+    index = egg + "SOURCES.txt"
+    names = set(expected) | {index}
+    prefix = f"fixmem-{version}"
+    directories = {str(parent) for name in names for parent in PurePosixPath(prefix, name).parents
+                   if parent.parts}
+    seen = set()
+    for member in bundle:
+        require(member.name not in seen, f"duplicate source member {member.name}")
+        seen.add(member.name)
+        if member.isdir():
+            require(member.name in directories, f"unexpected source directory {member.name}")
+            continue
+        require(member.isfile() and member.name.startswith(prefix + "/"), "unexpected source archive member")
+        name = member.name[len(prefix) + 1:]
+        require(name in names, f"unexpected source file {name}")
+        if name == index:
+            listed = sorted(names - {"PKG-INFO", "setup.cfg"})
+            require(member.size <= sum(len(path) + 2 for path in listed), "oversize source manifest")
+            require(sorted(bundle.extractfile(member).read().decode().splitlines()) == listed,
+                    "source manifest differs from archive")
+        else:
+            data = expected[name]
+            require(member.size == len(data) and bundle.extractfile(member).read() == data,
+                    f"stale source member {name}")
+    missing = {prefix + "/" + name for name in names} - seen
+    require(not missing, f"missing source files {sorted(missing)}")
+
+
+def archives(directory, version, expected_hashes=None):
+    wheel, source, digests = distribution_inputs(directory, version, expected_hashes)
+    modules = {"fixmem/" + p.name: p.read_bytes() for p in (ROOT / "src/fixmem").glob("*.py")}
+    for name in ("cache-sources.json", "event.schema.json", "errors.json", "errors/FIXMEM-OPERATION-001.md"):
+        path = "fixmem/contracts/" + name
+        modules[path] = (ROOT / "src" / path).read_bytes()
+    with zipfile.ZipFile(io.BytesIO(wheel)) as bundle:
+        package, scripts = check_wheel(bundle, version, modules, (ROOT / "README.md").read_bytes())
+    with tarfile.open(fileobj=io.BytesIO(source), mode="r:gz") as bundle:
+        check_source(bundle, version, modules, package, scripts)
+    return modules, digests
 
 
 def installation(version, modules):
+    require(sys.flags.isolated and sys.prefix != sys.base_prefix, "use the installation's virtualenv and python -I")
+    package = distribution("fixmem")
+    location = Path(package.locate_file("fixmem/__init__.py")).resolve(strict=True)
+    spec = find_spec("fixmem")
+    require(location.is_relative_to(Path(sys.prefix).resolve()) and spec and spec.origin
+            and Path(spec.origin).resolve() == location, "source tree shadows the installation")
+    require(package.version == version, "installed version mismatch")
+    for name, data in modules.items():
+        installed = Path(package.locate_file(name))
+        require(installed.resolve(strict=True) == location.parent.parent / name and installed.read_bytes() == data,
+                f"installed module mismatch for {name}")
+    commands = [(entry.group, entry.name, entry.value) for entry in package.entry_points]
+    require(commands == [("console_scripts", "fixmem", "fixmem.cli:main")], "unexpected console scripts")
     import fixmem
 
-    package = distribution("fixmem")
-    require(sys.flags.isolated and sys.prefix != sys.base_prefix, "use the installation's virtualenv and python -I")
-    installed = Path(fixmem.__file__).resolve()
-    require(installed.is_relative_to(Path(sys.prefix).resolve()), "source tree shadows the installation")
-    require(package.version == version == fixmem.api_info()["packageVersion"], "installed version mismatch")
+    require(fixmem.api_info()["packageVersion"] == version, "installed API version mismatch")
     require(all(hasattr(fixmem, export) for export in fixmem.api_info()["exports"]), "missing API exports")
-    for name, data in modules.items():
-        require(package.locate_file(name).read_bytes() == data, f"installed module mismatch for {name}")
-    commands = {entry.name: entry.value for entry in package.entry_points if entry.group == "console_scripts"}
-    require(commands == {"fixmem": "fixmem.cli:main"}, "unexpected console scripts")
     return Path(sys.executable).with_name("fixmem")
 
 
@@ -342,18 +419,27 @@ def workflow(binary, folder, version):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", required=True, type=Path)
-    parser.add_argument("--scratch", required=True, type=Path)
-    parser.add_argument("--require-cache-revision", action="store_true", help="reject pending cache adoption")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--scratch", type=Path, help="existing directory for the installed CLI workflow")
+    mode.add_argument("--archives-only", action="store_true", help="verify both distributions without importing them")
+    parser.add_argument("--expected-hashes", type=Path, help="trusted JSON map of archive names to SHA-256 digests")
+    parser.add_argument("--require-cache-revision", action="store_true", help="verify adoption against FIXMEM_STANDARDS_ROOT")
     args = parser.parse_args()
     metadata = repository_metadata(ROOT, args.require_cache_revision)
     version = metadata["version"]
-    modules, digests = archives(args.artifacts, version)
-    binary = installation(version, modules)
-    with tempfile.TemporaryDirectory(dir=args.scratch) as temporary:
-        calls = workflow(binary, Path(temporary).resolve(), version)
+    modules, digests = archives(args.artifacts, version, args.expected_hashes)
+    calls = 0
+    if not args.archives_only:
+        binary = installation(version, modules)
+        with tempfile.TemporaryDirectory(dir=args.scratch) as temporary:
+            calls = workflow(binary, Path(temporary).resolve(), version)
     print(json.dumps({**metadata, "python": sys.version.split()[0], "modules": len(modules),
+                      "hashesCompared": args.expected_hashes is not None, "installationChecked": not args.archives_only,
                       "sha256": digests, "cliChecks": calls, "passed": True}))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile, csv.Error) as error:
+        raise SystemExit(str(error)) from error
