@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import audit, literals, profiles, python_writes, safety
-from .budget import BudgetExceeded, ScanBudget
+from .budget import BudgetExceeded, ScanBudget, active_budget
 from .fileio import checked_read, linked, regular_header, walk_live
 from .inventory import Inventory
 
@@ -248,7 +248,7 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
     deadline = time.monotonic() + max_seconds if max_seconds is not None else None
-    budget = inventory.budget if inventory is not None else None
+    budget = inventory.budget if inventory is not None else active_budget()
 
     def checkpoint():
         if deadline is not None and time.monotonic() >= deadline:

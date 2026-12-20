@@ -76,6 +76,8 @@ class InventoryWatch:
         try:
             report = index.scan_with_budget(self.root, budget, db_path=self.database,
                                             watch=self, capture_changes=capture_changes)
+            if report["stoppedReason"] == "cancelled":
+                raise KeyboardInterrupt
         except BaseException:
             self._close()
             raise

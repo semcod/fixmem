@@ -13,6 +13,7 @@ from statistics import median
 from typing import Any, Iterable
 
 from . import inputs, mounts
+from .budget import active_budget
 from .fileio import open_regular, pinned_directory
 
 REPORT_LIMIT = 1024 * 1024
@@ -34,6 +35,8 @@ def fingerprint(path: Path, *, dir_fd: int | None = None, max_bytes: int = 128 <
     digest = hashlib.sha256()
     if budget is None:
         budget = DigestBudget(max_bytes, max_entries)
+    if check_budget is None and (limits := active_budget()) is not None:
+        check_budget = limits.check_report
 
     def visit(item: Path, parent: int | None, relative: Path) -> None:
         if check_budget is not None:

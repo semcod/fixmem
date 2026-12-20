@@ -229,7 +229,8 @@ def _binding(report: dict[str, Any]) -> tuple[Path, Path, int]:
 
 
 @contextmanager
-def open_snapshot(report: dict[str, Any], requested: list[Path]) -> Iterator[Inventory]:
+def open_snapshot(report: dict[str, Any], requested: list[Path],
+                  *, budget: ScanBudget | None = None) -> Iterator[Inventory]:
     """Reuse a closed index from the CLI without creating SQLite sidecars."""
     try:
         import fcntl
@@ -259,7 +260,7 @@ def open_snapshot(report: dict[str, Any], requested: list[Path]) -> Iterator[Inv
                 raise ValueError("inventory needs a completed SQLite checkpoint, run index again")
         with open_regular(path) as handle:
             before = os.fstat(handle.fileno())
-            with _reader(report, None, immutable=True) as inventory:
+            with _reader(report, budget, immutable=True) as inventory:
                 if not os.path.samestat(path.lstat(), before):
                     raise ValueError("inventory changed during open")
                 inventory.check_root()

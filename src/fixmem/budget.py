@@ -4,11 +4,41 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 
 class BudgetExceeded(Exception):
     """Report construction stopped at a checkpoint."""
+
+
+_active: ContextVar[ScanBudget | None] = ContextVar("fixmem_report_budget", default=None)
+
+
+def active_budget() -> ScanBudget | None:
+    return _active.get()
+
+
+@contextmanager
+def report_limits(budget: ScanBudget | None):
+    """Share one deadline through synchronous helpers, restoring the caller on exit."""
+    token = _active.set(budget)
+    try:
+        if budget is not None:
+            budget.check_report()
+        yield
+        if budget is not None:
+            budget.check_report()
+    finally:
+        _active.reset(token)
+
+
+def checkpoint() -> None:
+    """Sample long live traversals, including entries filtered before reporting."""
+    budget = _active.get()
+    if budget is not None:
+        budget.check_report(boundary=False)
 
 
 def storage_bytes() -> int | None:

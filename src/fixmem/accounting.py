@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from . import fileio, mounts
+from .budget import checkpoint
 from .fileio import pinned_directory
 from .inventory import Inventory
 
@@ -86,6 +87,7 @@ def _portable_files(path: Path) -> Iterator[Row]:
     elif stat.S_ISDIR(info.st_mode):
         with os.scandir(path) as entries:
             for entry in entries:
+                checkpoint()
                 child = Path(entry.path)
                 metadata = child.lstat()
                 if fileio.linked(metadata):
@@ -103,6 +105,7 @@ def live_files(path: Path) -> Iterator[Row]:
     def visit(directory: str, fd: int) -> Iterator[Row]:
         with os.scandir(fd) as entries:
             for entry in entries:
+                checkpoint()
                 child = os.path.join(directory, entry.name)
                 info = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):

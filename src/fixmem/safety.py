@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import fileio, xdg
-from .budget import BudgetExceeded, ScanBudget
+from .budget import BudgetExceeded, ScanBudget, active_budget, checkpoint
 from .fileio import open_regular, pinned_directory
 from .gitfiles import Listing, Listings, limited_command
 from .removal import CheckedTree, stamp
@@ -49,6 +49,7 @@ def _git(root: Path, *arguments: str, stdin: bytes | None = None,
     # A hook exports GIT_DIR and similar, which would point at another repository.
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     environment.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    budget = budget or active_budget()
     timeout = 30.0
     command = ["git", "-C", str(root), "-c", "core.fsmonitor=false",
                "-c", "core.untrackedCache=false", *arguments]
@@ -102,6 +103,7 @@ def has_git_repository_marker(root: Path) -> bool:
 def git_tracked_paths(root: Path, *, listings: Listings | None = None, names: tuple[str, ...] = (),
                       budget: ScanBudget | None = None) -> set[str] | Listing | None:
     """Keep the original set API for callers requesting a materialized snapshot."""
+    budget = budget or active_budget()
     if not has_git_repository_marker(Path(root)):
         return set()
     try:
@@ -213,6 +215,7 @@ def content_problem(path: Path, *, allow_databases: bool = False,
             return "directory-changed"
         with os.scandir(fd if fd is not None else folder) as entries:
             for entry in entries:
+                checkpoint()
                 name = entry.name
                 if name == ".git":
                     return "nested-repository"
@@ -285,6 +288,7 @@ def run_result(path: Path) -> str | None:
             return "success-unverified"
         with os.scandir(path) as entries:
             for entry in entries:
+                checkpoint()
                 if not entry.name.endswith(".json"):
                     continue
                 with open_regular(Path(entry.path)) as stream:
@@ -451,6 +455,7 @@ def open_paths() -> tuple[set[str], int]:
     if not processes:
         return result, 1
     for entry in processes:
+        checkpoint()
         try:
             with (entry / "cmdline").open("rb") as command:
                 if not command.read(1):
@@ -463,6 +468,7 @@ def open_paths() -> tuple[set[str], int]:
             continue
         incomplete = False
         for link in links:
+            checkpoint()
             try:
                 target = os.readlink(link)
             except (FileNotFoundError, ProcessLookupError):

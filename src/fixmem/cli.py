@@ -12,11 +12,11 @@ from typing import Any
 
 from . import (
     __version__, analysis, audit, cachefile, correlation, diagnostics, index, integrations,
-    memory, observe, optimize, profiles, regeneration, repro, safety, selection, storage, xdg,
+    memory, observe, optimize, profiles, queries, regeneration, repro, safety, selection, storage, xdg,
 )
-from .budget import BudgetExceeded, ScanBudget
+from .budget import ScanBudget
 from .fileio import checked_path
-from .inventory import Inventory, StaleListing, open_inventory, open_snapshot
+from .inventory import Inventory
 
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
@@ -106,7 +106,7 @@ def _evidence_option(parser: argparse.ArgumentParser) -> None:
 
 
 def _audit_options(parser: argparse.ArgumentParser) -> None:
-    _inventory_option(parser)
+    _query_options(parser)
     _evidence_option(parser)
     parser.add_argument("--analyze", action="store_true", help="Include static write evidence without running code")
     hidden = parser.add_mutually_exclusive_group()
@@ -114,12 +114,20 @@ def _audit_options(parser: argparse.ArgumentParser) -> None:
                         help="Also search unfamiliar hidden directories, excluding protected locations")
     hidden.add_argument("--exclude-hidden", action="store_true",
                         help="Skip unfamiliar hidden directories even with a supplied profile or report")
+
+
+def _query_options(parser: argparse.ArgumentParser, *, source_limit: bool = False, files: bool = False) -> None:
+    _inventory_option(parser)
     _resource_options(parser)
-    parser.add_argument("--incremental", action="store_true", help="Update and read .fixmem/index.sqlite3")
-    parser.add_argument("--resume", action="store_true", help="Resume a checkpointed inventory")
     parser.add_argument("--timeout", type=_timeout, help="Scan and report time budget, e.g. 30s")
     parser.add_argument("--memory-budget", type=optimize.parse_size, help="Scan and report RSS budget, e.g. 64MiB")
-    parser.add_argument("--max-files", type=int, help="Maximum new inventory entries per invocation")
+    if files:
+        parser.set_defaults(incremental=False, resume=False, max_entries=None)
+        return
+    parser.add_argument("--incremental", action="store_true", help="Update and read .fixmem/index.sqlite3")
+    parser.add_argument("--resume", action="store_true", help="Resume a checkpointed inventory")
+    flags = ["--max-entries"] if source_limit else ["--max-entries", "--max-files"]
+    parser.add_argument(*flags, type=int, help="Maximum new inventory entries per invocation")
 
 
 def _audit_report(root: Path, args: argparse.Namespace, inventory: Inventory | None = None) -> dict[str, Any]:
@@ -136,68 +144,57 @@ def _audit_report(root: Path, args: argparse.Namespace, inventory: Inventory | N
     return report
 
 
-def _incremental_audit(root: Path, args: argparse.Namespace) -> dict[str, Any]:
+def _query_limits(args: argparse.Namespace) -> ScanBudget | None:
+    if all(value is None for value in (args.timeout, args.memory_budget, args.max_entries,
+                                       args.cpu_budget, args.io_budget)):
+        return None
     memory_mb = None if args.memory_budget is None else args.memory_budget / 1024**2
-    budget = ScanBudget(args.max_files, args.timeout, memory_mb, args.cpu_budget, args.io_budget)
-    scan = index.scan_with_budget(root, budget, resume=args.resume, resume_report=True)
-    while scan["complete"]:
-        try:
-            budget.check_report()
-            with open_inventory(scan, budget=budget) as inventory:
-                report = _audit_report(root, args, inventory)
-            budget.check_report()
-        except BudgetExceeded as error:
-            index.report_checkpoint(scan, pending=True)
-            reason = str(error)
-            break
-        except StaleListing:
-            if not scan["resumedReport"]:
-                raise
-            # One retry under the original limits, never loop on a changing tree.
-            scan = index.scan_with_budget(root, budget)
-            scan["restartedAfterChange"] = True
-            continue
-        if scan["resumedReport"]:
-            index.report_checkpoint(scan, pending=False)
-        report.update(inventory=scan, resources=budget.usage())
-        return report
-    else:
-        reason = scan["stoppedReason"]
-    return {"schema": "fixmem.incomplete-audit/v1", "root": str(root), "complete": False,
-            "phase": "report" if scan["complete"] else "inventory",
-            "stoppedReason": reason, "resources": budget.usage(), "passed": False, "inventory": scan}
+    return ScanBudget(args.max_entries, args.timeout, memory_mb, args.cpu_budget, args.io_budget)
 
 
-def cmd_audit(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
+def _query(args: argparse.Namespace, name: str, build, render=None) -> int:
+    if args.max_entries is not None and not (args.incremental or args.resume):
+        raise ValueError("the inventory entry limit requires --incremental or --resume")
+    requested = [Path(path) for path in args.paths] if hasattr(args, "paths") else None
+    root = requested[0] if requested else Path(args.path)
+    if args.incremental or args.resume or name == "audit":
+        root = checked_path(root)
+    report = queries.run(name, root, lambda inventory: build(root, args, inventory),
+                         budget=_query_limits(args), saved=args.inventory, requested=requested,
+                         incremental=args.incremental, resume=args.resume)
+    if report.get("schema") == f"fixmem.incomplete-{name}/v1":
+        _emit(report, as_json=args.json)
+        return report["exitCode"]
+    if render is not None:
+        return render(report, args)
+    _emit(report, as_json=args.json)
+    # An audit can complete successfully and still describe a missing declaration.
+    if name == "scan":
+        return 0 if report.get("passed") else 1
+    return 0 if report.get("complete", True) else 1
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    if not args.write:
+        return _query(args, "audit", _audit_report)
+    if (args.analyze or args.evidence or args.profile_file or args.exclude_hidden
+            or args.incremental or args.resume or args.inventory or _query_limits(args)):
+        raise ValueError("--write is incompatible with report-only budgets, inventories or evidence")
     root = checked_path(args.path)
-    if args.write and (args.analyze or args.evidence or args.profile_file or args.exclude_hidden):
-        raise ValueError("evidence and filtered audits are report-only, run --write separately on live data")
-    if args.incremental or args.resume:
-        if args.write:
-            raise ValueError("incremental audit is report-only, run --write separately on live data")
-        report = _incremental_audit(root, args)
-        if not report["complete"]:
-            _emit(report, as_json=args.json)
-            return 1
+    report = _audit_report(root, args)
+    if report.get("schema") == "fixmem.workspace-cache-audit/v1":
+        projects = [Path(item["root"]) for item in report["projects"]]
+        boundaries = frozenset(projects)
+        written = [audit.write_cache_suggestions(Path(item["root"]), include_review=args.include_review,
+                                                  nested_roots=boundaries,
+                                                  include_hidden=args.include_hidden,
+                                                  expected_sha256=item["cacheFile"]["sha256"])
+                   for item in report["projects"]]
     else:
-        if any(value is not None for value in (args.timeout, args.memory_budget, args.max_files,
-                                               args.cpu_budget, args.io_budget)):
-            raise ValueError("audit budgets require --incremental or --resume")
-        report = _audit_report(root, args, inventory)
-    if args.write:
-        if report.get("schema") == "fixmem.workspace-cache-audit/v1":
-            projects = [Path(item["root"]) for item in report["projects"]]
-            boundaries = frozenset(projects)
-            written = [audit.write_cache_suggestions(Path(item["root"]), include_review=args.include_review,
-                                                      nested_roots=boundaries,
-                                                      include_hidden=args.include_hidden,
-                                                      expected_sha256=item["cacheFile"]["sha256"])
-                       for item in report["projects"]]
-        else:
-            written = [audit.write_cache_suggestions(root, project=args.project, include_review=args.include_review,
-                                                      include_hidden=args.include_hidden,
-                                                      expected_sha256=report["cacheFile"]["sha256"])]
-        report = {"audit": report, "written": written, "read_only": False}
+        written = [audit.write_cache_suggestions(root, project=args.project, include_review=args.include_review,
+                                                  include_hidden=args.include_hidden,
+                                                  expected_sha256=report["cacheFile"]["sha256"])]
+    report = {"audit": report, "written": written, "read_only": False}
     _emit(report, as_json=args.json)
     return 0 if report.get("complete", True) else 1
 
@@ -337,35 +334,46 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
     return 0 if valid else 1
 
 
-def cmd_classify(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
+def cmd_classify(args: argparse.Namespace) -> int:
+    return _query(args, "classify", _classify_report, _show_classify)
+
+
+def _classify_report(root, args, inventory):
     reports = correlation.read_reports(args.evidence)
     rules = profiles.load_profiles(args.profile_file)
     processes = safety.ProcessSnapshot()
     results = [diagnostics.classify_path(Path(raw), inventory=inventory, evidence_reports=reports,
                                          profile_rules=rules, processes=processes)
                for raw in args.paths]
-    payload = {"schema": "fixmem.classification-report/v1", "results": results, "read_only": True}
+    return {"schema": "fixmem.classification-report/v1", "results": results, "read_only": True}
+
+
+def _show_classify(payload, args) -> int:
     if args.json:
         _emit(payload, as_json=True)
     else:
-        for item in results:
+        for item in payload["results"]:
             print(f"{item['path']}: {item.get('classification')} ({item.get('kind', 'unknown')})")
     return 0
 
 
-def cmd_explain(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
-    payload = diagnostics.explain_path(Path(args.path), inventory=inventory,
-                                       profile_rules=profiles.load_profiles(args.profile_file),
-                                       evidence_reports=correlation.read_reports(args.evidence))
-    _emit(payload, as_json=args.json)
-    return 0
+def cmd_explain(args: argparse.Namespace) -> int:
+    return _query(args, "explain", _explain_report)
 
 
-def cmd_cache_coverage(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
-    payload = diagnostics.cache_coverage(Path(args.path), recursive=args.recursive, max_depth=args.depth,
-                                         include_nested=args.include_nested, inventory=inventory)
-    _emit(payload, as_json=args.json)
-    return 0
+def _explain_report(root, args, inventory):
+    return diagnostics.explain_path(root, inventory=inventory,
+                                    profile_rules=profiles.load_profiles(args.profile_file),
+                                    evidence_reports=correlation.read_reports(args.evidence))
+
+
+def cmd_cache_coverage(args: argparse.Namespace) -> int:
+    return _query(args, "coverage", _coverage_report)
+
+
+def _coverage_report(root, args, inventory):
+    return diagnostics.cache_coverage(root, recursive=args.recursive, max_depth=args.depth,
+                                      include_nested=args.include_nested, inventory=inventory)
 
 
 def cmd_cache_verify(args: argparse.Namespace) -> int:
@@ -379,20 +387,27 @@ def cmd_xdg(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_optimize(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
+def cmd_optimize(args: argparse.Namespace) -> int:
     if len(args.repro_report) > correlation.MAX_REPORTS:
         raise ValueError(f"at most {correlation.MAX_REPORTS} reproduction reports are supported")
     try:
         target = optimize.parse_size(args.target_free)
     except ValueError as error:
         return _failure(args, str(error), 2)
-    report = optimize.optimize(
-        Path(args.path), target_free_bytes=target, strategy=args.strategy, inventory=inventory,
-        repro_reports=[regeneration.read_report(path) for path in args.repro_report],
-        require_offline_repro=args.require_offline_repro,
-        include_manual=args.include_manual, max_depth=args.depth,
-        allow_hidden_processes=args.allow_hidden_processes, image_roots=args.image_root,
-    )
+
+    def build(root, args, inventory):
+        return optimize.optimize(
+            root, target_free_bytes=target, strategy=args.strategy, inventory=inventory,
+            repro_reports=[regeneration.read_report(path) for path in args.repro_report],
+            require_offline_repro=args.require_offline_repro,
+            include_manual=args.include_manual, max_depth=args.depth,
+            allow_hidden_processes=args.allow_hidden_processes, image_roots=args.image_root,
+        )
+
+    return _query(args, "optimize", build, _show_optimize)
+
+
+def _show_optimize(report, args) -> int:
     if args.json:
         _emit(report, as_json=True)
     else:
@@ -488,12 +503,14 @@ def cmd_observe(args: argparse.Namespace) -> int:
 
 
 def cmd_index(args: argparse.Namespace) -> int:
-    report = index.build_index(
-        Path(args.path), db_path=Path(args.db) if args.db else None,
-        max_files=args.max_files, reset=args.reset, resume=args.resume,
-        max_cpu_seconds=args.cpu_budget, max_io_bytes=args.io_budget,
-        max_seconds=args.max_seconds, max_memory_mb=args.max_memory_mb,
-    )
+    budget = ScanBudget(args.max_files, args.max_seconds, args.max_memory_mb, args.cpu_budget, args.io_budget)
+    root = Path(args.path)
+    try:
+        report = index.scan_with_budget(root, budget, db_path=Path(args.db) if args.db else None,
+                                        reset=args.reset, resume=args.resume)
+    except KeyboardInterrupt:
+        _emit(queries.incomplete("index", root, "inventory", "cancelled", budget), as_json=args.json)
+        return 130
     if args.json:
         _emit(report, as_json=True)
     else:
@@ -501,14 +518,22 @@ def cmd_index(args: argparse.Namespace) -> int:
               f"scanned={report['scanned']} reused={report['reused']} added={report['added']} "
               f"changed={report['changed']} removed={report['removed']} "
               f"complete={report['complete']} stoppedReason={report['stoppedReason']}")
+    if report["stoppedReason"] == "cancelled":
+        return 130
     return 0 if report["complete"] else 1
 
 
-def cmd_analyze(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
-    report = analysis.analyze_project(
-        Path(args.path), max_files=args.max_files, max_file_bytes=args.max_file_bytes, inventory=inventory,
-        max_seconds=args.max_seconds,
-    )
+def cmd_analyze(args: argparse.Namespace) -> int:
+    def build(root, args, inventory):
+        return analysis.analyze_project(
+            root, max_files=args.max_files, max_file_bytes=args.max_file_bytes, inventory=inventory,
+            max_seconds=args.max_seconds,
+        )
+
+    return _query(args, "analyze", build, _show_analyze)
+
+
+def _show_analyze(report, args) -> int:
     if args.json:
         _emit(report, as_json=True)
     else:
@@ -663,11 +688,15 @@ def _is_project_root(root: Path, *, inventory: Inventory | None = None) -> bool:
     return root.is_dir() and storage.discover_projects(root, require_cache=False, inventory=inventory) == [root]
 
 
-def cmd_discover(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
-    root = Path(args.path).resolve()
+def cmd_discover(args: argparse.Namespace) -> int:
+    return _query(args, "discover", _discover_report)
+
+
+def _discover_report(root, args, inventory):
+    root = root.resolve()
     projects = storage.discover_projects(root, max_depth=args.depth, require_cache=not args.recursive,
                                          include_nested=args.include_nested, inventory=inventory)
-    payload = {
+    return {
         "schema": "fixmem.discovery/v1",
         "root": str(root),
         "recursive": args.recursive,
@@ -679,19 +708,18 @@ def cmd_discover(args: argparse.Namespace, *, inventory: Inventory | None = None
         "projectCount": len(projects),
         "read_only": True,
     }
-    _emit(payload, as_json=args.json)
-    return 0
 
 
-def cmd_scan(args: argparse.Namespace, *, inventory: Inventory | None = None) -> int:
-    root = Path(args.path).resolve()
+def cmd_scan(args: argparse.Namespace) -> int:
+    return _query(args, "scan", _scan_report)
+
+
+def _scan_report(root, args, inventory):
+    root = root.resolve()
     if not args.include_nested and (_is_project_root(root, inventory=inventory) or not root.is_dir()):
-        payload = storage.scan_project(root, inventory=inventory)
-    else:
-        payload = storage.scan_workspace(root, max_depth=args.depth, include_nested=args.include_nested,
-                                         inventory=inventory)
-    _emit(payload, as_json=args.json)
-    return 0 if payload.get("passed") else 1
+        return storage.scan_project(root, inventory=inventory)
+    return storage.scan_workspace(root, max_depth=args.depth, include_nested=args.include_nested,
+                                  inventory=inventory)
 
 
 def cmd_clean(args: argparse.Namespace) -> int:
@@ -755,7 +783,7 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     scan.add_argument("--depth", type=int, default=4, help="Maximum descendant depth for workspace discovery")
     scan.add_argument("--include-nested", action="store_true", help="Report nested declarations together")
     scan.add_argument("--json", action="store_true")
-    _inventory_option(scan)
+    _query_options(scan)
     scan.set_defaults(func=cmd_scan)
 
     audit_cmd = sub.add_parser("audit", help="Find cache candidates not declared in .cache")
@@ -774,14 +802,14 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     classify.add_argument("paths", nargs="+")
     classify.add_argument("--json", action="store_true")
     _evidence_option(classify)
-    _inventory_option(classify)
+    _query_options(classify, files=True)
     classify.set_defaults(func=cmd_classify)
 
     explain = sub.add_parser("explain", help="Explain declaration, classification and safety for a path")
     explain.add_argument("path")
     explain.add_argument("--json", action="store_true")
     _evidence_option(explain)
-    _inventory_option(explain)
+    _query_options(explain, files=True)
     explain.set_defaults(func=cmd_explain)
 
     repro_cmd = sub.add_parser("repro", help="Check regeneration in a project copy using a trusted command")
@@ -807,7 +835,7 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     analyze_cmd.add_argument("--max-file-bytes", type=int, default=512_000)
     analyze_cmd.add_argument("--max-seconds", type=float)
     analyze_cmd.add_argument("--json", action="store_true")
-    _inventory_option(analyze_cmd)
+    _query_options(analyze_cmd, source_limit=True)
     analyze_cmd.set_defaults(func=cmd_analyze)
 
     index_cmd = sub.add_parser("index", help="Build or update the incremental SQLite inventory index")
@@ -849,7 +877,7 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     optimize_cmd.add_argument("--depth", type=int, default=4)
     optimize_cmd.add_argument("--dry-run", action="store_true", default=True)
     optimize_cmd.add_argument("--json", action="store_true")
-    _inventory_option(optimize_cmd)
+    _query_options(optimize_cmd)
     optimize_cmd.set_defaults(func=cmd_optimize)
 
     observe_cmd = sub.add_parser("observe", help="Run a command and report filesystem changes (read-only observer)")
@@ -871,7 +899,7 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     discover.add_argument("--recursive", action="store_true", help="Include projects without .cache using repository markers")
     discover.add_argument("--include-nested", action="store_true", help="Discover projects nested inside projects/repositories")
     discover.add_argument("--json", action="store_true")
-    _inventory_option(discover)
+    _query_options(discover)
     discover.set_defaults(func=cmd_discover)
 
     clean = sub.add_parser("clean", help="Plan or apply cleanup of .cache matches")
@@ -936,7 +964,7 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     coverage.add_argument("--recursive", action="store_true")
     coverage.add_argument("--include-nested", action="store_true")
     coverage.add_argument("--json", action="store_true")
-    _inventory_option(coverage)
+    _query_options(coverage)
     coverage.set_defaults(func=cmd_cache_coverage)
 
     verify = cache_sub.add_parser("verify", help="Run structural and semantic .cache validation")
@@ -1024,13 +1052,6 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "resolver", None):
         args.resolver(args)
     try:
-        if getattr(args, "inventory", None) is None:
-            return args.func(args)
-        if any(getattr(args, key, False) for key in ("write", "incremental", "resume")):
-            raise ValueError("--inventory is read-only and incompatible with --write, --incremental and --resume")
-        files = args.paths if hasattr(args, "paths") else [args.path]
-        report = regeneration.read_json_report(args.inventory)
-        with open_snapshot(report, [Path(path) for path in files]) as snapshot:
-            return args.func(args, inventory=snapshot)
+        return args.func(args)
     except (OSError, ValueError, sqlite3.Error) as error:
         return _failure(args, str(error))

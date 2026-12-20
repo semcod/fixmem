@@ -236,7 +236,11 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int | Non
                 max_memory_mb: float | None = None, max_cpu_seconds: float | None = None,
                 max_io_bytes: int | None = None) -> dict[str, Any]:
     budget = ScanBudget(max_files, max_seconds, max_memory_mb, max_cpu_seconds, max_io_bytes)
-    return scan_with_budget(root, budget, db_path=db_path, reset=reset, resume=resume)
+    report = scan_with_budget(root, budget, db_path=db_path, reset=reset, resume=resume)
+    if report["stoppedReason"] == "cancelled":
+        # Preserve Python's interrupt contract after committing the safe cursor.
+        raise KeyboardInterrupt
+    return report
 
 
 def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = None,
@@ -350,6 +354,13 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
                 new, modified, same, stopped_reason, stamp = _scan_directory(
                     connection, root, row[1], generation, reset, mounts, budget, row[2]
                 )
+            except KeyboardInterrupt:
+                # The last entry may have updated only part of its metadata.
+                # Roll back this directory and keep it pending with its old cursor.
+                connection.execute("ROLLBACK TO directory")
+                connection.execute("RELEASE directory")
+                stopped_reason = "cancelled"
+                break
             except (OSError, UnicodeError, OverflowError) as error:
                 connection.execute("ROLLBACK TO directory")
                 connection.execute("RELEASE directory")

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import profiles, safety
-from .budget import ScanBudget
+from .budget import ScanBudget, active_budget, checkpoint
 from .fileio import regular_header
 
 try:
@@ -99,10 +99,12 @@ def producers(root: Path) -> Evidence:
 
 def git_states(paths: list[Path], *, budget: ScanBudget | None = None) -> dict[Path, str]:
     """Batch ignore queries per enclosing repository, giving tracked data priority."""
+    budget = budget or active_budget()
     index = safety.GitIndex()
     groups = defaultdict(list)
     states = {}
     for path in paths:
+        checkpoint()
         repo = index._repository(path.parent)
         if repo is None:
             states[path] = "unknown"

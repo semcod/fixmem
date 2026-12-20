@@ -8,6 +8,8 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+from .budget import checkpoint
+
 PINNED_READS = (
     hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.scandir in os.supports_fd
     and all(function in os.supports_dir_fd for function in (os.open, os.stat))
@@ -150,6 +152,7 @@ def directory_entries(directory: Path) -> Generator[tuple[str, bool, bool], None
         try:
             with pinned_directory(directory) as fd, os.scandir(fd) as entries:
                 for entry in entries:
+                    checkpoint()
                     yield entry.name, entry.is_dir(follow_symlinks=False), entry.is_symlink()
         except ValueError as error:
             raise OSError(str(error)) from error
@@ -159,6 +162,7 @@ def directory_entries(directory: Path) -> Generator[tuple[str, bool, bool], None
             raise OSError(f"refusing linked directory: {directory}")
         with os.scandir(directory) as entries:
             for entry in entries:
+                checkpoint()
                 info = entry.stat(follow_symlinks=False)
                 is_link = linked(info)
                 yield entry.name, stat.S_ISDIR(info.st_mode) and not is_link, is_link

@@ -216,10 +216,23 @@ with InventoryWatch(root) as session:
 
 See the [million-file benchmark and notification limits](docs/scan-integrity-016.md#continuous-observations-and-a-million-files).
 
-Incremental audit and index accept cooperative --cpu-budget and --io-budget
-limits. The latter uses Linux storage counters. Retry a stopped audit with
---resume to finish indexing or rebuild its report. See the [limits and
-checkpoint behavior](docs/scan-integrity-016.md#resource-budget-validation).
+`discover`, `audit`, `analyze`, `optimize`, `scan`, `cache coverage`,
+`classify` and `explain` share cooperative limits for live and saved
+reports. Use `--timeout 30s`, `--memory-budget 64MiB`, `--cpu-budget 10s`
+or `--io-budget 32MiB`. Linux supplies RSS and physical storage counters.
+A missing requested counter stops the report. `index` accepts the same CPU
+and storage limits alongside `--max-seconds` and `--max-memory-mb`.
+
+The six directory reports also support `--incremental` and `--resume`.
+These explicitly enable writing an inventory. `--max-entries` caps the
+number of new entries per invocation. For `analyze`, `--max-files` retains
+its separate meaning as a source file limit. Retry with `--resume` to
+finish indexing or rebuild a stopped report from the same complete
+generation. The budget starts fresh each time. Live reports and
+`--inventory` leave the tree untouched and can be retried directly.
+Cancellation exits with 130. Incomplete budget reports contain no plan
+for approval. Run declaration writes separately without limits.
+See the [limits and checkpoint behavior](docs/scan-integrity-016.md#resource-budget-validation).
 
 For `audit --incremental --analyze --memory-budget 64MiB` on Linux, large
 Python sources are parsed by an isolated interpreter with a limit on

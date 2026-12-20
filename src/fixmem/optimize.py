@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from . import mounts, regeneration, safety, storage
+from .budget import checkpoint
 from .inventory import Inventory
 
 SIZE_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGTPE]?i?B?)?\s*$", re.IGNORECASE)
@@ -184,6 +185,7 @@ def _choose(candidates, needed_bytes, strategy):
     best = {0: (0, 0)}
     transitions = 0
     for index, item in enumerate(usable):
+        checkpoint()
         transitions += len(best)
         if index >= 4096 or len(best) > 8192 or transitions > 1_000_000:
             return _greedy(usable, needed_bytes), True, "bounded-greedy"
@@ -225,6 +227,7 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
     eligible = []
     excluded: dict[tuple[int, int | None], dict[str, Any]] = {}
     for item in candidates:
+        checkpoint()
         observation = item.get("observation")
         if not observation:
             warnings.append(f"Missing filesystem identity for {item['absolutePath']}")
