@@ -139,7 +139,7 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
     def walk(current: Path, depth: int) -> list[Path]:
         found: list[Path] = []
         has_cache = _has_cache(current)
-        is_git = _has(current, ".git")
+        is_git = safety.has_git_repository_marker(current)
         if has_cache:
             found.append(current)
             if not include_nested:
@@ -173,7 +173,7 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
         if not require_cache and not has_cache and not is_git and _is_project_directory(current):
             if include_nested:
                 found.insert(0, current)
-            elif not any(_has(item, ".git") or _has_cache(item) for item in found):
+            elif not any(safety.has_git_repository_marker(item) or _has_cache(item) for item in found):
                 return [current]
         return found
 
@@ -511,10 +511,28 @@ class _CleanupLock:
     def __init__(self, root: Path) -> None:
         self.root = root
         self._handle: int | None = None
+        self._fallback_path: Path | None = None
 
     def acquire(self) -> str | None:
-        import fcntl  # not available on Windows, where the rest of the package still works
-
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is None:
+            path = self.root / ".fixmem" / "cleanup.lock"
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                return "cleanup-lock-held"
+            except OSError as error:
+                return f"cleanup-lock-error: {error}"
+            try:
+                os.write(handle, json.dumps({"pid": os.getpid()}).encode("utf-8"))
+            finally:
+                os.close(handle)
+            self._fallback_path = path
+            return None
         try:
             handle = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError as error:
@@ -531,6 +549,12 @@ class _CleanupLock:
         if self._handle is not None:
             os.close(self._handle)
             self._handle = None
+        if self._fallback_path is not None:
+            try:
+                self._fallback_path.unlink()
+            except OSError:
+                pass
+            self._fallback_path = None
 
 
 _DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
@@ -594,8 +618,86 @@ def _empty_directory_fd(descriptor: int, device: int) -> str | None:
             return "directory-changed"
 
 
+_HAS_DIR_FD = (
+    hasattr(os, "supports_dir_fd")
+    and all(function in os.supports_dir_fd for function in (os.open, os.stat, os.unlink, os.rmdir))
+    and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+)
+
+
+def _empty_directory_portable(path: Path, device: int) -> str | None:
+    while True:
+        try:
+            with os.scandir(path) as iterator:
+                entries = sorted(iterator, key=lambda item: item.name)
+        except OSError as error:
+            return str(error)
+        if not entries:
+            return None
+        changed = False
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode):
+                    os.unlink(entry.path)
+                    changed = True
+                    continue
+                if info.st_dev != device:
+                    return "foreign-mount"
+                if stat.S_ISDIR(info.st_mode):
+                    problem = _empty_directory_portable(Path(entry.path), device)
+                    if problem:
+                        return problem
+                    os.rmdir(entry.path)
+                else:
+                    os.unlink(entry.path)
+                changed = True
+            except OSError as error:
+                return str(error)
+        if not changed:
+            return "directory-changed"
+
+
+def _remove_portable(root: Path, item: dict[str, Any]) -> str | None:
+    path = _safe_relative(root, item["path"])
+    if path is None:
+        return "unsafe-path"
+    try:
+        current = os.lstat(path)
+        before = item["observation"]
+        if before is None or (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size) != (
+                before["dev"], before["ino"], before["mtimeNs"], before["bytes"]):
+            return "path changed after plan"
+        if stat.S_ISLNK(current.st_mode):
+            return "symlink"
+        if not stat.S_ISDIR(current.st_mode) and not stat.S_ISREG(current.st_mode):
+            return "special-file"
+        tool_cache = safety.is_tool_cache(path, item["disposition"])
+        problem = safety.content_problem(path, allow_databases=tool_cache)
+        if problem:
+            return problem
+        if item["disposition"] == "temporary" and item["cleanup"] == "after-success":
+            problem = safety.run_result(path)
+            if problem:
+                return problem
+        if stat.S_ISDIR(current.st_mode):
+            if current.st_dev != os.lstat(path.parent).st_dev:
+                return "foreign-mount"
+            problem = _empty_directory_portable(path, current.st_dev)
+            if problem:
+                return problem
+            os.rmdir(path)
+        else:
+            os.unlink(path)
+    except OSError as error:
+        return str(error)
+    return None
+
+
 def _remove(root: Path, item: dict[str, Any]) -> str | None:
     """Remove one planned path using descriptors; return the error when it stays."""
+    if not _HAS_DIR_FD:
+        return _remove_portable(root, item)
     relative = item["path"]
     path = _safe_relative(root, relative)
     if path is None:

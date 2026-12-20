@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-023",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Sandbox copy, selective removal and regeneration verification command",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}
