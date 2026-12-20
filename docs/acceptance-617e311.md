@@ -13,6 +13,48 @@ the acceptance case remains outstanding. Removal and reproduction tests
 only use disposable fixtures with controlled commands. No real project was
 cleaned. Test names below refer to files under `tests/`.
 
+### Before and after all 18 reported bugs
+
+`test_audited_behaviour.py` calls the same entry points with the same
+fixtures on both versions. All 18 probes produced **assertion failures**
+on `617e311`, with zero import errors, unexpected exceptions or skips.
+All 18 passed with the candidate implementation at `9d79511`. Both runs
+used Linux and /usr/bin/python3 with isolated imports. The old code only
+ran inside a disposable user and network namespace. The candidate ran on
+disposable local fixtures with its own inner reproduction isolation.
+Local receipts are `016-criteria-baseline-red2.log` and
+`016-criteria-baseline-fixed2.log` in the ignored recovery directory.
+
+| Probe | Observed on the audited revision |
+| --- | --- |
+| FM-101 to FM-103 | The link's sibling marker disappeared, the producer changed a marker outside the copy and a zero-byte replacement passed. |
+| FM-104 and FM-105 | Resume while a directory was still unreadable reduced the published row count from 6 to 5. A reset stopped at zero entries lost its one previous row. |
+| FM-106 and FM-107 | A conflicting lock failed to stop a writer. A linked state directory received the database and ignore file. |
+| FM-108 to FM-110 | A link was classified as its target, a FIFO blocked until the one-second alarm and an incomplete process snapshot reached the decision as complete. |
+| FM-201 to FM-204 | No warning for `runtime/*`, no missing parent with a descendant-only rule, one project instead of two and an age of zero for a 30-day-old file. |
+| FM-207 and FM-208 | A write payload was mistaken for a destination and a syntax error produced a complete report. |
+| FM-301 and FM-305 | The first scan processed 50 entries under a limit of 5. A child emitting 4 MiB on each stream made the parent allocate 20,987,170 traced bytes at peak. The corrected probe requires five entries and a parent allocation peak under 3 MiB. |
+
+Use the isolated command below for the historical comparison. It streams
+the tracked source directly into the worker. The expected historical exit
+status is 1. Never run earlier reproduction code on a real project.
+
+```sh
+git archive --format=zip 617e311ce7095c59c3bdb62a1e72e885801c7a62:src | \
+  timeout --kill-after=3s 45s /usr/bin/bwrap --unshare-all --unshare-user \
+    --disable-userns --die-with-parent --new-session --cap-drop ALL \
+    --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+    --symlink usr/bin /bin --proc /proc --dev /dev --ro-bind-data 0 /baseline.zip \
+    --ro-bind "$PWD/tests/test_audited_behaviour.py" /cases/test_audited_behaviour.py \
+    --size 134217728 --tmpfs /case --chdir /case --remount-ro / --clearenv \
+    --setenv HOME /case --setenv TMPDIR /case --setenv PATH /usr/bin:/bin \
+    --setenv LANG C.UTF-8 -- /usr/bin/python3 -IB -c \
+    'import sys,unittest;sys.path[:0]=["/baseline.zip","/cases"];import fixmem;print(fixmem.__file__,flush=True);unittest.main(module="test_audited_behaviour",verbosity=2)'
+
+TMPDIR="$(realpath ../../.pytest_cache)" /usr/bin/python3 -IB \
+  -m unittest discover -s tests -p test_audited_behaviour.py -v
+```
+
 ## P0. Safety and recovery
 
 | ID | Status | What the test establishes |
