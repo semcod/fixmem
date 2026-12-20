@@ -1,0 +1,137 @@
+{
+  "allowedPaths": [
+    "project/ticket-024/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    ".governance/**",
+    "pyproject.toml",
+    ".aider.conf.yml",
+    ".cursor/rules/new-project-standard.mdc",
+    ".gitattributes",
+    ".githooks/commit-msg",
+    ".githooks/pre-commit",
+    ".githooks/pre-push",
+    ".github/copilot-instructions.md",
+    ".github/workflows/new-project-branch-hygiene.yml",
+    ".github/workflows/new-project-governance.yml",
+    ".gitignore",
+    ".subactor/.gitignore",
+    ".subactor/manifest.json",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "project.bat",
+    "project.sh",
+    "project/governance-check.bat",
+    "project/governance-check.sh",
+    "project/new-ticket.sh",
+    "project/readme.sh",
+    "scripts/install-agent-hosts.sh",
+    "scripts/runtime.sh",
+    "wellmanifest_governance.py",
+    "worktree-guard.yaml",
+    "README.md"
+  ],
+  "classification": {
+    "kind": "FEATURE",
+    "origin": "requested",
+    "priority": "P0"
+  },
+  "conflictsWith": [],
+  "delivery": {
+    "acceptedBaseSha": "6f3b1da319baae18a5dfd8cb2e17aad60517829f",
+    "architecture": {
+      "components": [
+        {
+          "name": "native-governance",
+          "paths": [
+            ".aider.conf.yml",
+            ".cursor/rules/new-project-standard.mdc",
+            ".gitattributes",
+            ".githooks/commit-msg",
+            ".githooks/pre-commit",
+            ".githooks/pre-push",
+            ".github/copilot-instructions.md",
+            ".github/workflows/new-project-branch-hygiene.yml",
+            ".github/workflows/new-project-governance.yml",
+            ".gitignore",
+            ".governance/**",
+            ".subactor/.gitignore",
+            ".subactor/manifest.json",
+            "AGENTS.md",
+            "CLAUDE.md",
+            "GEMINI.md",
+            "README.md",
+            "TODO.md",
+            "project.bat",
+            "project.sh",
+            "project/TICKETS.md",
+            "project/governance-check.bat",
+            "project/governance-check.sh",
+            "project/new-ticket.sh",
+            "project/readme.sh",
+            "project/ticket-024/**",
+            "pyproject.toml",
+            "scripts/install-agent-hosts.sh",
+            "scripts/runtime.sh",
+            "wellmanifest_governance.py",
+            "worktree-guard.yaml"
+          ]
+        }
+      ],
+      "dataChanges": [],
+      "decision": "Use the published immutable installer, explicit legacy integration evidence and controller scope for the existing Python manifest. Preserve product source and all ignored data.",
+      "interfaceChanges": [],
+      "responsibilityChanges": false,
+      "rollback": "Revert adoption commit through a protected PR; retain exact installer and legacy worktree archives.",
+      "status": "accepted",
+      "ui": {
+        "evidence": [],
+        "impact": "none",
+        "states": []
+      }
+    },
+    "budgets": {
+      "maxAffectedComponents": 3,
+      "maxImplementationFiles": 15,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "complexity": "L",
+    "estimatedMinutes": 90,
+    "nonGoals": [
+      "Change Fixmem runtime behavior",
+      "Weaken existing Python or OneDev checks",
+      "Retroactively claim historical governance compliance"
+    ],
+    "outcome": "Apply the complete published governance package, reconcile verified historical ticket metadata, preserve original operational instructions, establish native packaging gate and cache adoption ownership.",
+    "runtimeDependencies": [],
+    "standardAdoption": {
+      "fromRevision": null,
+      "sourceRepository": "wellmanifest/new-project",
+      "toRevision": "02a665282d32d634028b1ca99036c3ce07821741"
+    },
+    "targetBranch": "main",
+    "validation": [
+      {
+        "commands": [
+          "./project/governance-check.sh",
+          "wellman check",
+          "python -m pytest -q"
+        ],
+        "criterion": "AC-03",
+        "evidence": "Published adoption digest, governance and full product test results; independent protected approval."
+      }
+    ]
+  },
+  "dependsOn": [],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "integrationTicket": null,
+  "schema": "new-project.intent/v3",
+  "stacks": [],
+  "summary": "Adopt published new-project governance after Fixmem audit merge",
+  "ticket": "ticket-024",
+  "workstream": "governance"
+}

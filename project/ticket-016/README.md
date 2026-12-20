@@ -1,5 +1,10 @@
 Address FM-001 through FM-010, bound index memory (FM-011), and track remaining 0.2.7+ requests including FM-012 in TODO.md. No cleanup or publication.
 
+- **Status**: DONE
+
+Historical integration recorded during native adoption. GitHub PR #25, integrated commit `6f3b1da319baae18a5dfd8cb2e17aad60517829f`.
+
+
 Based on c384e26 after PR #14. The new SQLite queue replaces v2 JSON
 checkpoints. The first resume of a v2 database starts a fresh generation
 and retains inventory rows until a successful scan. Schema v5 also checks limits inside

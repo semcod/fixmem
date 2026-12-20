@@ -1,5 +1,10 @@
 # Guards for destructive cleanup
 
+- **Status**: DONE
+
+Historical integration recorded during native adoption. Historical tracked carrier introduced by integrated commit `62d13a68dcdbf3ecd452f9ea80693eeb410428d7`.
+
+
 `fixmem 0.2.1` could still remove data in `paxlet-com/artifacts`. Requested by
 the owner on 2026-12-19 after a dry-run review. Each item has a regression test.
 

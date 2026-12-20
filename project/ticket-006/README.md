@@ -1,5 +1,10 @@
 # Receipt resilience and cleanup locking
 
+- **Status**: DONE
+
+Historical integration recorded during native adoption. GitHub PR #5, integrated commit `27e818285505b80390d164828dabf4bd3524ae03`.
+
+
 Harden cleanup execution around receipt failure and concurrent runs:
 
 - fail closed when the initial receipt cannot be written, with an explicit

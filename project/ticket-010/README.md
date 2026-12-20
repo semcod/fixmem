@@ -1,5 +1,10 @@
 # XDG cache, state and data support
 
+- **Status**: DONE
+
+Historical integration recorded during native adoption. GitHub PR #9, integrated commit `72f689724642970e0d03bcadb3f3c3bf2ffb1e5c`.
+
+
 Add read-only XDG awareness:
 
 - resolve `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME` and `XDG_CONFIG_HOME` with defaults;
