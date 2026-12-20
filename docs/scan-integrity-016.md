@@ -418,3 +418,40 @@ Unknown expressions are skipped. The recognizers operate on single lines
 up to 4,096 characters for shell, Make and JavaScript. They do not model
 general shell expansion, dynamic working directories, JavaScript scope or
 the complete Make language. Treat the results as review evidence only.
+
+## Streaming validation on one million files
+
+The December 20 run with Python 3.12.13 on Linux included a root
+declaration as well as 1,000 directories and a million distinct, initially
+empty payload files. The declaration matched every payload via
+`[0-9]*/*`. The 64 MiB limit covered the process. Peak RSS is cumulative
+through each phase. File creation and fixture teardown are excluded.
+
+| Phase | Wall seconds | Peak RSS KiB |
+| --- | ---: | ---: |
+| First inventory, 1,001,001 entries | 22.995812 | 28,540 |
+| Warm scan with 1,001,001 reused entries | 13.033277 | 28,808 |
+| Inotify batch, four entries | 0.043411 | 28,808 |
+| Independent full verification | 13.389318 | 28,808 |
+| Indexed accounting | 2.955576 | 29,832 |
+| Live accounting | 6.314280 | 30,148 |
+| Audit using the completed inventory | 12.186213 | 31,044 |
+
+The final audit returned exactly 1,000,000 matches and no invalid hits.
+Both measurements found 10 logical bytes and 8,192 allocated bytes after
+the three payload changes. The main database measured 132,923,392 bytes.
+The initial inventory and audit are timed separately. Their combined time
+exceeded 30 seconds in this run. Reuse an existing inventory or resume a
+budget-limited audit. Wall timings vary with host load and filesystem
+caching. These samples do not establish throughput for large file contents.
+
+```sh
+python tests/benchmark_inventory.py --directory ../../.subactor/recovery --require-events --measure --audit
+```
+
+Validation groups literal and glob hits by path. Counts include every
+invalid match. Each rule retains its first 64 invalid paths in lexical
+order and each overlap has up to three examples. Coverage retains only
+the information needed for discovered paths. A conflicting descendant
+policy blocks a broader suggestion even when review entries are included.
+The discovery result itself still grows with the number of suggestions.

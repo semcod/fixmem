@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import os
+import stat
+from bisect import insort
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from . import accounting, cachefile, compose, correlation, profiles, provenance, safety, storage
-from .fileio import regular_header
+from .fileio import linked as is_linked, regular_header
+from .patterns import grouped, matches
 from .inventory import Inventory
 from .profiles import KNOWN_DIRS as KNOWN_DIRS, KNOWN_FILES as KNOWN_FILES, SPECIAL_PATHS as SPECIAL_PATHS
 
@@ -232,29 +236,74 @@ def valid_match(root: Path, match: dict[str, Any]) -> bool:
         return False
 
 
-def _check_matches(root: Path, document: dict[str, Any], inventory: Inventory | None):
-    rules = {entry["pattern"]: entry for entry in document["entries"]}
-    checks = {name: {"pattern": name, "matches": 0, "invalid": []} for name in rules}
-    by_path: dict[str, list[str]] = {}
-    for match in cachefile.match_entries(root, document, inventory=inventory):
-        check = checks[match["pattern"]]
-        check["matches"] += 1
-        if not valid_match(root, match):
-            check["invalid"].append(match["path"])
-        else:
-            by_path.setdefault(match["path"], []).append(match["pattern"])
+def _sample(paths: list[str], relative: str, limit: int) -> None:
+    if len(paths) < limit or relative < paths[-1]:
+        insort(paths, relative)
+        if len(paths) > limit:
+            paths.pop()
 
-    # Count the actual matches subsumed by another rule, including ancestors.
-    # Limit examples so a pair of broad globs does not duplicate the listing.
+
+def _check_matches(root: Path, document: dict[str, Any], inventory: Inventory | None, candidates: set[str]):
+    """Stream valid matches. Only candidate coverage and bounded examples survive the walk."""
+    rules = {entry["pattern"]: entry for entry in document["entries"]}
+    patterns = list(rules)
+    checks = {name: {"pattern": name, "matches": 0, "invalid": [], "invalidCount": 0} for name in rules}
+    hits: set[str] = set()
+    prefixes = {parent.as_posix() for name in candidates for parent in Path(name).parents}
+    relevant = candidates | prefixes
+    descendants: dict[str, set[tuple[str, str]]] = {}
     overlaps: dict[tuple[str, str], dict[str, Any]] = {}
-    for path, names in by_path.items():
-        ancestors = {name for parent in Path(path).parents for name in by_path.get(parent.as_posix(), ())}
+    root_prefix = os.path.join(root, "")
+
+    @lru_cache(maxsize=256)
+    def ancestors(directory: str):
+        policies = set()
+        above = []
+        while directory:
+            if directory in candidates:
+                above.append(directory)
+            # Every ancestor of a real, non-linked match is a directory.
+            policies.update(name for name, rule in rules.items()
+                            if rule["kind"] != "file" and matches(name, directory))
+            directory = directory.rpartition("/")[0]
+        return policies, above
+
+    for relative, exists, linked, numbers in grouped(root, patterns, inventory):
+        if inventory is not None:
+            inventory.check_budget(boundary=False)
+        kind = None
+        if exists and not linked:
+            try:
+                info = os.lstat(root_prefix + relative)
+                if not is_linked(info):
+                    if stat.S_ISDIR(info.st_mode):
+                        kind = "directory"
+                    elif stat.S_ISREG(info.st_mode):
+                        kind = "file"
+            except OSError:
+                pass
+        names = set()
+        for number in numbers:
+            name = patterns[number]
+            check = checks[name]
+            check["matches"] += 1
+            if kind is None or rules[name]["kind"] not in ("any", kind):
+                check["invalidCount"] += 1
+                _sample(check["invalid"], relative, 64)
+            else:
+                names.add(name)
+        if not names or (not candidates and len(rules) == 1):
+            continue
+        if relative in relevant:
+            hits.add(relative)
+        enclosing, above = ancestors(relative.rpartition("/")[0])
         for name in names:
-            for other in (ancestors | set(names)) - {name}:
+            for candidate in above:
+                descendants.setdefault(candidate, set()).add((rules[name]["disposition"], rules[name]["cleanup"]))
+            for other in (enclosing | names) - {name}:
                 pair = overlaps.setdefault((name, other), {"count": 0, "examples": []})
                 pair["count"] += 1
-                if len(pair["examples"]) < 3:
-                    pair["examples"].append(path)
+                _sample(pair["examples"], relative, 3)
     issues = []
     for (name, other), pair in sorted(overlaps.items()):
         inverse = overlaps.get((other, name))
@@ -268,7 +317,7 @@ def _check_matches(root: Path, document: dict[str, Any], inventory: Inventory | 
         else:
             kind = "overlap"
         issues.append({"type": kind, "pattern": name, "otherPattern": other, **pair})
-    return set(by_path), list(checks.values()), issues
+    return hits, descendants, list(checks.values()), issues
 
 
 def audit_project(root: Path, *, include_hidden: bool = True,
@@ -310,20 +359,33 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
     checks = []
     issues = []
     declared_paths: set[str] = set()
+    descendants = {}
+    candidates = _discover(root, include_hidden, inventory, related, profile_rules, nested_roots)
     if cache_status["passed"]:
         document = cachefile.load_cache(root)
         patterns = [entry["pattern"] for entry in document["entries"]]
-        declared_paths, checks, issues = _check_matches(root, document, inventory)
+        declared_paths, descendants, checks, issues = _check_matches(
+            root, document, inventory, {candidate["path"] for candidate in candidates}
+        )
     if inventory is not None:
         inventory.check_budget()
     mounts = compose.inspect(root)
     discovered = []
-    for candidate in _discover(root, include_hidden, inventory, related, profile_rules, nested_roots):
+    for candidate in candidates:
         if inventory is not None:
             inventory.check_budget(boundary=False)
         candidate = dict(candidate)
-        candidate["coverage"] = declaration_coverage(candidate["path"], declared_paths, patterns)
-        candidate["declared"] = candidate["coverage"] == "full"
+        name = candidate["path"]
+        candidate["declared"] = name in declared_paths or any(
+            part.as_posix() in declared_paths for part in Path(name).parents
+        )
+        policy = (candidate["disposition"], candidate["cleanup"])
+        below = descendants.get(name, set())
+        if not candidate["declared"] and document:
+            for entry in document["entries"]:
+                if entry["pattern"].startswith(name + "/"):
+                    below.add((entry["disposition"], entry["cleanup"]))
+        candidate["coverage"] = "full" if candidate["declared"] else "partial" if below else "none"
         candidate["suggestedEntry"] = {
             "pattern": candidate["suggestedPattern"],
             "kind": candidate["kind"],
@@ -337,6 +399,10 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
         if protection:
             candidate["protection"] = protection
             candidate["evidence"].append({"source": "compose", "reason": protection})
+        elif not candidate["declared"] and below - {policy}:
+            protection = "conflicting-descendant-policy"
+            candidate["protection"] = protection
+            candidate["evidence"].append({"source": ".cache", "reason": protection})
         reason = protection or review_reason(candidate)
         if path.is_dir() and not path.is_symlink():
             reason = "Directory occupies declaration path"

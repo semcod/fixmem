@@ -70,10 +70,11 @@ def _literal(root: Path, parts: tuple[str, ...]):
     return True, False
 
 
-def expand(root: Path, patterns: list[str], inventory: Inventory | None = None):
-    """Match all globs during one traversal. Literal declarations need no listing."""
+def grouped(root: Path, patterns: list[str], inventory: Inventory | None = None):
+    """Yield each matching path once, with all matching literal and glob rule numbers."""
     rules = [tuple(pattern.split("/")) for pattern in patterns]
     active: set[tuple[int, int]] = set()
+    literals = {}
     for number, parts in enumerate(rules):
         if any(part in {"", ".", ".."} or "\\" in part or "\x00" in part for part in parts):
             continue
@@ -82,9 +83,9 @@ def expand(root: Path, patterns: list[str], inventory: Inventory | None = None):
         else:
             result = _literal(root, parts)
             if result is not None:
-                yield number, patterns[number], *result
+                literals.setdefault(patterns[number], (*result, set()))[2].add(number)
 
-    def visit(directory: Path, states: set[tuple[int, int]]):
+    def visit(directory: Path, states: set[tuple[int, int]], prefix: str = ""):
         for name, folder, linked in _listing(directory, inventory):
             if name in {".git", ".subactor", ".worktrees", ".fixmem", ".hg", ".svn"}:
                 continue
@@ -108,11 +109,22 @@ def expand(root: Path, patterns: list[str], inventory: Inventory | None = None):
                     elif folder:
                         below.add((number, pos))
             if matched:
-                relative = (directory / name).relative_to(root).as_posix()
-                for number in matched:
-                    yield number, relative, True, linked
+                relative = prefix + name
+                literal = literals.pop(relative, None)
+                if literal:
+                    matched.update(literal[2])
+                yield relative, True, linked, matched
             if below:
-                yield from visit(directory / name, below)
+                yield from visit(directory / name, below, prefix + name + "/")
 
     if active:
         yield from visit(root, active)
+    for relative, (exists, linked, matched) in literals.items():
+        yield relative, exists, linked, matched
+
+
+def expand(root: Path, patterns: list[str], inventory: Inventory | None = None):
+    """Match all globs during one traversal. Literal declarations need no listing."""
+    for relative, exists, linked, matched in grouped(root, patterns, inventory):
+        for number in matched:
+            yield number, relative, exists, linked

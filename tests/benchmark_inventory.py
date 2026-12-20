@@ -13,8 +13,8 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fixmem import InventoryWatch, accounting, build_inventory_index, open_inventory
-from fixmem.budget import storage_bytes
+from fixmem import InventoryWatch, accounting, audit_project, build_inventory_index, open_inventory, write_cache
+from fixmem.budget import ScanBudget, storage_bytes
 
 
 def record(label, scan, **kwargs):
@@ -54,8 +54,24 @@ def measure_usage(root: Path, directories: int, expected: int, report: dict, mem
                 raise RuntimeError(f"{label} failed the memory or accounting goal")
 
 
+def measure_audit(root: Path, expected: int, report: dict, memory_mib: int) -> None:
+    started = time.monotonic()
+    budget = ScanBudget(max_memory_mb=memory_mib)
+    with open_inventory(report, budget=budget) as inventory:
+        summary = audit_project(root, inventory=inventory)
+    elapsed = time.monotonic() - started
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak_kib = peak // 1024 if sys.platform == "darwin" else peak
+    check, = summary["declarationChecks"]
+    print(json.dumps({"phase": "indexed-audit", "elapsed": round(elapsed, 6), "peakKiB": peak_kib,
+                      "matches": check["matches"], "invalid": check["invalidCount"],
+                      "cpu": budget.usage()["cpuSeconds"]}, sort_keys=True), flush=True)
+    if check["matches"] != expected or check["invalidCount"] or peak_kib > memory_mib * 1024:
+        raise RuntimeError("indexed audit failed the memory or validation goal")
+
+
 def benchmark(root: Path, count: int, width: int, memory_mib: int, require_events: bool,
-              measure: bool = False) -> None:
+              measure: bool = False, audit: bool = False) -> None:
     directories = math.ceil(count / width)
     for folder in range(directories):
         directory = root / str(folder)
@@ -66,13 +82,17 @@ def benchmark(root: Path, count: int, width: int, memory_mib: int, require_event
                 os.close(os.open(str(number), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd))
         finally:
             os.close(fd)
-    limits = {"max_files": count + directories + 10, "max_memory_mb": memory_mib}
+    if audit:
+        write_cache(root, [{"pattern": "[0-9]*/*", "kind": "file", "disposition": "generated",
+                            "cleanup": "manual", "reason": "Synthetic benchmark data"}])
+    total = count + directories + int(audit)
+    limits = {"max_files": total + 10, "max_memory_mb": memory_mib}
     cold, _ = record("cold", build_inventory_index, root=root, **limits)
-    if cold["added"] != count + directories:
+    if cold["added"] != total:
         raise RuntimeError("cold scan lost entries")
     with InventoryWatch(root) as session:
         warm, _ = record("warm", session.refresh, **limits)
-        if warm["reused"] != count + directories:
+        if warm["reused"] != total:
             raise RuntimeError("unchanged baseline should reuse every row")
         target = root / "0/0"
         target.write_bytes(b"changed")
@@ -84,17 +104,19 @@ def benchmark(root: Path, count: int, width: int, memory_mib: int, require_event
             if (inventory.measure(target)["logical_bytes"] != 7 or inventory.measure(removed)
                     or inventory.measure(root / "0/new")["logical_bytes"] != 3):
                 raise RuntimeError("incremental values differ from filesystem")
-        if (updated["rootEntries"] != count + directories or updated["changes"] != {
+        if (updated["rootEntries"] != total or updated["changes"] != {
             "created": {"0/new": "file"}, "modified": ["0/0"], "deleted": ["0/1"], "stoppedReason": None,
         }):
             raise RuntimeError("incorrect event diff")
         if require_events and (not updated["incremental"] or sample["elapsed"] >= 5):
             raise RuntimeError("event refresh must finish within five seconds")
     check, _ = record("full-verification", build_inventory_index, root=root, **limits)
-    if check["reused"] != count + directories or check["removed"]:
+    if check["reused"] != total or check["removed"]:
         raise RuntimeError("the independent full traversal found missed changes")
     if measure:
         measure_usage(root, directories, count, check, memory_mib)
+    if audit:
+        measure_audit(root, count, check, memory_mib)
 
 
 if __name__ == "__main__":
@@ -105,8 +127,9 @@ if __name__ == "__main__":
     parser.add_argument("--memory-mib", type=int, default=64)
     parser.add_argument("--require-events", action="store_true")
     parser.add_argument("--measure", action="store_true", help="Also compare indexed and live overlap accounting")
+    parser.add_argument("--audit", action="store_true", help="Validate one glob that matches every payload file")
     args = parser.parse_args()
     if args.files < 2 or args.width < 2 or args.memory_mib < 1:
         parser.error("need at least two files, width two and a positive memory limit")
     with tempfile.TemporaryDirectory(dir=args.directory.resolve(strict=True), prefix="fixmem-benchmark-") as folder:
-        benchmark(Path(folder), args.files, args.width, args.memory_mib, args.require_events, args.measure)
+        benchmark(Path(folder), args.files, args.width, args.memory_mib, args.require_events, args.measure, args.audit)

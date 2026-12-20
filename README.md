@@ -295,6 +295,10 @@ and actual operations. A later I/O failure can leave partial results.
 
 Audit lists actual matches, unmatched patterns and examples of overlapping
 rules in `declarationChecks`, `unmatchedPatterns` and `declarationIssues`.
+Each rule counts every invalid match in `invalidCount`. Its `invalid`
+sample contains the first 64 paths in lexical order. Each overlap includes
+up to three examples. A conflicting descendant policy blocks a broader
+suggestion even with `--include-review`.
 Retention applies to the whole declared subtree. A generated child cannot
 override an evidence, durable or protected ancestor. A retained child also
 prevents cleanup of its parent. A directory named `.cache` is reported as
