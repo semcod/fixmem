@@ -11,6 +11,8 @@ import sqlite3
 
 from .inventory import SCHEMA_VERSION
 
+APPLICATION_ID = 0x464D454D  # FMEM
+
 # Keep the original column order and names in the public read-only view.
 _COLUMNS = ("path", "kind", "size", "mtime_ns", "dev", "ino", "updated_at",
             "parent", "blocks", "ctime_ns", "nlink", "mount_id")
@@ -92,11 +94,63 @@ def _upgrade(db: sqlite3.Connection) -> None:
     db.execute("INSERT OR REPLACE INTO meta VALUES('schema_version',?)", (SCHEMA_VERSION,))
 
 
-def initialize(db: sqlite3.Connection) -> None:
+def check_schema(db: sqlite3.Connection, *, allow_empty: bool) -> None:
+    """Establish ownership before changing journal mode or starting a migration."""
     db.execute("PRAGMA trusted_schema=OFF")
+    if db.execute("PRAGMA application_id").fetchone()[0] not in (0, APPLICATION_ID):
+        raise ValueError("unrecognized SQLite application, refusing inventory update")
+    objects = set(db.execute("SELECT type,name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"))
+    if not objects and allow_empty:
+        return
+    tables = {name for kind, name in objects if kind == "table"}
+    views = {name for kind, name in objects if kind == "view"}
+    if any(kind == "trigger" for kind, _ in objects):
+        raise ValueError("unrecognized trigger in SQLite inventory")
+    if tables == {"entries", "pending"} and not views:
+        # The earliest directory-queue layout predates the meta table.
+        entries = list(db.execute("PRAGMA table_info(entries)"))
+        if ([row[1] for row in entries] == ["root", *_COLUMNS[:7], "generation"]
+                and [row[1] for row in entries if row[5]] == ["root", "path"]
+                and [row[1] for row in db.execute("PRAGMA table_info(pending)")] == ["id", "root", "path"]):
+            return
+    if ("meta" not in tables
+            or [row[1] for row in db.execute("PRAGMA table_info(meta)")] != ["key", "value"]):
+        raise ValueError("unrecognized SQLite database, refusing inventory update")
+    version = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+    if not version:
+        raise ValueError("unrecognized SQLite database without inventory version")
+    if version[0] == SCHEMA_VERSION:
+        if tables != {"meta", "roots", "versions", "pending", "staged"} or views != {"entries"}:
+            raise ValueError("unrecognized inventory schema")
+        for table, columns in (
+            ("roots", {"id", "root", "published", "total", "working", "removed"}),
+            ("versions", {"id", "root_id", "born", "retired", *_COLUMNS}),
+            ("pending", {"id", "root", "path", "stamp", "error"}),
+            ("staged", {"root_id", "entry_id"}),
+        ):
+            if {row[1] for row in db.execute(f"PRAGMA table_info({table})")} != columns:
+                raise ValueError("invalid inventory table layout")
+    elif version[0] in {"1", "2", "3", "4", "5", "6"}:
+        fields = {row[1] for row in db.execute("PRAGMA table_info(entries)")}
+        if (views or "entries" not in tables or tables - {"meta", "pending", "entries", "staged", "scan_state"}
+                or not {"root", *_COLUMNS[:7]} <= fields <= {"root", "generation", *_COLUMNS}):
+            raise ValueError("unrecognized legacy inventory schema")
+        for table, allowed in (("pending", {"id", "root", "path", "stamp", "error"}),
+                               ("scan_state", {"root", "generation", "stack", "started_at"}),
+                               ("staged", fields)):
+            if table in tables and not {row[1] for row in db.execute(f"PRAGMA table_info({table})")} <= allowed:
+                raise ValueError("unrecognized legacy checkpoint layout")
+    else:
+        raise ValueError("unsupported inventory schema")
+
+
+def initialize(db: sqlite3.Connection, *, allow_empty: bool = True) -> None:
+    check_schema(db, allow_empty=allow_empty)
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
     db.execute("BEGIN IMMEDIATE")
+    if db.execute("PRAGMA application_id").fetchone()[0] == 0:
+        db.execute(f"PRAGMA application_id={APPLICATION_ID}")
     db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     version = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
     if not version or version[0] != SCHEMA_VERSION:

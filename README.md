@@ -142,6 +142,14 @@ limits. The latter uses Linux storage counters. Retry a stopped audit with
 --resume to finish indexing or rebuild its report. See the [limits and
 checkpoint behavior](docs/scan-integrity-016.md#resource-budget-validation).
 
+Keep the index under `.fixmem/` (the default) or use `--db` outside the
+indexed tree. This also keeps SQLite's lock and journal files out of the
+inventory. Fixmem checks the database schema before changing journal mode.
+A failed scan or interrupted `--reset` keeps the last published rows and
+root stamp. An older report cannot be reused while a newer scan is pending.
+Interrupted scans with an older checkpoint format can restart traversal.
+Use a private index directory with no other writers.
+
 ### Local technology profiles
 
 Use a versioned JSON file to describe unconventional outputs. The example

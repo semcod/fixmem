@@ -26,7 +26,7 @@ class IntegrityTests(unittest.TestCase):
         child.mkdir()
         (child / "data").touch()
         first = index.build_index(self.root)
-        scandir = os.scandir
+        scandir = index._directory_entries
 
         def denied(path):
             if path == child:
@@ -34,7 +34,7 @@ class IntegrityTests(unittest.TestCase):
             return scandir(path)
 
         for reset in (False, True):
-            with patch("os.scandir", denied):
+            with patch.object(index, "_directory_entries", denied):
                 stopped = index.build_index(self.root, reset=reset)
                 self.assertEqual(stopped["stoppedReason"], "unreadable")
                 again = index.build_index(self.root, resume=True)
@@ -176,14 +176,14 @@ class IntegrityTests(unittest.TestCase):
 
         published = rows()
         data.write_text("after")
-        scandir = os.scandir
+        scandir = index._directory_entries
 
         def denied(path):
             if path == self.root / "child":
                 raise PermissionError("child unavailable")
             return scandir(path)
 
-        with patch("os.scandir", denied):
+        with patch.object(index, "_directory_entries", denied):
             stopped = index.build_index(self.root, reset=True)
         self.assertEqual(stopped["errors"], ["child unavailable"])
         self.assertEqual(rows(), published)

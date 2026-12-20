@@ -169,14 +169,14 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(report["created"], ["result"])
 
     def test_unreadable_snapshot_suppresses_unjustified_deletions(self):
-        scan = os.scandir
+        scan = index._directory_entries
 
         def denied(path):
             if path == self.folder and (self.root / "trigger").exists():
                 raise PermissionError("test denial")
             return scan(path)
 
-        with patch.object(events.sys, "platform", "unsupported"), patch.object(os, "scandir", denied):
+        with patch.object(events.sys, "platform", "unsupported"), patch.object(index, "_directory_entries", denied):
             report = observe.run_observe(self.root, [
                 sys.executable, "-c", "from pathlib import Path; Path('trigger').touch()"
             ])
