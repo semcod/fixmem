@@ -90,6 +90,22 @@ os.execvp(sys.argv[2], sys.argv[2:])
 """
 
 
+def _wait_worker(process, deadline, timeout):
+    """Reap this worker only. Concurrent children must not change its resource counts."""
+    while True:
+        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+        if pid:
+            process.returncode = os.waitstatus_to_exitcode(status)
+            return process.returncode, {
+                "scope": "isolation-worker", "cpuSeconds": usage.ru_utime + usage.ru_stime,
+                "inputBlocks": usage.ru_inblock, "outputBlocks": usage.ru_oublock,
+            }
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(min(left, 0.001))
+
+
 def _run(process, channel, timeout):
     tails = [b"", b""]
     truncated = [False, False]
@@ -97,6 +113,7 @@ def _run(process, channel, timeout):
     deadline = started + timeout
     channel.sendall(b"Y")
     expired = False
+    usage = None
     with selectors.DefaultSelector() as streams:
         streams.register(process.stdout, selectors.EVENT_READ, 0)
         streams.register(process.stderr, selectors.EVENT_READ, 1)
@@ -114,7 +131,7 @@ def _run(process, channel, timeout):
                     data = tails[i] + chunk
                     truncated[i] |= len(data) > OUTPUT_LIMIT
                     tails[i] = data[-OUTPUT_LIMIT:]
-            code = process.wait(timeout=max(0, deadline - time.monotonic()))
+            code, usage = _wait_worker(process, deadline, timeout)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
@@ -122,6 +139,7 @@ def _run(process, channel, timeout):
             code = 124
     return {
         "durationSeconds": round(time.monotonic() - started, 9),
+        "workerUsage": usage,
         "exitCode": code, "timedOut": expired,
         "error": f"command timed out after {timeout}s" if expired else None,
         "stdout": tails[0].decode(errors="replace"), "stderr": tails[1].decode(errors="replace"),

@@ -7,6 +7,7 @@ import json
 import os
 import stat
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from statistics import median
 from typing import Any, Iterable
@@ -210,10 +211,37 @@ def project_fingerprint(root: Path, relative: str, *, check_budget=None,
     return result
 
 
+def _usage(reports):
+    cpu, reads, writes, stamps = [], [], [], []
+    for report in reports:
+        stamp = report.get("verifiedAt")
+        if isinstance(stamp, str) and len(stamp) == 20:
+            try:
+                datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+                stamps.append(stamp)
+            except ValueError:
+                pass
+        usage = report.get("workerUsage")
+        if not isinstance(usage, dict) or usage.get("scope") != "isolation-worker":
+            continue
+        seconds = usage.get("cpuSeconds")
+        blocks = usage.get("inputBlocks"), usage.get("outputBlocks")
+        if (type(seconds) in (int, float) and 0 <= seconds < 2**53
+                and all(type(value) is int and 0 <= value < 2**63 for value in blocks)):
+            cpu.append(seconds)
+            reads.append(blocks[0])
+            writes.append(blocks[1])
+    return {"regenerationVerifiedAt": max(stamps, default=None),
+            "regenerationCpuSeconds": median(cpu) if cpu else None,
+            "regenerationIoBlocks": {"input": median(reads), "output": median(writes)} if cpu else None,
+            "regenerationResourceSamples": len(cpu)}
+
+
 def apply_timings(candidates: list[dict[str, Any]], reports: Iterable[dict[str, Any]],
                   warnings: list[str]) -> None:
     """Update costs only after live cleanup checks have admitted each candidate."""
     samples: dict[tuple[str, str], list[tuple[str, float, dict[str, Any]]]] = {}
+    unavailable = set()
     admitted = {(item["projectRoot"], item["path"]) for item in candidates}
     rejected = 0
     for number, report in enumerate(reports, 1):
@@ -224,14 +252,20 @@ def apply_timings(candidates: list[dict[str, Any]], reports: Iterable[dict[str, 
             rejected += 1
             continue
         root, path, digest, elapsed = measurement
-        if (root, path) not in admitted or not inputs.current(Path(root), report):
+        if (root, path) not in admitted:
             rejected += 1
             continue
-        samples.setdefault((root, path), []).append((digest, elapsed, inputs.plan_guard(report)))
+        if not inputs.current(Path(root), report):
+            rejected += 1
+            unavailable.add((root, path))
+            continue
+        samples.setdefault((root, path), []).append((digest, elapsed, report))
     for item in candidates:
+        location = item["projectRoot"], item["path"]
         item.update(regenerationCostSource="heuristic", regenerationNetwork="unverified",
-                    regenerationDownloadBytes=None)
-        timings = samples.pop((item["projectRoot"], item["path"]), [])
+                    regenerationDownloadBytes=None, regenerationCostRangeSeconds=None,
+                    regenerationSourceAvailable=False if location in unavailable else None, **_usage(()))
+        timings = samples.pop(location, [])
         if not timings:
             continue
         try:
@@ -241,8 +275,11 @@ def apply_timings(candidates: list[dict[str, Any]], reports: Iterable[dict[str, 
             continue
         verified = []
         guards = []
-        for digest, seconds, guard in timings:
+        matches = []
+        for digest, seconds, report in timings:
             if digest == current:
+                guard = inputs.plan_guard(report)
+                matches.append(report)
                 verified.append(seconds)
                 if guard not in guards:
                     guards.append(guard)
@@ -251,6 +288,8 @@ def apply_timings(candidates: list[dict[str, Any]], reports: Iterable[dict[str, 
             guards.sort(key=lambda guard: (guard["identitySha256"], guard["program"]))
             item.update(regenerationCostSource="measured", regenerationSamples=len(verified),
                         regenerationCostSeconds=median(verified),
+                        regenerationCostRangeSeconds={"min": min(verified), "max": max(verified)},
+                        regenerationSourceAvailable=True, **_usage(matches),
                         regenerationEvidence={"contentSha256": current, "requirements": guards},
                         regenerationNetwork="isolated", regenerationDownloadBytes=0, regenerationInputsMatched=True,
                         regenerationReason="Median offline command time for matching inputs and reproduced content")

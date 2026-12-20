@@ -161,6 +161,14 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "offline regeneration required"):
             self.apply(conventional)
 
+    def test_missing_observed_dependency_blocks_the_output_even_in_a_mixed_plan(self):
+        sample = self.measured()
+        (self.root / "input.txt").unlink()
+        plan = self.plan(repro_reports=[sample])
+        self.assertEqual([row["path"] for row in plan["selected"]], ["__pycache__"])
+        self.assertEqual(plan["excludedUnavailableSources"], [str(self.root / ".pytest_cache")])
+        self.assertIsNone(plan["selected"][0]["regenerationSourceAvailable"])
+
     def test_cli_preview_then_exact_apply_never_reoptimizes(self):
         self.project()
         report = self.invoke("optimize", self.root, "--target-free", "1")

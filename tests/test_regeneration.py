@@ -69,6 +69,33 @@ class RegenerationTests(unittest.TestCase):
         self.assertNotIn("command", plan["selected"][0])
         self.assertEqual((self.project / ".pytest_cache/state").read_text(), "data")
 
+    def test_time_cpu_io_and_uncertainty_are_bound_to_matching_reports(self):
+        sample = self.verify()
+        self.assertRegex(sample["verifiedAt"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        usage = sample["workerUsage"]
+        self.assertGreater(usage["cpuSeconds"], 0)
+        self.assertGreaterEqual(usage["inputBlocks"], 0)
+        self.assertGreaterEqual(usage["outputBlocks"], 0)
+        plan = self.plan(*(dict(sample, durationSeconds=t) for t in (0.25, 0.125, 0.75)))
+        measured = plan["selected"][0]
+        self.assertEqual(measured["regenerationVerifiedAt"], sample["verifiedAt"])
+        self.assertEqual(measured["regenerationCpuSeconds"], usage["cpuSeconds"])
+        self.assertEqual(measured["regenerationIoBlocks"],
+                         {"input": usage["inputBlocks"], "output": usage["outputBlocks"]})
+        self.assertEqual(measured["regenerationCostRangeSeconds"], {"min": 0.125, "max": 0.75})
+        self.assertTrue(measured["regenerationSourceAvailable"])
+        self.assertEqual(plan["selectionMethod"], "minimum-cost")
+        self.assertFalse(plan["automaticCleanup"])
+
+    def test_invalid_optional_resource_metadata_is_ignored(self):
+        report = self.verify()
+        report["verifiedAt"] = "invalid"
+        report["workerUsage"] = {"cpuSeconds": float("inf"), "inputBlocks": -1, "outputBlocks": False}
+        timing = self.plan(report)["selected"][0]
+        self.assertIsNone(timing["regenerationCpuSeconds"])
+        self.assertIsNone(timing["regenerationIoBlocks"])
+        self.assertIsNone(timing["regenerationVerifiedAt"])
+
     def test_median_and_subsecond_order(self):
         report = self.verify()
         plan = self.plan(*(dict(report, durationSeconds=t) for t in (0.25, 50.0, 0.125)))

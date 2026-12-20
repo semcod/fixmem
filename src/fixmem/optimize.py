@@ -133,66 +133,77 @@ def _candidates(root: Path, *, max_depth: int, include_manual: bool, allow_hidde
     return sorted(candidates.values(), key=lambda row: (row["projectRoot"], row["path"])), warnings
 
 
-def _greedy(usable: list[dict[str, Any]], needed_bytes: int) -> tuple[list[dict[str, Any]], bool]:
+def _greedy(usable: list[dict[str, Any]], needed_bytes: int) -> list[dict[str, Any]]:
     selected = []
     reclaimed = 0
     for item in sorted(usable, key=lambda row: (
-            row["regenerationCostSeconds"] / max(1, row["reclaimBytes"]),
+            row["regenerationCostSeconds"] / row["reclaimBytes"],
             -row["reclaimBytes"], row["absolutePath"])):
         selected.append(item)
         reclaimed += int(item["reclaimBytes"])
         if reclaimed >= needed_bytes:
             break
-    return selected, reclaimed >= needed_bytes
+    # Avoid paying to regenerate an unnecessary item after crossing the target.
+    kept = []
+    for item in sorted(selected, key=lambda row: -row["regenerationCostSeconds"]):
+        if reclaimed - item["reclaimBytes"] >= needed_bytes:
+            reclaimed -= item["reclaimBytes"]
+        else:
+            kept.append(item)
+    return kept
 
 
 def select_candidates(candidates: Iterable[dict[str, Any]], needed_bytes: int,
                       strategy: str = "min-regeneration-cost") -> tuple[list[dict[str, Any]], bool]:
+    selected, achievable, _ = _choose(candidates, needed_bytes, strategy)
+    return selected, achievable
+
+
+def _choose(candidates, needed_bytes, strategy):
     usable = [item for item in candidates if int(item.get("reclaimBytes", 0)) > 0]
     if needed_bytes <= 0:
-        return [], True
+        return [], True, "already-free"
     if strategy not in {"min-regeneration-cost", "largest-first"}:
         raise ValueError(f"unknown optimize strategy: {strategy}")
     total = sum(int(item["reclaimBytes"]) for item in usable)
     if total < needed_bytes:
-        return sorted(usable, key=lambda item: (-int(item["reclaimBytes"]), item["absolutePath"])), False
+        selected = sorted(usable, key=lambda item: (-int(item["reclaimBytes"]), item["absolutePath"]))
+        return selected, False, "insufficient-space"
     if strategy == "largest-first":
-        selected: list[dict[str, Any]] = []
+        selected = []
         reclaimed = 0
         for item in sorted(usable, key=lambda row: (-int(row["reclaimBytes"]), row["absolutePath"])):
             selected.append(item)
             reclaimed += int(item["reclaimBytes"])
             if reclaimed >= needed_bytes:
                 break
-        return selected, True
-    # Preserve fractional command durations. Integer seconds remain exact.
-    scale = 1_000_000 if any(isinstance(item["regenerationCostSeconds"], float)
-                            for item in usable) else 1
-    total_cost = sum(item["regenerationCostSeconds"] for item in usable)
-    if len(usable) > 200 or total_cost > 50_000:
-        return _greedy(usable, needed_bytes)
-    best: dict[int, tuple[int, tuple[int, ...]]] = {0: (0, ())}
+        return selected, True, "largest-first"
+
+    # A cheaper combination covering at least as many bytes dominates a more
+    # expensive one. Store selections as bitsets instead of copying path tuples.
+    best = {0: (0, 0)}
+    transitions = 0
     for index, item in enumerate(usable):
-        cost = max(1, round(item["regenerationCostSeconds"] * scale))
+        transitions += len(best)
+        if index >= 4096 or len(best) > 8192 or transitions > 1_000_000:
+            return _greedy(usable, needed_bytes), True, "bounded-greedy"
+        cost = max(1, round(item["regenerationCostSeconds"] * 1_000_000_000))
         reclaim = int(item["reclaimBytes"])
         for old_cost, (old_bytes, selection) in list(best.items()):
+            if old_bytes >= needed_bytes:
+                continue
             new_cost = old_cost + cost
             new_bytes = old_bytes + reclaim
             if new_cost not in best or new_bytes > best[new_cost][0]:
-                best[new_cost] = (new_bytes, selection + (index,))
-        if scale > 1:
-            # Drop dominated combinations before the next iteration.
-            maximum = -1
-            for key in sorted(best):
-                if best[key][0] <= maximum:
-                    del best[key]
-                else:
-                    maximum = best[key][0]
-            if len(best) > 50_000:
-                return _greedy(usable, needed_bytes)
-    feasible = [(cost, data[0], data[1]) for cost, data in best.items() if data[0] >= needed_bytes]
-    cost, _, selection = min(feasible, key=lambda row: (row[0], row[1], len(row[2])))
-    return [usable[index] for index in selection], True
+                best[new_cost] = new_bytes, selection | (1 << index)
+        maximum = -1
+        for key in sorted(best):
+            if maximum >= needed_bytes or best[key][0] <= maximum:
+                del best[key]
+            else:
+                maximum = best[key][0]
+    mask = best[max(best)][1]
+    return [row for i, row in enumerate(usable) if (mask >> i) & 1], True, "minimum-cost"
 
 
 def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regeneration-cost",
@@ -237,11 +248,15 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
         if item["regenerationCostSource"] == "measured":
             required.update(regeneration.required_paths(item))
     retained = []
+    unavailable = []
     unverified = 0
     available = []
     for item in candidates:
         if required and Path(item["absolutePath"]) in required:
             retained.append(item["absolutePath"])
+        elif item.get("regenerationSourceAvailable") is False:
+            unavailable.append(item["absolutePath"])
+            unverified += int(require_offline_repro)
         elif require_offline_repro and item["regenerationCostSource"] != "measured":
             unverified += 1
         else:
@@ -250,7 +265,11 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
         warnings.append(f"Retained {len(retained)} candidate(s) needed by verified regeneration")
     if unverified:
         warnings.append(f"Excluded {unverified} candidate(s) without verified offline regeneration")
-    selected, achievable = select_candidates(available, needed, strategy=strategy)
+    if unavailable:
+        warnings.append(f"Excluded {len(unavailable)} candidate(s) with missing or changed reproduction inputs")
+    selected, achievable, method = _choose(available, needed, strategy)
+    if method == "bounded-greedy":
+        warnings.append("Bounded greedy selection may exceed the minimum regeneration cost")
     selected_bytes = sum(int(item["reclaimBytes"]) for item in selected)
     selected_cost = sum(item["regenerationCostSeconds"] for item in selected)
     resulting_free = current_free + selected_bytes
@@ -259,6 +278,7 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
         **scope(root, max_depth, include_manual, allow_hidden_processes, image_roots),
         "complete": not errors,
         "strategy": strategy,
+        "selectionMethod": method, "automaticCleanup": False,
         "targetFilesystem": {"device": target_device, "mountId": target_mount},
         "otherFilesystems": list(excluded.values()),
         "targetFreeBytes": int(target_free_bytes),
@@ -270,6 +290,7 @@ def optimize(root: Path, *, target_free_bytes: int, strategy: str = "min-regener
         "measuredCandidates": sum(item["regenerationCostSource"] == "measured" for item in candidates),
         "requireOfflineRepro": require_offline_repro,
         "excludedUnverified": unverified,
+        "excludedUnavailableSources": unavailable,
         "retainedRegenerationInputs": retained,
         "estimatedRegenerationSeconds": selected_cost,
         "estimatedRegenerationMinutes": round(selected_cost / 60.0, 1),

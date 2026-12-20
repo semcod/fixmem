@@ -416,6 +416,14 @@ and counts it in `excludedUnverified`. A successful isolated rebuild used
 zero network download bytes in that run. Heuristic rows report unknown
 download cost as `null`. The planner never probes the network.
 
+Single-output measurements report the median elapsed time, sample range,
+latest available verification date and median CPU seconds and block I/O
+counters for the isolation worker. These counters include launcher work.
+They do not measure bytes downloaded or writes to a memory-backed filesystem.
+Missing measurements remain null. A matching report whose required sources
+have disappeared or changed excludes the affected path even outside strict
+mode, unless a current verified sample supersedes it.
+
 Paths containing measured inputs, scripts or manifests stay out of the
 selection and appear in `retainedRegenerationInputs`. Measured rows bind
 the current tool, input file names and digests, and the reproduced output.
@@ -423,7 +431,10 @@ The plan omits command arguments and captured output. Plan review checks
 these dependencies again without executing the producer. Regenerate older
 measured plans without these checks before applying them.
 
-The default strategy is min-regeneration-cost. Use largest-first to prioritize
+The default strategy is min-regeneration-cost. `selectionMethod` reports
+whether the selection minimized the supplied costs at nanosecond precision
+or used a bounded greedy fallback. The latter warns that a cheaper combination
+may exist. All plans require operator review. Use largest-first to prioritize
 space. --include-manual includes reviewed manual entries. --image-root and
 --allow-unverified-open-files have the same meaning as in clean. The command
 exits nonzero when the free-space target is unreachable.

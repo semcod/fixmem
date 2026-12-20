@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import secrets
 import stat
+import time
 from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
@@ -224,6 +225,7 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
               and stable and unchanged and export["status"] != "incomplete")
     return {
         "schema": "fixmem.reproduce/v1", **result, "passed": passed,
+        "verifiedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if passed else None,
         "isolation": "bubblewrap", "executable": executable,
         "inputs": evidence, "inputsUnchanged": stable, "originalsUnchanged": unchanged,
         "contentVerified": passed, "contentSha256": originals[0] if passed and len(checked) == 1 else None,
