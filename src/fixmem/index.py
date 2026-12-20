@@ -250,7 +250,7 @@ def scan_with_budget(root: Path, budget: ScanBudget, *, db_path: Path | None = N
         raise ValueError("index root and database paths must be UTF-8") from error
     if database.is_relative_to(root) and not database.is_relative_to(root / ".fixmem"):
         raise ValueError("use an index database under .fixmem or outside the indexed tree")
-    if database.name in {".cache", ".gitignore", ".fixmem", "cleanup.lock"}:
+    if database.name in {".cache", ".cache.json", ".gitignore", ".fixmem", "cleanup.lock"}:
         raise ValueError("reserved index database path")
     started = time.time()
     policy = profiles.inventory_policy()

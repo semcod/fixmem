@@ -45,6 +45,7 @@ class CleanupReceipt:
             "planId": plan["planId"],
             "approvalId": approval_id,
             "declarationSha256": plan["declarationSha256"],
+            "declarationFile": plan["declarationFile"],
             "policy": plan["policy"],
             "dry_run": False,
             "status": "started",

@@ -25,7 +25,7 @@ from .removal import CheckedTree, stamp
 PROTECTED_PARTS = {
     ".git", ".hg", ".svn", ".worktrees", ".subactor", ".ssh", ".gnupg",
     "localhistory", "backup", "backups", "snapshots",
-    ".cache", ".fixmem", ".planfile", ".koru", ".env", ".netrc", ".aws",
+    ".cache", ".cache.json", ".fixmem", ".planfile", ".koru", ".env", ".netrc", ".aws",
     ".npmrc", ".pypirc", "credentials", ".azure", ".kube", ".password-store", ".docker",
 }
 DATABASE_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".mdb", ".ibd"}
@@ -41,7 +41,7 @@ def is_protected_path(relative: str) -> bool:
 
 
 def protected_name(name: str) -> bool:
-    name = name.casefold()
+    name = name.casefold().rstrip(". ")
     return name in PROTECTED_PARTS or name.startswith(".env.")
 
 
@@ -214,7 +214,8 @@ def _is_database(path: str, *, dir_fd: int | None = None) -> bool:
 
 
 def content_problem(path: Path, *, allow_databases: bool = False,
-                    manifest: CheckedTree | None = None) -> str | None:
+                    manifest: CheckedTree | None = None,
+                    protected_inodes: frozenset[tuple[int, int]] = frozenset()) -> str | None:
     """Check the actual nodes and optionally record exactly what was examined."""
     use_fds = fileio.PINNED_READS
 
@@ -232,6 +233,8 @@ def content_problem(path: Path, *, allow_databases: bool = False,
                 if protected_name(name):
                     return "protected-path"
                 info = fileio.entry_metadata(entry)
+                if (info.st_dev, info.st_ino) in protected_inodes:
+                    return "protected-path"
                 if info.st_dev != expected.st_dev:
                     return "foreign-mount"
                 if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -258,6 +261,8 @@ def content_problem(path: Path, *, allow_databases: bool = False,
 
     try:
         info = path.lstat()
+        if (info.st_dev, info.st_ino) in protected_inodes:
+            return "protected-path"
         if info.st_dev != path.parent.lstat().st_dev:
             return "foreign-mount"
         if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -609,7 +614,18 @@ def check_candidate(path: Path, relative: str, entry: dict[str, Any], *, git: Gi
         return "git-tracked"
     if _open_in_tree(path, opened):
         return "open-by-process"
-    reason = content_problem(path, allow_databases=is_tool_cache(path, entry["disposition"]), manifest=manifest)
+    root = path.parents[len(Path(relative).parts) - 1]
+    protected_inodes = set()
+    for name in (".cache", ".cache.json"):
+        try:
+            info = (root / name).lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return "unreadable-content"
+        protected_inodes.add((info.st_dev, info.st_ino))
+    reason = content_problem(path, allow_databases=is_tool_cache(path, entry["disposition"]),
+                             manifest=manifest, protected_inodes=frozenset(protected_inodes))
     if reason is None and entry["disposition"] == "temporary" and entry["cleanup"] == "after-success":
         reason = run_result(path)
     return reason

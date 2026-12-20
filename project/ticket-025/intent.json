@@ -1,0 +1,82 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-025",
+  "summary": "Support published alternate cache declaration location",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-025/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/fixmem/**",
+    "tests/**"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "0f9b5b411ef7d17aee1ba14e4a4a3e85f3665ba1",
+    "targetBranch": "main",
+    "complexity": "L",
+    "estimatedMinutes": 45,
+    "outcome": "Support the published cache 0.2.0 alternate declaration beside a real storage directory and fail closed for competing locations. Bind cleanup and reconcile approval to the selected location.",
+    "nonGoals": [
+      "Automatically migrate or remove a storage directory",
+      "Change the v1 payload or introduce new CLI commands"
+    ],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Centralize location resolution in cachefile, use it across project discovery, validation, writes, analysis and cleanup; retain read-only defaults.",
+      "components": [
+        {
+          "name": "cache-lifecycle",
+          "paths": [
+            "src/fixmem/**"
+          ]
+        },
+        {
+          "name": "regression-tests",
+          "paths": [
+            "tests/**"
+          ]
+        }
+      ],
+      "interfaceChanges": [
+        "Resolve .cache.json when .cache is a real directory; report selected declaration file in plans",
+        "Explicit cache init can create an alternate declaration"
+      ],
+      "dataChanges": [],
+      "responsibilityChanges": false,
+      "rollback": "Protected revert; preserve both existing declaration locations and storage data.",
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      }
+    },
+    "budgets": {
+      "maxAffectedComponents": 2,
+      "maxImplementationFiles": 15,
+      "maxPublicInterfaceChanges": 2,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest -q"
+        ],
+        "evidence": "Regression tests for alternate declaration, ambiguity, hardlink aliases and existing cleanup behavior."
+      }
+    ]
+  }
+}

@@ -72,7 +72,7 @@ class Inventory:
         from . import profiles, storage
 
         self.check_budget()
-        names = {".cache", ".gitignore", *storage.PROJECT_MARKERS} - {".git"}
+        names = {".cache", ".cache.json", ".gitignore", *storage.PROJECT_MARKERS} - {".git"}
         names.update(marker for _, _, markers, *_ in profiles.TECHNOLOGIES for marker in markers)
         paths = {(project / name).relative_to(self.root).as_posix(): name for name in sorted(names)}
         placeholders = ",".join("?" for _ in paths)

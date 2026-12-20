@@ -237,12 +237,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
         written = [audit.write_cache_suggestions(Path(item["root"]), include_review=args.include_review,
                                                   nested_roots=boundaries,
                                                   include_hidden=args.include_hidden,
-                                                  expected_sha256=item["cacheFile"]["sha256"])
+                                                  expected_sha256=item["cacheFile"]["sha256"],
+                                                  expected_file=item["cacheFile"]["path"])
                    for item in report["projects"]]
     else:
         written = [audit.write_cache_suggestions(root, project=args.project, include_review=args.include_review,
                                                   include_hidden=args.include_hidden,
-                                                  expected_sha256=report["cacheFile"]["sha256"])]
+                                                  expected_sha256=report["cacheFile"]["sha256"],
+                                                  expected_file=report["cacheFile"]["path"])]
     report = {"audit": report, "written": written, "read_only": False}
     _emit(report, as_json=args.json)
     return 0 if report.get("complete", True) else 1
@@ -260,8 +262,9 @@ def cmd_cache_init(args: argparse.Namespace) -> int:
                 "pattern": value, "kind": "any", "disposition": "temporary",
                 "cleanup": "manual", "reason": "Explicitly declared temporary location",
             })
-    document = cachefile.write_cache(root, entries, project=args.project, merge=args.merge, force=args.force)
-    _emit({"schema": cachefile.SCHEMA, "file": str(root / ".cache"),
+    document = cachefile.write_cache(root, entries, project=args.project, merge=args.merge, force=args.force,
+                                     allow_alternate_create=True)
+    _emit({"schema": cachefile.SCHEMA, "file": str(cachefile.declaration_path(root)),
            "entries": len(document["entries"]), "profile": args.profile}, as_json=args.json)
     return 0
 
@@ -276,7 +279,7 @@ def cmd_cache_add(args: argparse.Namespace) -> int:
         "reason": args.reason,
     }
     document = cachefile.add_entry(root, entry, project=args.project)
-    _emit({"schema": cachefile.SCHEMA, "file": str(root / ".cache"),
+    _emit({"schema": cachefile.SCHEMA, "file": str(cachefile.declaration_path(root)),
            "entries": len(document["entries"])}, as_json=args.json)
     return 0
 
@@ -287,7 +290,7 @@ def cmd_cache_validate(args: argparse.Namespace) -> int:
     except (OSError, ValueError):
         _emit(cachefile.validate_path(Path(args.path).absolute()), as_json=args.json)
         return 1
-    if args.recursive and root.name != ".cache" and root.is_dir() and not _is_project_root(root):
+    if args.recursive and root.name not in cachefile.DECLARATION_NAMES and root.is_dir() and not _is_project_root(root):
         projects = storage.discover_projects(root, max_depth=args.depth, require_cache=True)
         results = []
         for project in projects:
@@ -299,7 +302,7 @@ def cmd_cache_validate(args: argparse.Namespace) -> int:
                     result = {**result, "passed": False, "findings": result.get("findings", []) + [
                         {"code": "CACHE-SEMANTIC-001", "severity": "error",
                          "message": f"dangerous rule {item['pattern']}: {item['reason']}",
-                         "path": str(project / ".cache")}
+                         "path": str(cachefile.declaration_path(project))}
                         for item in risky
                     ]}
             results.append(result)
@@ -310,14 +313,14 @@ def cmd_cache_validate(args: argparse.Namespace) -> int:
         return 0 if payload["passed"] else 1
     result = cachefile.validate_path(root)
     if args.semantic and result["passed"]:
-        project = root if root.is_dir() else root.parent
+        project = root if root.is_dir() and root.name not in cachefile.DECLARATION_NAMES else root.parent
         apply_audit = audit.audit_project(project)
         risky = apply_audit.get("dangerousRules", [])
         if risky:
             result = {**result, "passed": False, "findings": result.get("findings", []) + [
                 {"code": "CACHE-SEMANTIC-001", "severity": "error",
                  "message": f"dangerous rule {item['pattern']}: {item['reason']}",
-                 "path": str((project / ".cache"))}
+                 "path": str(cachefile.declaration_path(project))}
                 for item in risky
             ]}
     _emit(result, as_json=args.json)
@@ -357,7 +360,7 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
         reports.append(entry)
     plan_id = storage._plan_hash({
         "root": str(root), "includeReview": args.include_review, "includeHidden": args.include_hidden,
-        "projects": [{key: entry[key] for key in ("root", "baseSha256", "diff")} for entry in reports],
+        "projects": [{key: entry[key] for key in ("root", "baseSha256", "baseFile", "diff")} for entry in reports],
     })
     if args.expect_plan is not None and args.expect_plan != plan_id:
         return _failure(args, "reconcile plan changed after preview")
@@ -367,7 +370,8 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
                 entry["written"] = audit.write_cache_suggestions(
                     project, include_review=args.include_review, nested_roots=boundaries,
                     include_hidden=args.include_hidden,
-                    expected_sha256=entry["baseSha256"], expected_diff=entry["diff"])
+                    expected_sha256=entry["baseSha256"], expected_diff=entry["diff"],
+                    expected_file=entry["baseFile"])
                 changed += 1
     payload = {
         "schema": "fixmem.cache-reconcile/v1",
@@ -702,11 +706,12 @@ def _discover_report(root, args, inventory):
                                          include_nested=args.include_nested, inventory=inventory)
     rows = []
     for project in projects:
-        path = project / ".cache"
-        kind = cachefile.declaration_kind(path)
-        row = {"root": str(project), "hasCache": kind in {"file", "link"}}
-        if kind == "directory":
-            row.update(directoryConflict=True, findings=[cachefile.DeclarationDirectory(path).finding()])
+        row = {"root": str(project), "hasCache": storage._has_cache(project)}
+        try:
+            row["file"] = str(cachefile.declaration_path(project))
+        except cachefile.DeclarationDirectory as error:
+            row.update(directoryConflict=error.code == cachefile.DeclarationDirectory.code,
+                       findings=[error.finding()])
         rows.append(row)
     return {
         "schema": "fixmem.discovery/v1",

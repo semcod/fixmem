@@ -85,7 +85,8 @@ def has_project_marker(path: Path) -> bool:
 
 
 def _has_cache(path: Path) -> bool:
-    return cachefile.declaration_kind(path / ".cache") not in (None, "directory")
+    return (cachefile.declaration_kind(path / ".cache") not in (None, "directory")
+            or cachefile.declaration_kind(path / ".cache.json") is not None)
 
 
 def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = True,
@@ -108,8 +109,8 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
     def walk(current: Path, depth: int) -> list[Path]:
         found: list[Path] = []
         kind = cachefile.declaration_kind(current / ".cache")
-        conflict = kind == "directory"
-        has_cache = kind is not None and not conflict
+        has_cache = _has_cache(current)
+        conflict = kind == "directory" and not has_cache
         is_git = safety.has_git_repository_marker(current)
         if has_cache or (conflict and is_git):
             found.append(current)
@@ -407,6 +408,7 @@ def _finish_plans(plans, inventory):
         plan["planId"] = _plan_hash({
             "root": plan["root"], "policy": plan["policy"], "candidates": rows,
             "declarationSha256": plan["declarationSha256"], "projectIdentity": plan["projectIdentity"],
+            "declarationFile": plan["declarationFile"],
         })
     return totals
 
@@ -445,7 +447,7 @@ class CandidateChecks:
             return "symlink", None
         if not cachefile.kinds_match(path, entries):
             return "kind-mismatch", None
-        if any(os.path.lexists(self.root / parent / ".cache") for parent in Path(relative).parents if parent.parts):
+        if any(cachefile.declaration_present(self.root / parent) for parent in Path(relative).parents if parent.parts):
             return "nested-declaration", None
         boundary = _mount_problem(self.root, path, self.mount_table, self.mount_points)
         if boundary:
@@ -483,7 +485,10 @@ def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
         if not item.is_dir():
             raise ValueError(f"image root is not a directory: {item}")
     try:
+        declaration_file = cachefile.declaration_path(root).name
         document, declaration = cachefile.load_snapshot(root)
+        if cachefile.declaration_path(root).name != declaration_file:
+            raise ValueError("declaration location changed during planning")
         if any(patterns.unrestricted(entry["pattern"]) for entry in document["entries"]):
             raise ValueError("unsafe root wildcard in declaration")
         matches: dict[str, list[dict[str, Any]]] = {}
@@ -551,6 +556,7 @@ def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
         "passed": True,
         "applySupported": _HAS_DIR_FD,
         "declarationSha256": declaration,
+        "declarationFile": declaration_file,
         "projectIdentity": [project.st_dev, project.st_ino],
         "policy": {"includeManual": include_manual, "allowUnverifiedOpenFiles": allow_hidden_processes,
                    "imageRoots": sorted(set(map(str, extra)))},
@@ -866,7 +872,15 @@ def _declaration_stamp(root: Path, identity: list[int]) -> bytes:
         info = os.fstat(project)
         if [info.st_dev, info.st_ino] != identity:
             raise ValueError("project changed after approval")
-        return stamp(os.stat(".cache", dir_fd=project, follow_symlinks=False))
+        observations = []
+        for name in cachefile.DECLARATION_NAMES:
+            try:
+                node = os.stat(name, dir_fd=project, follow_symlinks=False)
+            except FileNotFoundError:
+                observations.append(b"missing")
+                continue
+            observations.append(stamp(node))
+        return b"|".join(observations)
 
 
 SelectionCheck = Callable[[Path, str, set[Path]], None]
@@ -879,7 +893,8 @@ def _recheck_targets(plan: dict[str, Any], processes: safety.ProcessSnapshot, gi
     identity = plan["projectIdentity"]
     revision = _declaration_stamp(root, identity)
     if not plan["candidates"]:
-        if (cachefile.load_snapshot(root)[1] != plan["declarationSha256"]
+        if (cachefile.declaration_path(root).name != plan["declarationFile"]
+                or cachefile.load_snapshot(root)[1] != plan["declarationSha256"]
                 or _declaration_stamp(root, identity) != revision):
             raise ValueError("declaration changed after preflight")
         return revision, None
@@ -892,6 +907,7 @@ def _recheck_targets(plan: dict[str, Any], processes: safety.ProcessSnapshot, gi
     if not live["passed"]:
         raise ValueError(live["error"])
     if (live["declarationSha256"] != plan["declarationSha256"] or live["projectIdentity"] != identity
+            or live["declarationFile"] != plan["declarationFile"]
             or live["policy"] != policy or _declaration_stamp(root, identity) != revision):
         raise ValueError("declaration or policy changed after preflight")
     available = {item["path"]: item for item in live["candidates"]}

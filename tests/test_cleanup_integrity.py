@@ -75,7 +75,7 @@ class CleanupIntegrityTests(unittest.TestCase):
         plan = storage.cleanup_plan(self.root)
         calls = []
 
-        def problem(path, *, allow_databases=False, manifest=None):
+        def problem(path, *, allow_databases=False, manifest=None, protected_inodes=frozenset()):
             calls.append(path)
             return "database-file" if approval.called else None
 

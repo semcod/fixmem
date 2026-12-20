@@ -28,7 +28,7 @@ def _safe_relative(value: str) -> PurePosixPath:
     if any(c in value for c in "\\\x00\r\n:"):
         raise ValueError(f"unsafe sandbox path: {value}")
     path = PurePosixPath(value)
-    if not path.parts or path.is_absolute() or ".." in path.parts or path.as_posix() == ".cache":
+    if not path.parts or path.is_absolute() or ".." in path.parts or path.as_posix() in {".cache", ".cache.json"}:
         raise ValueError(f"unsafe sandbox path: {value}")
     if any(_excluded(part) for part in path.parts):
         raise ValueError(f"excluded sandbox path: {value}")

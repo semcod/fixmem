@@ -108,9 +108,48 @@ class WorkspaceConflictTests(unittest.TestCase):
 
     def test_isolated_directory_and_container_are_distinct(self):
         self.assertFalse(self.invoke("cache", "validate", self.problem, "--recursive", status=1)["passed"])
-        self.assertFalse(self.invoke("cache", "init", self.problem, "--force", status=1)["passed"])
         (self.root / ".cache").mkdir()
         self.assertEqual(storage.discover_projects(self.root), [self.healthy, self.problem])
+        self.assert_preserved()
+
+    def test_explicit_init_creates_alternate_and_preserves_storage(self):
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["cache", "init", str(self.problem), "--json"]), 0)
+        alternate = self.problem / ".cache.json"
+        self.assertEqual(json.loads(output.getvalue())["file"], str(alternate))
+        self.assertEqual(cachefile.validate_path(self.problem)["file"], str(alternate))
+        self.assertTrue(cachefile.validate_path(alternate)["passed"])
+        self.assertTrue(audit.audit_project(self.problem)["cacheFile"]["valid"])
+        self.assertEqual(storage.discover_projects(self.root), [self.healthy, self.problem])
+        plan = storage.cleanup_plan(self.problem)
+        self.assertTrue(plan["passed"])
+        self.assertEqual(plan["declarationFile"], ".cache.json")
+        self.assertEqual([row["path"] for row in plan["candidates"]], [".pytest_cache"])
+        cachefile.add_entry(self.problem, rule("runtime"))
+        self.assertTrue(any(row["pattern"] == "runtime" for row in cachefile.load_cache(self.problem)["entries"]))
+        self.assert_preserved()
+
+    def test_alternate_hardlink_alias_is_protected(self):
+        cachefile.write_cache(self.problem, [rule(".pytest_cache")], allow_alternate_create=True)
+        alternate = self.problem / ".cache.json"
+        os.link(alternate, self.problem / ".pytest_cache/alias")
+        plan = storage.cleanup_plan(self.problem, include_manual=True)
+        self.assertFalse(plan["candidates"])
+        self.assertEqual(plan["skipped"][0]["reason"], "protected-path")
+        self.assertTrue(alternate.exists())
+        for pattern in (".cache.json", ".cache.json/*"):
+            self.assertTrue(cachefile.validate_document({"schema": cachefile.SCHEMA, "entries": [rule(pattern)]}))
+
+    def test_ambiguous_alternate_never_overwritten(self):
+        alternate = self.healthy / ".cache.json"
+        alternate.write_bytes(self.contents)
+        result = cachefile.validate_path(self.healthy)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["findings"][0]["code"], "CACHE-LOCATION-002")
+        with self.assertRaises(cachefile.DeclarationConflict):
+            cachefile.write_cache(self.healthy, [], force=True, allow_alternate_create=True)
+        self.assertFalse(storage.cleanup_plan(self.healthy)["passed"])
+        self.assertEqual(alternate.read_bytes(), self.contents)
         self.assert_preserved()
 
     @unittest.skipUnless(fileio.PINNED_READS, "requires a persistent inventory")

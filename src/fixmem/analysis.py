@@ -23,7 +23,7 @@ from .inventory import Inventory
 
 ANALYSIS_SKIP = {
     ".git", ".hg", ".svn", ".fixmem", ".worktrees", ".subactor", "node_modules",
-    ".ssh", ".gnupg", ".aws", ".cache", ".planfile", ".koru",
+    ".ssh", ".gnupg", ".aws", ".cache", ".cache.json", ".planfile", ".koru",
     ".venv", "venv", "env", "__pycache__", ".pytest_cache", ".mypy_cache",
     ".ruff_cache", ".tox", ".nox", ".next", ".nuxt", ".turbo", "build", "dist", "target",
 }
@@ -55,7 +55,7 @@ def _safe_pattern(value: str, fallback: str) -> str:
     while normalized.startswith("./"):
         normalized = normalized[2:]
     if (not normalized or normalized.startswith("/") or "\\" in normalized or ".." in normalized.split("/")
-            or normalized in {".cache"}):
+            or normalized in {".cache", ".cache.json"}):
         return fallback
     return normalized
 
