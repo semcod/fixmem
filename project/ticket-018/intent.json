@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-018",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Observe/index time and memory budgets, stop reasons, and cold/warm benchmark command",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}

@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- `fixmem index` and `fixmem observe` accept `--max-seconds`/`--max-memory-mb` budgets and report `stoppedReason`; `fixmem bench PATH --json` measures cold/warm index scans and cleans up its temporary DB
+- Read-only `fixmem analyze PATH --json` statically finds write operations referencing known cache paths with file/line evidence
 - `fixmem index` supports `--max-seconds` budgets, persisted checkpoints and `--resume` without pruning previous rows until a complete scan
 - `fixmem index PATH --json` maintains an incremental SQLite inventory index at `.fixmem/index.sqlite3` with reuse, changed/added/removed counters and truncation-safe updates
 - `fixmem observe PATH -- COMMAND...` records created/modified/deleted paths from a command and classifies newly created cache candidates without deleting anything

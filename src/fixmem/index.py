@@ -121,7 +121,8 @@ def _scan_directory(connection: sqlite3.Connection, root: Path, relative: str,
 
 def build_index(root: Path, *, db_path: Path | None = None, max_files: int = DEFAULT_MAX_FILES,
                 reset: bool = False, resume: bool = False,
-                max_seconds: float | None = None) -> dict[str, Any]:
+                max_seconds: float | None = None,
+                max_memory_mb: float | None = None) -> dict[str, Any]:
     root = Path(root).resolve()
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
@@ -161,6 +162,9 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int = DEF
             if deadline is not None and time.monotonic() >= deadline:
                 stopped_reason = "max-seconds"
                 break
+            if max_memory_mb is not None and observe.rss_bytes() > max_memory_mb * 1024 * 1024:
+                stopped_reason = "max-memory"
+                break
             connection.execute("SAVEPOINT directory")
             try:
                 counts = _scan_directory(connection, root, row[1], generation, reset)
@@ -187,7 +191,7 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int = DEF
                 if int(latest[0]) != generation:
                     raise ValueError("index scan superseded by a newer generation")
         pending = connection.execute("SELECT COUNT(*) FROM pending WHERE root=?", key).fetchone()[0]
-        truncated = stopped_reason in ("max-files", "max-seconds")
+        truncated = stopped_reason in ("max-files", "max-seconds", "max-memory")
         complete = not pending and not errors and not truncated
         if complete:
             deleted = connection.execute(
@@ -217,5 +221,54 @@ def build_index(root: Path, *, db_path: Path | None = None, max_files: int = DEF
         "rootEntries": int(total),
         "durationSeconds": round(time.time() - started, 3),
         "indexedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
+        "projectDataReadOnly": True,
+    }
+
+def benchmark(root: Path, *, max_files: int = DEFAULT_MAX_FILES,
+              max_seconds: float | None = None) -> dict[str, Any]:
+    """Measure cold and warm incremental index scans and clean up the benchmark DB."""
+    root = Path(root).resolve()
+    if not root.is_dir():
+        raise ValueError(f"not a directory: {root}")
+    database = root / ".fixmem" / f"bench-{os.getpid()}-{time.time_ns()}.sqlite3"
+    try:
+        started = time.perf_counter()
+        cold = build_index(root, db_path=database, max_files=max_files, max_seconds=max_seconds)
+        cold_seconds = time.perf_counter() - started
+        started = time.perf_counter()
+        warm = build_index(root, db_path=database, max_files=max_files, max_seconds=max_seconds)
+        warm_seconds = time.perf_counter() - started
+        database_bytes = sum(
+            Path(str(database) + suffix).stat().st_size
+            for suffix in ("", "-wal", "-shm")
+            if Path(str(database) + suffix).exists()
+        )
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                Path(str(database) + suffix).unlink()
+            except OSError:
+                pass
+    try:
+        import resource
+        peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    except (ImportError, OSError):
+        peak_rss = observe.rss_bytes()
+    entries = cold["rootEntries"]
+    return {
+        "schema": "fixmem.benchmark/v1",
+        "root": str(root),
+        "entries": entries,
+        "coldSeconds": round(cold_seconds, 6),
+        "warmSeconds": round(warm_seconds, 6),
+        "coldEntriesPerSecond": round(entries / cold_seconds, 1) if cold_seconds > 0 else 0.0,
+        "warmEntriesPerSecond": round(entries / warm_seconds, 1) if warm_seconds > 0 else 0.0,
+        "warmReused": warm["reused"],
+        "complete": cold["complete"] and warm["complete"],
+        "coldStoppedReason": cold["stoppedReason"],
+        "warmStoppedReason": warm["stoppedReason"],
+        "databaseBytes": database_bytes,
+        "peakRssBytes": peak_rss,
+        "benchmarkDatabaseRemoved": True,
         "projectDataReadOnly": True,
     }

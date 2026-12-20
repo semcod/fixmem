@@ -15,14 +15,43 @@ OBSERVE_SKIP = {".git", ".hg", ".svn", ".fixmem"}
 DEFAULT_MAX_FILES = 200_000
 
 
-def snapshot(root: Path, *, max_files: int = DEFAULT_MAX_FILES) -> tuple[dict[str, dict[str, Any]], bool, list[str]]:
-    """Return a metadata snapshot of the tree, a truncation flag and unreadable paths."""
+def rss_bytes() -> int:
+    """Return current resident set size in bytes when the OS exposes it."""
+    try:
+        pages = int(Path("/proc/self/statm").read_text(encoding="ascii").split()[1])
+        return pages * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def budget_stop(*, max_files: int | None = None, count: int = 0,
+                deadline: float | None = None,
+                max_memory_mb: float | None = None) -> str | None:
+    if max_files is not None and count >= max_files:
+        return "max-files"
+    if deadline is not None and time.monotonic() >= deadline:
+        return "max-seconds"
+    if max_memory_mb is not None and rss_bytes() > max_memory_mb * 1024 * 1024:
+        return "max-memory"
+    return None
+
+
+def snapshot_detail(root: Path, *, max_files: int | None = DEFAULT_MAX_FILES,
+                    max_seconds: float | None = None,
+                    max_memory_mb: float | None = None
+                    ) -> tuple[dict[str, dict[str, Any]], bool, list[str], str | None]:
+    """Return snapshot metadata, truncation, unreadable paths and stop reason."""
     root = Path(root).resolve()
+    deadline = time.monotonic() + max_seconds if max_seconds is not None else None
     entries: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
-    truncated = False
+    stopped_reason: str | None = None
     stack = [root]
-    while stack and not truncated:
+    while stack and stopped_reason is None:
+        stopped_reason = budget_stop(max_files=max_files, count=len(entries),
+                                     deadline=deadline, max_memory_mb=max_memory_mb)
+        if stopped_reason:
+            break
         current = stack.pop()
         try:
             iterator = os.scandir(current)
@@ -31,8 +60,9 @@ def snapshot(root: Path, *, max_files: int = DEFAULT_MAX_FILES) -> tuple[dict[st
             continue
         with iterator:
             for entry in iterator:
-                if len(entries) >= max_files:
-                    truncated = True
+                stopped_reason = budget_stop(max_files=max_files, count=len(entries),
+                                             deadline=deadline, max_memory_mb=max_memory_mb)
+                if stopped_reason:
                     break
                 is_dir_link = entry.is_symlink()
                 if entry.name in OBSERVE_SKIP and not is_dir_link:
@@ -64,8 +94,18 @@ def snapshot(root: Path, *, max_files: int = DEFAULT_MAX_FILES) -> tuple[dict[st
                 }
                 if kind == "directory":
                     stack.append(Path(entry.path))
-    return entries, truncated, errors
+    return entries, stopped_reason is not None, errors, stopped_reason
 
+
+def snapshot(root: Path, *, max_files: int = DEFAULT_MAX_FILES,
+             max_seconds: float | None = None,
+             max_memory_mb: float | None = None
+             ) -> tuple[dict[str, dict[str, Any]], bool, list[str]]:
+    """Return a metadata snapshot of the tree, a truncation flag and unreadable paths."""
+    entries, truncated, errors, _ = snapshot_detail(
+        root, max_files=max_files, max_seconds=max_seconds, max_memory_mb=max_memory_mb
+    )
+    return entries, truncated, errors
 
 def _candidate(path: str, kind: str, root: Path) -> dict[str, Any] | None:
     absolute = root / path
@@ -138,13 +178,15 @@ def classify_created(created: list[str], after: dict[str, dict[str, Any]], root:
 
 
 def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_MAX_FILES,
-                timeout: float | None = None) -> dict[str, Any]:
+                timeout: float | None = None, max_seconds: float | None = None,
+                max_memory_mb: float | None = None) -> dict[str, Any]:
     root = Path(root).resolve()
     if not command:
         raise ValueError("observe requires a command after --")
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
-    before, before_truncated, before_errors = snapshot(root, max_files=max_files)
+    before, before_truncated, before_errors, before_reason = snapshot_detail(
+        root, max_files=max_files, max_seconds=max_seconds, max_memory_mb=max_memory_mb)
     started = time.time()
     timed_out = False
     error: str | None = None
@@ -160,7 +202,8 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
         returncode = 127
         error = str(failure)
     duration = time.time() - started
-    after, after_truncated, after_errors = snapshot(root, max_files=max_files)
+    after, after_truncated, after_errors, after_reason = snapshot_detail(
+        root, max_files=max_files, max_seconds=max_seconds, max_memory_mb=max_memory_mb)
     created = sorted(set(after) - set(before))
     deleted = sorted(set(before) - set(after))
     modified = sorted(
@@ -182,8 +225,9 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
         "error": error,
         "complete": complete,
         "truncated": not complete,
-        "before": {"entries": len(before), "errors": before_errors},
-        "after": {"entries": len(after), "errors": after_errors},
+        "stoppedReason": before_reason or after_reason,
+        "before": {"entries": len(before), "errors": before_errors, "stoppedReason": before_reason},
+        "after": {"entries": len(after), "errors": after_errors, "stoppedReason": after_reason},
         "created": created,
         "modified": modified,
         "deleted": deleted,
