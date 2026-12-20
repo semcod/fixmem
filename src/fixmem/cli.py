@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,10 @@ from . import __version__, analysis, audit, cachefile, diagnostics, index, memor
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
     if as_json:
-        print(json.dumps(value, indent=2, ensure_ascii=False, sort_keys=True))
+        if getattr(_emit, "jsonl", False):
+            print(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+        else:
+            print(json.dumps(value, indent=2, ensure_ascii=False, sort_keys=True))
     else:
         print(value if isinstance(value, str) else json.dumps(value, indent=2, ensure_ascii=False))
 
@@ -435,6 +439,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fixmem", description="RAM/storage inspection and project .cache lifecycle")
     parser.add_argument("--version", action="version", version="fixmem " + __version__)
+    parser.add_argument("--jsonl", action="store_true", help="Emit compact one-object-per-line JSON")
     sub = parser.add_subparsers(dest="command", required=True)
 
     status = sub.add_parser("status", help="Show RAM/swap snapshot and top processes")
@@ -647,8 +652,26 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    jsonl = False
+    cleaned: list[str] = []
+    after_separator = False
+    for token in raw:
+        if token == "--":
+            after_separator = True
+            cleaned.append(token)
+        elif token == "--jsonl" and not after_separator:
+            jsonl = True
+        else:
+            cleaned.append(token)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(cleaned)
+    if jsonl or getattr(args, "jsonl", False):
+        _emit.jsonl = True
+        if hasattr(args, "json"):
+            args.json = True
+    else:
+        _emit.jsonl = False
     if getattr(args, "resolver", None):
         args.resolver(args)
     try:

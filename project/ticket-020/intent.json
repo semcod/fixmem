@@ -1,0 +1,14 @@
+{
+  "ticket": "ticket-020",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Stable Python API exports and global compact JSONL output mode",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}
