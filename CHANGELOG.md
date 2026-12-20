@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- `fixmem repro PATH --remove REL -- COMMAND...` verifies cache regeneration in an isolated sandbox copy without touching the original project
 - Read-only `fixmem integrations --json` report for sibling tools and capability boundaries; E2E CLI workflow tests
 - Stable Python API metadata (`API_VERSION`, `api_info()`) plus expanded `fixmem` exports; global `--jsonl` emits compact one-object-per-line JSON
 - `fixmem index` and `fixmem observe` accept `--max-seconds`/`--max-memory-mb` budgets and report `stoppedReason`; `fixmem bench PATH --json` measures cold/warm index scans and cleans up its temporary DB
@@ -17,6 +18,7 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Empty/invalid `.git` markers are ignored instead of blocking or misclassifying unrelated folders as Git repositories
 - Removal uses directory descriptors plus `O_NOFOLLOW` parent traversal and rejects symlink swaps, inode changes and cross-device traversal
 - Cleanup fails closed when the initial receipt cannot be written; `--allow-unreceipted` is an explicit emergency mode and `FIXMEM_EMERGENCY_DIR` provides a fallback journal
 - Concurrent cleanup applies are blocked by `.fixmem/cleanup.lock`

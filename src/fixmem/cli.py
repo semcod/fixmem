@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import __version__, analysis, audit, cachefile, diagnostics, index, integrations, memory, observe, optimize, storage, xdg
+from . import __version__, analysis, audit, cachefile, diagnostics, index, integrations, memory, observe, optimize, repro, storage, xdg
 
 
 def _emit(value: Any, *, as_json: bool = False) -> None:
@@ -369,6 +369,77 @@ def cmd_integrations(args: argparse.Namespace) -> int:
     return 0
 
 
+def _repro_tokens(args: argparse.Namespace):
+    tokens = list(args.tokens)
+    if "--" not in tokens:
+        raise ValueError("usage: fixmem repro [OPTIONS] [PATH] -- COMMAND...")
+    separator = tokens.index("--")
+    options = tokens[:separator]
+    command = tokens[separator + 1:]
+    if not command:
+        raise ValueError("repro requires a command after --")
+    as_json = args.json
+    sandbox_root = args.sandbox_root
+    keep_sandbox = args.keep_sandbox
+    timeout = args.timeout
+    removals = list(args.remove or [])
+    path_value = "."
+    index = 0
+    while index < len(options):
+        token = options[index]
+        if token == "--json":
+            as_json = True
+        elif token == "--keep-sandbox":
+            keep_sandbox = True
+        elif token in {"--sandbox-root", "--remove", "--timeout"}:
+            if index + 1 >= len(options):
+                raise ValueError(f"{token} requires a value")
+            value = options[index + 1]
+            index += 1
+            if token == "--sandbox-root":
+                sandbox_root = value
+            elif token == "--remove":
+                removals.append(value)
+            else:
+                timeout = float(value)
+        elif token.startswith("--sandbox-root="):
+            sandbox_root = token.split("=", 1)[1]
+        elif token.startswith("--remove="):
+            removals.append(token.split("=", 1)[1])
+        elif token.startswith("--timeout="):
+            timeout = float(token.split("=", 1)[1])
+        elif token.startswith("-"):
+            raise ValueError(f"unknown repro option: {token}")
+        elif path_value == ".":
+            path_value = token
+        else:
+            raise ValueError(f"unexpected repro argument: {token}")
+        index += 1
+    return Path(path_value), removals, command, as_json, sandbox_root, timeout, keep_sandbox
+
+
+def cmd_repro(args: argparse.Namespace) -> int:
+    path, removals, command, as_json, sandbox_root, timeout, keep_sandbox = _repro_tokens(args)
+    report = repro.run_repro(
+        path, removals, command,
+        sandbox_root=Path(sandbox_root) if sandbox_root else None,
+        timeout=timeout, keep_sandbox=keep_sandbox,
+    )
+    if as_json:
+        _emit(report, as_json=True)
+    else:
+        print(f"command exit: {report['exitCode']}; passed={report['passed']}")
+        for item in report["regenerated"]:
+            print(f"  {item['path']}: {'regenerated' if item['regenerated'] else 'missing'}")
+        if report["sandboxPath"]:
+            print(f"sandbox kept at {report['sandboxPath']}")
+        if report["stdout"]:
+            print(report["stdout"], end="")
+        if report["stderr"]:
+            print(report["stderr"], end="")
+    return 0 if report["passed"] else 1
+
+
 def cmd_cache_list(args: argparse.Namespace) -> int:
     document = cachefile.load_cache(Path(args.path).resolve())
     if args.json:
@@ -492,6 +563,15 @@ def build_parser() -> argparse.ArgumentParser:
     explain.add_argument("path")
     explain.add_argument("--json", action="store_true")
     explain.set_defaults(func=cmd_explain)
+
+    repro_cmd = sub.add_parser("repro", help="Verify cache regeneration in an isolated sandbox copy")
+    repro_cmd.add_argument("--json", action="store_true")
+    repro_cmd.add_argument("--sandbox-root")
+    repro_cmd.add_argument("--keep-sandbox", action="store_true")
+    repro_cmd.add_argument("--timeout", type=float)
+    repro_cmd.add_argument("--remove", action="append", default=[])
+    repro_cmd.add_argument("tokens", nargs=argparse.REMAINDER)
+    repro_cmd.set_defaults(func=cmd_repro)
 
     integrations_cmd = sub.add_parser("integrations", help="Report availability of sibling tools and capability boundaries (read-only)")
     integrations_cmd.add_argument("--json", action="store_true")
