@@ -98,6 +98,8 @@ def classify_path(path: Path, *, inventory: Inventory | None = None,
     state = provenance.git_states([path]).get(path, "unknown")
     node_kind = "directory" if stat.S_ISDIR(info.st_mode) else "file"
     custom = profiles.matching(relative, node_kind, profile_rules)
+    if node_kind == "directory":
+        custom.extend(profiles.technology_hints(root).get(relative, []))
     hints.extend(custom)
     known = profiles.identify(relative if relative != "." else path.name, node_kind,
                               tagged=node_kind == "directory" and audit.has_cachedir_tag(path))

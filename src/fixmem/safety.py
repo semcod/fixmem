@@ -24,7 +24,7 @@ PROTECTED_PARTS = {
     ".git", ".hg", ".svn", ".worktrees", ".subactor", ".ssh", ".gnupg",
     "localhistory", "backup", "backups", "snapshots",
     ".cache", ".fixmem", ".planfile", ".koru", ".env", ".netrc", ".aws",
-    ".npmrc", ".pypirc", "credentials",
+    ".npmrc", ".pypirc", "credentials", ".azure", ".kube", ".password-store", ".docker",
 }
 DATABASE_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".mdb", ".ibd"}
 # Tools keep their own, rebuildable databases in these folders.

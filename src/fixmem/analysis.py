@@ -239,7 +239,7 @@ def _analyze_text(relative: str, text: str, language: str, *, limit: int | None 
 def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int = 512_000,
                     max_seconds: float | None = None, max_findings: int = 4096,
                     inventory: Inventory | None = None,
-                    nested_roots: frozenset[Path] = frozenset()) -> dict[str, Any]:
+                    nested_roots: frozenset[Path] = frozenset(), include_hidden: bool = True) -> dict[str, Any]:
     if max_findings < 0 or max_file_bytes < 0 or (max_files is not None and max_files < 0):
         raise ValueError("analysis limits must be nonnegative")
     if max_seconds is not None and (not math.isfinite(max_seconds) or max_seconds < 0):
@@ -327,6 +327,7 @@ def analyze_project(root: Path, *, max_files: int = 10_000, max_file_bytes: int 
             stopped_reason = "max-seconds"
             break
         dirs[:] = sorted(name for name in dirs if name not in ANALYSIS_SKIP
+                         and (include_hidden or not name.startswith("."))
                          and not safety.protected_name(name) and Path(current) / name not in nested_roots)
         for name in names:
             if deadline is not None and time.monotonic() >= deadline:

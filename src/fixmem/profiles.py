@@ -3,15 +3,50 @@
 from __future__ import annotations
 
 import re
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import patterns, safety
+from .fileio import linked
 from .regeneration import read_json_report
 
 PROFILE_VERSION = "fixmem.profiles/v1"
+
+# name, revision, accepted project markers, exact directory, category, possible producer.
+# These signals never grant a cleanup policy. External profiles may supply globs.
+TECHNOLOGIES = (
+    ("python", "1", ("pyproject.toml", "uv.lock", "poetry.lock"), ".hypothesis/examples", "cache", "hypothesis"),
+    ("javascript", "1", ("package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"), ".vite", "cache", "vite"),
+    ("go", "1", ("go.mod", "go.sum"), ".gocache", "cache", "go"),
+    ("rust", "1", ("Cargo.toml", "Cargo.lock"), "target", "artifact", "cargo"),
+    ("php", "1", ("composer.json", "composer.lock"), "vendor", "dependency", "composer"),
+    ("java", "1", ("build.gradle", "build.gradle.kts"), ".gradle/buildOutputCleanup", "cache", "gradle"),
+    ("docker", "1", ("Dockerfile", "compose.yaml", "compose.yml"), ".buildx-cache", "cache", "buildx"),
+    ("model-tools", "1", ("config.json", "model_index.json"), ".huggingface/hub", "dependency", "huggingface"),
+    ("agents", "1", ("AGENTS.md",), ".agent-cache", "cache", "agent"),
+)
+
+
+def technology_hints(root: Path) -> dict[str, list[dict[str, str]]]:
+    """Resolve the small marker set once. Never open a lockfile or execute project code."""
+    hints = {}
+    for profile, version, markers, output, category, producer in TECHNOLOGIES:
+        for marker in markers:
+            try:
+                info = (root / marker).lstat()
+            except OSError:
+                continue
+            if linked(info) or not stat.S_ISREG(info.st_mode):
+                continue
+            hints.setdefault(output, []).append({
+                "source": "technology-profile", "profile": profile, "version": version,
+                "pattern": output, "marker": marker, "producer": producer, "category": category,
+            })
+            break
+    return hints
 
 KNOWN_DIRS: dict[str, dict[str, str]] = {
     "__pycache__": {

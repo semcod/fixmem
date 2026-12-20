@@ -8,6 +8,9 @@
 - Refuse removal without descriptor support, across nested mounts or after moving a checked directory. Empty reproduced outputs can no longer qualify as verified regeneration.
 
 ### Added
+- Review the exact reconcile diff and optionally bind it with `--expect-plan`. Concurrent declarations are checked again before replacement.
+- Audit and reconcile accept `--include-hidden` for unfamiliar hidden directories. Nine marker-based technology profiles add review-only evidence.
+- Static analysis distinguishes literal Python reads, writes and removals, reports file kinds and exposes conflicting evidence.
 - Python analysis follows local path constants and verifies the writer and settings digests before reusing a finding.
 - Opt in to verified offline regeneration with `optimize --require-offline-repro`. Preserve inputs and recheck measured dependencies, tool identity and output before acting on a saved selection.
 - Optional `repro --require-cgroup` verifies aggregate memory, swap, task and CPU limits for the isolated worker and checks for remaining children.

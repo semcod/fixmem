@@ -90,6 +90,9 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
               related: correlation.Correlation, profile_rules: profiles.Rules,
               nested_roots: frozenset[Path] = frozenset(), *, focus: str | None = None) -> list[dict[str, Any]]:
     hints = provenance.producers(root)
+    technologies = profiles.technology_hints(root)
+    recognized_hidden = {part.as_posix() for name in (*technologies, *hints)
+                         for part in (Path(name), *Path(name).parents) if part.name.startswith(".")}
     candidates: list[dict[str, Any]] = []
     ancestors = {parent.as_posix() for name in related.paths for parent in Path(name).parents}
     boundaries: set[str] = set()
@@ -97,6 +100,8 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
     def consider(relative: str, kind: str, tagged: bool = False) -> bool:
         signal = profiles.identify(relative, kind, tagged=tagged)
         rules = profiles.matching(relative, kind, profile_rules)
+        if kind == "directory":
+            rules.extend(technologies.get(relative, []))
         if rules:
             hints.setdefault(relative, []).extend(rules)
         if signal is not None:
@@ -132,7 +137,8 @@ def _discover(root: Path, include_hidden: bool, inventory: Inventory | None,
                 boundaries.add(relative)
                 continue
             tagged = has_cachedir_tag(path)
-            if not include_hidden and name.startswith(".") and name not in KNOWN_DIRS and not tagged:
+            if (not include_hidden and name.startswith(".") and name not in KNOWN_DIRS
+                    and relative not in recognized_hidden and not tagged):
                 continue
             if not consider(relative, "directory", tagged) and (name != "work" or profile_rules):
                 keep.append(name)
@@ -383,7 +389,8 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
                       nested_roots=frozenset()):
     if analyze:
         from .analysis import analyze_project
-        analysis = analyze_project(root, inventory=inventory, nested_roots=nested_roots)
+        analysis = analyze_project(root, inventory=inventory, nested_roots=nested_roots,
+                                   include_hidden=include_hidden)
         evidence_reports = (*evidence_reports, analysis)
     related = correlation.correlate(root, evidence_reports, inventory=inventory)
     path = root / ".cache"
@@ -500,10 +507,11 @@ def _project_findings(root, include_hidden, inventory, evidence_reports, analyze
 def write_cache_suggestions(root: Path, *, project: str | None = None,
                              include_review: bool = False,
                              nested_roots: frozenset[Path] = frozenset(),
-                             expected_sha256=UNCHECKED, expected_diff=None) -> dict[str, Any]:
+                             expected_sha256=UNCHECKED, expected_diff=None,
+                             include_hidden: bool = True) -> dict[str, Any]:
     root = checked_path(root, allow_missing=True)
     with cachefile.declaration_lock(root):
-        report = audit_project(root, nested_roots=nested_roots)
+        report = audit_project(root, nested_roots=nested_roots, include_hidden=include_hidden)
         state = report["cacheFile"]
         if state["directoryConflict"]:
             raise cachefile.DeclarationDirectory(f"directory occupies declaration path: {root / '.cache'}")

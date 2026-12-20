@@ -109,7 +109,11 @@ def _audit_options(parser: argparse.ArgumentParser) -> None:
     _inventory_option(parser)
     _evidence_option(parser)
     parser.add_argument("--analyze", action="store_true", help="Include static write evidence without running code")
-    parser.add_argument("--exclude-hidden", action="store_true", help="Skip unknown hidden directories")
+    hidden = parser.add_mutually_exclusive_group()
+    hidden.add_argument("--include-hidden", action="store_true",
+                        help="Also search unfamiliar hidden directories, excluding protected locations")
+    hidden.add_argument("--exclude-hidden", action="store_true",
+                        help="Skip unfamiliar hidden directories even with a supplied profile or report")
     _resource_options(parser)
     parser.add_argument("--incremental", action="store_true", help="Update and read .fixmem/index.sqlite3")
     parser.add_argument("--resume", action="store_true", help="Resume a checkpointed inventory")
@@ -119,7 +123,8 @@ def _audit_options(parser: argparse.ArgumentParser) -> None:
 
 
 def _audit_report(root: Path, args: argparse.Namespace, inventory: Inventory | None = None) -> dict[str, Any]:
-    options = {"inventory": inventory, "analyze": args.analyze, "include_hidden": not args.exclude_hidden,
+    include_hidden = args.include_hidden or (not args.exclude_hidden and bool(args.profile_file or args.evidence))
+    options = {"inventory": inventory, "analyze": args.analyze, "include_hidden": include_hidden,
                "profile_rules": profiles.load_profiles(args.profile_file),
                "evidence_reports": correlation.read_reports(args.evidence)}
     if not args.include_nested and _is_project_root(root, inventory=inventory):
@@ -185,10 +190,12 @@ def cmd_audit(args: argparse.Namespace, *, inventory: Inventory | None = None) -
             boundaries = frozenset(projects)
             written = [audit.write_cache_suggestions(Path(item["root"]), include_review=args.include_review,
                                                       nested_roots=boundaries,
+                                                      include_hidden=args.include_hidden,
                                                       expected_sha256=item["cacheFile"]["sha256"])
                        for item in report["projects"]]
         else:
             written = [audit.write_cache_suggestions(root, project=args.project, include_review=args.include_review,
+                                                      include_hidden=args.include_hidden,
                                                       expected_sha256=report["cacheFile"]["sha256"])]
         report = {"audit": report, "written": written, "read_only": False}
     _emit(report, as_json=args.json)
@@ -285,7 +292,7 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
     changed = 0
     valid = True
     for project in projects:
-        report = audit.audit_project(project, nested_roots=boundaries)
+        report = audit.audit_project(project, nested_roots=boundaries, include_hidden=args.include_hidden)
         if report["cacheFile"]["exists"] and not report["cacheFile"]["valid"]:
             valid = False
         entry = {
@@ -305,7 +312,7 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
         }
         reports.append(entry)
     plan_id = storage._plan_hash({
-        "root": str(root), "includeReview": args.include_review,
+        "root": str(root), "includeReview": args.include_review, "includeHidden": args.include_hidden,
         "projects": [{key: entry[key] for key in ("root", "baseSha256", "diff")} for entry in reports],
     })
     if args.expect_plan is not None and args.expect_plan != plan_id:
@@ -315,6 +322,7 @@ def cmd_cache_reconcile(args: argparse.Namespace) -> int:
             if entry["diff"]["added"]:
                 entry["written"] = audit.write_cache_suggestions(
                     project, include_review=args.include_review, nested_roots=boundaries,
+                    include_hidden=args.include_hidden,
                     expected_sha256=entry["baseSha256"], expected_diff=entry["diff"])
                 changed += 1
     payload = {
@@ -957,6 +965,8 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     reconcile.add_argument("--expect-plan", metavar="PLAN_ID",
                            help="Require the exact previewed declaration hashes and proposed changes")
     reconcile.add_argument("--include-review", action="store_true")
+    reconcile.add_argument("--include-hidden", action="store_true",
+                           help="Also search unfamiliar hidden directories, excluding protected locations")
     reconcile.add_argument("--json", action="store_true")
     reconcile.set_defaults(func=cmd_cache_reconcile)
 

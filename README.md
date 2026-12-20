@@ -257,7 +257,20 @@ and a category of `cache`, `dependency`, `generated`, `artifact` or
 `evidence`. Profiles accept no command, environment access or cleanup
 policy. The loader accepts at most 16 files and 128 rules together.
 An output found only through a profile remains evidence with cleanup
-disabled. `--exclude-hidden` skips unfamiliar hidden directories.
+disabled. The built-in versioned rules in `profiles.TECHNOLOGIES` pair
+literal project markers or lockfiles with possible outputs for Python,
+JavaScript, Go, Rust, PHP, Java, Docker, model tools and agents. A project
+marker never proves that an output can be regenerated.
+
+The audit and reconcile CLIs skip unrecognized hidden directories by
+default. Known names, valid markers and configured outputs are still
+checked. Use `--include-hidden` to search deeper, for example
+`fixmem audit . --include-hidden --analyze --incremental --memory-budget 64MiB --timeout 30s --json`.
+Supplying an evidence report or profile also enables this search unless
+you pass `--exclude-hidden`. VCS and protected credential directories stay
+excluded from discovery and source analysis. The general metadata index
+can still record names and sizes. The Python API retains its existing
+`include_hidden=True` default.
 Python callers can pass `profile_rules=fixmem.profiles.parse_profile(document)`.
 
 ### Reusing a local inventory
