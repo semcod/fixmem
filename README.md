@@ -249,7 +249,9 @@ under `--sandbox-root` (default `.fixmem`). The command never sees that host pat
 `allRegenerated` reports reappearance. `passed` and `contentVerified` require
 a successful command, stable inputs and matching original names, types and
 bytes for every target. Comparison excludes timestamps, ownership and permissions.
-Command timing excludes copying and comparison.
+After the command, `originalsUnchanged` reports a second check of the
+live project identity and output contents. Command timing excludes copying
+and comparison.
 
 `--input REL` binds a measurement to a local source file. Repeat it for up
 to 32 project-relative files, or pass `input_paths` to `run_repro`. The
@@ -258,6 +260,10 @@ and common root manifests and lockfiles. The total input limit is 128 MiB.
 The checks cover the copy, the host before and after the command, and the
 current project when a report is reused. Changes to these files, including
 adding or deleting a recognized manifest, invalidate the measurement.
+The input report binds the argument list, records the system executable's
+local file identity, or hashes a project executable and checks its execute
+permission. A changed program or unsupported executable location prevents
+reuse. Older reports without these checks need a fresh run.
 Explicitly include imported modules, scripts behind wrappers, configuration
 and data that the command reads. Runtime dependency discovery is incomplete.
 

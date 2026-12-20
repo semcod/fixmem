@@ -140,10 +140,13 @@ def sample(report: dict[str, Any]) -> tuple[str, str, str, float] | None:
             or type(report.get("exitCode")) is not int or report["exitCode"] != 0
             or report.get("error") is not None or report.get("isolation") != "bubblewrap"
             or report.get("allRegenerated") is not True or report.get("projectReadOnly") is not True
-            or report.get("inputsUnchanged") is not True
+            or report.get("inputsUnchanged") is not True or report.get("originalsUnchanged") is not True
             or report.get("contentVerified") is not True or not isinstance(digest, str)
+            or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
             or report.get("removed") != [{"path": path, "removed": True}]
+            or report["removed"][0]["removed"] is not True
             or report.get("regenerated") != [{"path": path, "regenerated": True}]
+            or report["regenerated"][0]["regenerated"] is not True
             or type(elapsed) not in (int, float) or not 0 < elapsed <= (2**63 - 1) / 1e9):
         return None
     return root, path, digest, float(elapsed)

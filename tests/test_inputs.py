@@ -93,6 +93,56 @@ class InputEvidenceTests(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertIsNone(regeneration.sample(report))
 
+    def test_concurrent_live_output_change_invalidates_a_matching_copy(self):
+        original = isolation._run
+
+        def changed(*args):
+            result = original(*args)
+            (self.root / "result").write_text("different live result")
+            return result
+
+        with patch.object(isolation, "_run", changed):
+            report = self.verify()
+        self.assertTrue(report["allRegenerated"])
+        self.assertTrue(report["inputsUnchanged"])
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["originalsUnchanged"])
+        self.assertFalse(report["contentVerified"])
+        self.assertIsNone(regeneration.sample(report))
+
+    def test_tool_or_argv_change_invalidates_earlier_measurement(self):
+        report = self.verify()
+        candidate = {"projectRoot": str(self.root), "path": "result"}
+        self.assertTrue(report["originalsUnchanged"])
+        self.assertEqual(report["inputs"]["tool"]["kind"], "system")
+        for change in ({"command": [*self.command, "new-option"]}, {"executable": "sh"},
+                       {"originalsUnchanged": False}, {"removed": [{"path": "result", "removed": 1}]}):
+            with self.subTest(change=change):
+                edited = dict(report, **change)
+                item = candidate.copy()
+                regeneration.apply_timings([item], [edited], [])
+                self.assertEqual(item["regenerationCostSource"], "heuristic")
+                self.assertFalse(correlation.correlate(self.root, [edited]).paths)
+        with patch.object(inputs, "_tool", return_value={"kind": "system", "inode": 0}):
+            self.assertFalse(inputs.current(self.root, report))
+            self.assertFalse(correlation.correlate(self.root, [report]).paths)
+            regeneration.apply_timings([candidate], [report], [])
+            self.assertEqual(candidate["regenerationCostSource"], "heuristic")
+
+    def test_executable_inside_project_is_an_input_without_a_dot_prefix(self):
+        executable = self.root / "source/build"
+        executable.write_text("#!/bin/sh\ncat source/data > result\n")
+        executable.chmod(0o700)
+        report = repro.run_repro(self.root, ["result"], ["source/build"], input_paths=["source/data"])
+        self.assertTrue(report["passed"], report["stderr"])
+        self.assertIn("source/build", {item["path"] for item in report["inputs"]["files"]})
+        executable.chmod(0o600)
+        self.assertFalse(inputs.current(self.root, report))
+        executable.chmod(0o700)
+        self.assertTrue(inputs.current(self.root, report))
+        executable.write_text("#!/bin/sh\nexit 1\n")
+        self.assertFalse(inputs.current(self.root, report))
+
     def test_declared_inputs_must_be_safe_and_bounded(self):
         (self.root / "alias").symlink_to(self.root / "source")
         (self.root / "link").symlink_to(self.root / "source/data")

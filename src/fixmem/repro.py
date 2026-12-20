@@ -105,6 +105,7 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
     paths = list(map(str, checked))
     with worker(command, 60 if timeout is None else timeout) as (work, executable, run):
         with pinned_directory(root) as project:
+            identity = os.fstat(project)
             try:
                 with pinned_directory(base):
                     pass
@@ -113,8 +114,8 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
             budget = DigestBudget(max_copy_bytes, max_entries)
             originals = [_digest(project, path, budget) for path in checked]
             _copy(project, work, targets, [max_copy_bytes, max_entries])
-            evidence = inputs.describe(work, command, input_paths, paths)
-            if evidence != inputs.describe(project, command, input_paths, paths):
+            evidence = inputs.describe(work, command, input_paths, paths, executable=executable)
+            if evidence != inputs.describe(project, command, input_paths, paths, executable=executable):
                 raise ValueError("reproduction inputs changed during copy")
         result = run()
         outputs = []
@@ -131,13 +132,21 @@ def run_repro(root: Path, remove_paths: Sequence[str], command: Sequence[str], *
                 with pinned_directory(Path(name), parent) as export:
                     _copy(work, export, set(), [max_copy_bytes, max_entries])
                 sandbox = str(base / name)
-    stable = inputs.current(root, {"root": str(root), "command": list(command),
+    stable = inputs.current(root, {"root": str(root), "command": list(command), "executable": executable,
                                    "inputs": evidence, "removePaths": paths})
-    passed = result["exitCode"] == 0 and all(originals) and originals == outputs and stable
+    try:
+        with pinned_directory(root) as project:
+            budget = DigestBudget(max_copy_bytes, max_entries)
+            unchanged = os.path.samestat(identity, os.fstat(project)) and all(
+                previous == _digest(project, path, budget) for previous, path in zip(originals, checked)
+            )
+    except (ValueError, OSError):
+        unchanged = False
+    passed = result["exitCode"] == 0 and all(originals) and originals == outputs and stable and unchanged
     return {
         "schema": "fixmem.reproduce/v1", **result, "passed": passed,
         "isolation": "bubblewrap", "executable": executable,
-        "inputs": evidence, "inputsUnchanged": stable,
+        "inputs": evidence, "inputsUnchanged": stable, "originalsUnchanged": unchanged,
         "contentVerified": passed, "contentSha256": originals[0] if passed and len(checked) == 1 else None,
         "root": str(root), "command": list(command), "removePaths": paths,
         "removed": [{"path": str(path), "removed": bool(digest)} for path, digest in zip(checked, originals)],
