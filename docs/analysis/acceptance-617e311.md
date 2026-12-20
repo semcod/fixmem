@@ -3,7 +3,7 @@
   "schema": "wellmanifest.docs/document/v1",
   "id": "acceptance-617e311",
   "kind": "analysis",
-  "version": 2,
+  "version": 3,
   "title": "Acceptance checks for fixmem at 617e311",
   "status": "draft",
   "owner": "semcod/fixmem",
@@ -11,9 +11,12 @@
   "created": "2026-12-20",
   "updated": "2026-12-20",
   "review_after": "2027-01-20",
-  "source_revision": "05a092721aa5417f97a8ec2bc0f2e957a3b92d33",
+  "source_revision": "007ee6d2f7bcf90d48a86bd9065a90de830d6dac",
   "affected_repositories": ["semcod/fixmem"],
   "evidence": [
+    "repo://semcod/fixmem/tests/test_diagnostic_sources.py",
+    "repo://semcod/fixmem/tests/test_git_listing.py",
+    "repo://semcod/fixmem/tests/test_workspace_snapshot.py",
     "repo://semcod/fixmem/tests/test_portable_adapter.py",
     "repo://semcod/fixmem/tests/test_reconcile_acceptance.py",
     "repo://semcod/fixmem/tests/test_command_budgets.py",
@@ -75,9 +78,80 @@ The supplied checklist and the `VERSION` file were left unchanged.
 ## Follow-up verification
 
 The six partial cases still require evidence outside this checkout.
-The following measurements and hashes supersede the earlier results for
-this branch. The sections below retain the original experiments, the
+The measurements and hashes belong to the revisions stated in each
+section. The sections below retain the original experiments, the
 commands to repeat them and the individual decisions for all 41 cases.
+
+### Additional safety corrections at 007ee6d
+
+The continuation from `b81f535` reproduced four further regressions in
+disposable projects. A cache directory tracked by an outer Git repository
+was eligible for removal inside an independent project with its own Git
+root. An unreadable outer index also failed to protect a nested
+candidate. Linux process inspection missed a file-backed mapping after
+the program closed its file descriptor, and a process with an empty
+command line could hide a visible descriptor.
+
+`GitIndex` now checks every enclosing repository and shares each
+disk-backed listing across the request. Provenance retains the closest
+repository's ignore rules and also checks the outer indexes. An enclosing
+tracked or unreadable index prevents automatic cleanup. A separately
+tested Git link still permits untracked cache inside a submodule.
+
+Linux process inspection also reads file-backed mappings. The mapping
+fixture combines a newline and literal backslash-012 in a filename, and
+verifies both classification and the cleanup plan after closing the
+descriptor. Unreadable mappings mark the snapshot incomplete while
+retaining its visible descriptors. Process inspection remains shared
+across workspace projects.
+
+Three alternating, separate-process probes on the same live Linux host
+used CPython 3.12.13. The existing `b81f535` code had a median elapsed
+time of 0.418254 seconds and a maximum RSS of 26,072 KiB. At `007ee6d`
+the median was 0.786301 seconds and the maximum RSS was 25,416 KiB.
+The new observations included 6,042–6,055 distinct path spellings and
+reported 902–905 hidden or incomplete observations, compared with
+3,638–3,646 and 562 previously. Concurrent host activity and path alias
+spelling affect these counts. The baseline probe also loaded its source
+from Git. Only aggregate values were recorded. The extra inspection
+increases elapsed time and exposes additional visibility limits.
+Cleanup still requires an explicit acknowledgement when
+visibility is incomplete.
+
+The final focused checks on Python 3.10, 3.11, 3.13 and 3.14 passed
+24 tests per interpreter. The local cache and event contract tests
+passed all 19 cases with the explicit standard sources. The full
+Python 3.12.13 suite on `007ee6d` passed 569 tests and 533 subtests,
+with three capability skips, in 230.01 seconds. Two of those skips
+passed in the separate contract run. The Windows junction test still
+requires a native platform. An intermediate full run used the old
+single-index assertion for a workspace that now checks enclosing
+repositories. The revised test verifies exactly one listing per
+repository, including the shared outer repositories.
+
+Run the focused checks from the ticket worktree with an interpreter
+that has PyYAML installed:
+
+```sh
+TMPDIR="$(realpath ../../.pytest_cache)" PYTHONPATH="$PWD/src:$PWD/tests" \
+    python -B -m unittest -q test_diagnostic_sources test_git_listing test_workspace_snapshot
+```
+
+The wheel and sdist for `007ee6d` were rebuilt offline under the same
+unpublished version, 0.2.6. Both passed archive checks and a fresh
+Python 3.12 installation with 25 CLI checks per format. Their SHA-256
+digests were reread by the local archive verifier against the recorded
+hashes:
+
+| Archive | SHA-256 |
+| --- | --- |
+| `fixmem-0.2.6-py3-none-any.whl` | `dc1b5d9413e014c17af654aee022f46390158e5293923ce165c640a26b5f24d9` |
+| `fixmem-0.2.6.tar.gz` | `3d9bd2bf91a09da1f582796cbf072a72d686932e7baf852dc9f781c12f493c7d` |
+
+The strict cache revision gate continues to reject pending adoption.
+The six partial cases retain their external acceptance requirements.
+The previous multi-interpreter full suites and million-entry benchmarks
+remain measurements of their explicitly identified revisions.
 
 ### Open files and declaration conflicts
 
@@ -270,7 +344,7 @@ TMPDIR="$(realpath ../../.pytest_cache)" /usr/bin/python3 -IB \
 | FM-107 | Pass | `test_index_faults` and index path tests cover missing or substituted state, database and sidecars, forged queue entries and root changes. `bc366f7` validates queued parents before metadata access. SQLite still requires a trusted private state directory during operation. |
 | FM-108 | Pass | `test_scan_integrity` and `test_diagnostic_sources` protect file, directory and dangling links without classifying the target. |
 | FM-109 | Pass | `test_diagnostic_sources` covers special files, bounded reasons for exclusions and an empty file exchanged for a FIFO. |
-| FM-110 | Pass | `test_diagnostic_sources` checks a live open file and its parent, shared process inspection and incomplete visibility. Inconclusive absence is reported as null. |
+| FM-110 | Pass | `test_diagnostic_sources` checks live descriptors, file-backed mappings after descriptor closure, empty command lines, shared process inspection and incomplete visibility. Inconclusive absence is reported as null. |
 | FM-111 | Partial | `test_cleanup_boundaries`, `test_cleanup_guards` and `test_portable_adapter` cover an isolated same-device bind, a moved directory, link and identity changes, hardlinks and unavailable inspection. Apply is disabled without descriptor-relative removal. Native macOS and Windows runs are pending. |
 | FM-112 | Pass | `test_plan_acceptance`, `test_selection`, `test_cleanup_integrity` and `test_workspace_snapshot` exercised manifest edits, policy changes, a later lock or full receipt volume, interrupted progress and SIGKILL. A missing or mismatched approval fails closed in Python and the CLI. |
 
@@ -317,7 +391,7 @@ unsupported variants require inspection. Preserve all files on refusal.
 | FM-208 | Pass | `test_diagnostic_sources` and `test_source_limits` exercise invalid syntax, special files, oversized and inaccessible sources, bounded examples and incomplete reports. |
 | FM-209 | Pass | `test_technology_catalog`, `test_profiles`, `test_project_settings` and `test_provenance` cover nine versioned marker-based profiles, explicit data-only rules, lockfiles, settings, Make targets and Git states. Symlink markers, executable options and unsafe globs are rejected. |
 | FM-210 | Pass | `test_technology_catalog` resumes a two-entry checkpoint with `--include-hidden --analyze` and finds tagged and known data. The hidden scope used for writing matches the preview. Credential directories and VCS internals do not produce suggestions. |
-| FM-211 | Pass | `test_source_destinations`, `test_profiles` and `test_correlation` compare audit and classification using static source hashes, observed identities and checked reproduction digests. Category or type conflicts, tracked data and failed verification cannot authorize deletion. |
+| FM-211 | Pass | `test_source_destinations`, `test_profiles` and `test_correlation` compare audit and classification using static source hashes, observed identities and checked reproduction digests. Category or type conflicts, tracked data and failed verification cannot authorize deletion. `test_git_listing` also verifies tracking and incomplete indexes in outer repositories. |
 | FM-212 | Pass | `test_reconcile_acceptance` and `test_streaming_validation` check exact diffs and exclusive coverage, conflicts, manual rule retention, stale hashes, competing creation, edits during sync and repeatable no-ops. Advisory locks serialize cooperating writers. The final hash check and rename are separate operations for other editors. |
 | FM-213 | Partial | `test_reconcile_acceptance` and `test_declaration_policy` preserve an existing directory and report CACHE-DIRECTORY-CONFLICT. The live `wellmanifest/cache/spec/CACHE.md` only specifies root `.cache`. A second location needs upstream agreement. |
 | FM-214 | Pass | `test_writer_trace` and `test_watch` exercise an actual forked child writing and deleting a transient file. The PID matches the recorded child. Missing strace, timeout, record limits, external paths, credential paths and the default without tracing are covered. Linux write syscalls only. |
