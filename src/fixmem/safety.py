@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import struct
 import subprocess
@@ -248,11 +249,36 @@ class DiskImages:
         return None
 
 
+PROC_PATH = Path("/proc")
+
+
+def _open_paths_lsof() -> tuple[set[str], int]:
+    executable = shutil.which("lsof")
+    if not executable:
+        return set(), 1
+    try:
+        completed = subprocess.run(
+            [executable, "-w", "-F", "n", "-d", "cwd,fd"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set(), 1
+    result: set[str] = set()
+    for line in completed.stdout.splitlines():
+        if line.startswith("n") and len(line) > 1:
+            target = line[1:]
+            if target.startswith("/"):
+                result.add(os.path.realpath(target))
+    return result, 0 if completed.returncode == 0 else 1
+
+
 def open_paths() -> tuple[set[str], int]:
     """Return paths held by processes and the number of processes not visible to us."""
+    if not PROC_PATH.is_dir():
+        return _open_paths_lsof()
     result: set[str] = set()
     hidden = 0
-    for entry in Path("/proc").glob("[0-9]*"):
+    for entry in PROC_PATH.glob("[0-9]*"):
         try:
             if not (entry / "cmdline").read_bytes():
                 continue  # kernel thread or finished process
