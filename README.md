@@ -609,13 +609,17 @@ Only known qcow2 backing relationships are followed. Use `--image-root`
 for overlays outside the project. Open-file visibility depends on the
 current process namespace and permissions. A restricted or unreadable
 `/proc`, an incomplete process list or a failed descriptor lookup can
-block cleanup. On systems without `/proc`, fixmem reads names from `lsof`.
-An unprivileged query, empty result or warning is treated as incomplete.
+block cleanup. On POSIX systems without `/proc`, fixmem looks for `lsof`
+in the system executable directories. It checks escaped filenames and
+treats ambiguous control characters, truncated output, an unprivileged
+query, an empty result or a warning as incomplete visibility.
 `--allow-unverified-open-files` acknowledges visibility gaps. Paths known
 to be open still stay protected.
 
-Read-only matching and measurement have path-based fallbacks. Where the
-system does not expose allocated blocks, fixmem reports logical bytes and
+Read-only matching and measurement have path-based fallbacks. On Windows,
+fixmem reads file identities directly and excludes directory reparse points
+from traversal. If allocated block counts are unavailable, fixmem reports
+logical bytes and
 credits zero bytes toward a free-space goal. Declaration updates, indexing
 and protected receipts require the corresponding directory descriptors or
 file locks. Removal requires descriptor-relative traversal and deletion.
@@ -625,6 +629,9 @@ between the project root and a selected path blocks that selection, even
 on the same device. Keep other writers out of the selected trees while
 applying a plan. Rechecking directory identities reduces the window for
 concurrent replacements and cannot eliminate every filesystem race.
+If descriptor-relative removal is available but `flock` is missing,
+the exclusive `.fixmem/cleanup.lock` file may survive a process crash.
+Fixmem leaves a replaced lock or state directory untouched.
 
 Workspace and optimizer applies acquire all selected project locks and write
 initial receipts under `.fixmem/receipts/` before the first removal. Set

@@ -7,10 +7,11 @@ import os
 import stat
 import subprocess
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import audit, command_budget, correlation, profiles, safety
+from . import audit, command_budget, correlation, fileio, profiles, safety
 from .budget import checkpoint
 from .fileio import checked_path
 from .patterns import suggestion
@@ -45,45 +46,49 @@ def snapshot_detail(root: Path, *, max_files: int | None = DEFAULT_MAX_FILES,
                     max_memory_mb: float | None = None
                     ) -> tuple[dict[str, dict[str, Any]], bool, list[str], str | None]:
     """Return snapshot metadata, truncation, unreadable paths and stop reason."""
-    root = Path(root).resolve()
+    root = checked_path(root)
     deadline = time.monotonic() + max_seconds if max_seconds is not None else None
     entries: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     stopped_reason: str | None = None
-    stack = [root]
+    stack = [(root, root.lstat())]
     while stack and stopped_reason is None:
         stopped_reason = budget_stop(max_files=max_files, count=len(entries),
                                      deadline=deadline, max_memory_mb=max_memory_mb)
         if stopped_reason:
             break
-        current = stack.pop()
-        try:
-            iterator = os.scandir(current)
-        except OSError as error:
-            errors.append(str(error))
-            continue
-        with iterator:
+        current, expected = stack.pop()
+        with ExitStack() as opened:
+            try:
+                if fileio.PINNED_READS:
+                    directory = opened.enter_context(fileio.pinned_directory(current))
+                    actual = os.fstat(directory)
+                else:
+                    directory = checked_path(current)
+                    actual = directory.lstat()
+                if fileio.linked(actual) or not os.path.samestat(expected, actual):
+                    raise OSError(f"directory changed during snapshot: {current}")
+                iterator = opened.enter_context(os.scandir(directory))
+            except (OSError, ValueError) as error:
+                errors.append(str(error))
+                continue
             for entry in iterator:
                 stopped_reason = budget_stop(max_files=max_files, count=len(entries),
                                              deadline=deadline, max_memory_mb=max_memory_mb)
                 if stopped_reason:
                     break
-                is_dir_link = entry.is_symlink()
-                if entry.name in OBSERVE_SKIP and not is_dir_link:
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            continue
-                    except OSError:
-                        continue
-                relative = Path(entry.path).relative_to(root).as_posix()
+                path = current / entry.name
+                relative = path.relative_to(root).as_posix()
                 try:
-                    info = entry.stat(follow_symlinks=False)
+                    info = fileio.entry_metadata(entry)
                 except OSError as error:
                     errors.append(str(error))
                     continue
-                if stat.S_ISLNK(info.st_mode):
+                if fileio.linked(info):
                     kind = "symlink"
                 elif stat.S_ISDIR(info.st_mode):
+                    if entry.name in OBSERVE_SKIP:
+                        continue
                     kind = "directory"
                 elif stat.S_ISREG(info.st_mode):
                     kind = "file"
@@ -97,7 +102,7 @@ def snapshot_detail(root: Path, *, max_files: int | None = DEFAULT_MAX_FILES,
                     "dev": info.st_dev,
                 }
                 if kind == "directory":
-                    stack.append(Path(entry.path))
+                    stack.append((path, info))
     return entries, stopped_reason is not None, errors, stopped_reason
 
 

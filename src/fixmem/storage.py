@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import accounting, cachefile, compose, mounts, patterns, safety, xdg
-from .fileio import atomic_write, check_parents, checked_path, directory_entries, linked, pinned_directory
+from .fileio import atomic_write, checked_path, directory_entries, linked, pinned_directory
 from .inventory import Inventory
 from .receipts import CleanupReceipt, free_bytes
 from .removal import CheckedTree, LinkUpdates, stamp
@@ -591,17 +591,12 @@ def _write_receipt(path: Path, receipt: dict[str, Any]) -> None:
 
 
 class _CleanupLock:
-    """Exclusive per-project lock on the project folder itself.
-
-    It needs no disk space and the kernel releases it when the process ends,
-    so neither a full disk nor a killed run leaves the project locked.
-    """
+    """Prefer a kernel lock on the project. A fallback file may survive a crash."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
         self._handle: int | None = None
-        self._fallback_path: Path | None = None
-        self._fallback_identity: os.stat_result | None = None
+        self._fallback_parent: os.stat_result | None = None
 
     def acquire(self) -> str | None:
         if not _HAS_DIR_FD:
@@ -611,21 +606,25 @@ class _CleanupLock:
         except ImportError:
             fcntl = None
         if fcntl is None:
-            path = self.root / ".fixmem" / "cleanup.lock"
             try:
-                check_parents(path.parent)
-                path.parent.mkdir(exist_ok=True)
-                check_parents(path)
-                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                with pinned_directory(self.root) as project, \
+                        pinned_directory(Path(".fixmem"), project, create=True) as state:
+                    parent = os.fstat(state)
+                    if (parent.st_dev != os.fstat(project).st_dev
+                            or mounts.descriptor_mount(project) != mounts.descriptor_mount(state)
+                            or not _still_named(self.root / ".fixmem", state)):
+                        return "cleanup-lock-error: unsafe state directory"
+                    self._handle = os.open("cleanup.lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                           0o600, dir_fd=state)
+                    self._fallback_parent = parent
+                    payload = json.dumps({"pid": os.getpid()}).encode("utf-8")
+                    if os.write(self._handle, payload) != len(payload):
+                        raise OSError("incomplete cleanup lock")
+                    if not _still_named(self.root / ".fixmem", state):
+                        raise OSError("cleanup lock directory changed")
             except FileExistsError:
                 return "cleanup-lock-held"
-            except OSError as error:
-                return f"cleanup-lock-error: {error}"
-            self._fallback_path, self._fallback_identity = path, os.fstat(handle)
-            try:
-                with os.fdopen(handle, "wb") as stream:
-                    stream.write(json.dumps({"pid": os.getpid()}).encode("utf-8"))
-            except OSError as error:
+            except (OSError, ValueError) as error:
                 self.release()
                 return f"cleanup-lock-error: {error}"
             return None
@@ -643,19 +642,24 @@ class _CleanupLock:
         return None
 
     def release(self) -> None:
-        if self._handle is not None:
+        if self._handle is None:
+            return
+        try:
+            if self._fallback_parent is not None:
+                # Keep the original file open through the identity check so
+                # an unlinked inode cannot be reused by a different owner.
+                with pinned_directory(self.root / ".fixmem") as state:
+                    current = os.stat("cleanup.lock", dir_fd=state, follow_symlinks=False)
+                    if (os.path.samestat(self._fallback_parent, os.fstat(state))
+                            and os.path.samestat(os.fstat(self._handle), current)
+                            and current.st_nlink == 1):
+                        os.unlink("cleanup.lock", dir_fd=state)
+        except (OSError, ValueError):
+            pass
+        finally:
             os.close(self._handle)
             self._handle = None
-        if self._fallback_path is not None and self._fallback_identity is not None:
-            try:
-                check_parents(self._fallback_path)
-                current = self._fallback_path.lstat()
-                if not linked(current) and os.path.samestat(self._fallback_identity, current):
-                    self._fallback_path.unlink()
-            except OSError:
-                pass
-            self._fallback_path = None
-            self._fallback_identity = None
+            self._fallback_parent = None
 
 
 _DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)

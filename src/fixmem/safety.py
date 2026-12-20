@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import struct
@@ -221,7 +222,7 @@ def content_problem(path: Path, *, allow_databases: bool = False,
                     return "nested-repository"
                 if protected_name(name):
                     return "protected-path"
-                info = entry.stat(follow_symlinks=False)
+                info = fileio.entry_metadata(entry)
                 if info.st_dev != expected.st_dev:
                     return "foreign-mount"
                 if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -403,26 +404,79 @@ class DiskImages:
 
 PROC_PATH = Path("/proc")
 
+# Even in NUL-delimited output lsof quotes bytes in names. Decode the
+# filesystem bytes before applying the platform's filename encoding.
+_LSOF_ESCAPES = {b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r", b"t": b"\t", b"\\": b"\\"}
+_LSOF_ESCAPE = re.compile(rb"\\(x[0-9a-fA-F]{2}|.?)", re.DOTALL)
+_LSOF_CARET = re.compile(rb"\^([A-_])")
+_LSOF_QUOTE = re.compile(rb"[\x01-\x1f\\\x7f-\xff]")
+_LSOF_SPELLING = {bytes([i]): bytes([ord("^"), i + 64]) for i in range(1, 32)}
+_LSOF_SPELLING.update({value: b"\\" + key for key, value in _LSOF_ESCAPES.items()})
+
+
+def _lsof_names(raw: bytes) -> tuple[set[bytes], bool]:
+    certain = True
+
+    def unquote(match: re.Match[bytes]) -> bytes:
+        nonlocal certain
+        token = match[1]
+        if token in _LSOF_ESCAPES:
+            return _LSOF_ESCAPES[token]
+        if len(token) == 3:
+            value = int(token[1:], 16)
+            if value not in (0, ord("/")):
+                return bytes([value])
+        certain = False
+        return match[0]
+
+    literal = _LSOF_ESCAPE.sub(unquote, raw)
+    if not _LSOF_CARET.search(raw):
+        return {literal}, certain
+    # A printable "^A" and byte 1 look identical. Keep both spellings
+    # and treat the query as incomplete even if lsof exited successfully.
+    controls = _LSOF_CARET.sub(lambda match: bytes([match[1][0] - 64]), raw)
+    return {literal, _LSOF_ESCAPE.sub(unquote, controls), raw}, False
+
+
+def _open_in_tree(path: Path, ordered: list[str]) -> bool:
+    value = str(path)
+    if _covered(value, ordered):
+        return True
+    # A name can mix any number of literal carets and control bytes.
+    # Compare its C-locale spelling instead of expanding every permutation.
+    spelling = os.fsdecode(_LSOF_QUOTE.sub(
+        lambda m: _LSOF_SPELLING.get(m[0]) or b"\\x%02x" % m[0][0], os.fsencode(value)
+    ))
+    return spelling != value and _covered(spelling, ordered)
+
 
 def _open_paths_lsof() -> tuple[set[str], int]:
-    executable = shutil.which("lsof")
+    if os.name != "posix":
+        return set(), 1
+    executable = shutil.which("lsof", path=os.defpath + ":/usr/sbin:/sbin")
     if not executable:
         return set(), 1
     try:
         completed = subprocess.run(
             [executable, "-nP", "-F0n"],
-            capture_output=True, timeout=15, check=False,
+            capture_output=True, timeout=15, check=False, env=dict(os.environ, LC_ALL="C"),
         )
     except (OSError, subprocess.SubprocessError):
         return set(), 1
     result: set[str] = set()
+    certain = completed.stdout.rstrip(b"\n").endswith(b"\0")
     for field in completed.stdout.split(b"\0"):
         field = field.lstrip(b"\n")
         if field.startswith(b"n/"):
-            result.add(os.path.realpath(os.fsdecode(field[1:])))
+            names, clear = _lsof_names(field[1:])
+            certain &= clear
+            for name in names:
+                path = os.fsdecode(name)
+                result.add(path)
+                result.add(os.path.realpath(path))
     # A successful query may still expose only the current user's processes.
     verified = (getattr(os, "geteuid", lambda: None)() == 0 and completed.returncode == 0
-                and not completed.stderr and bool(result))
+                and not completed.stderr and bool(result) and certain)
     return result, 0 if verified else 1
 
 
@@ -498,7 +552,7 @@ class ProcessSnapshot:
         return "incomplete" if self.observed[1] else "complete"
 
     def in_use(self, path: Path) -> bool | None:
-        if _covered(str(path), self.ordered):
+        if _open_in_tree(path, self.ordered):
             return True
         return None if self.observed[1] else False
 
@@ -516,7 +570,7 @@ def check_candidate(path: Path, relative: str, entry: dict[str, Any], *, git: Gi
         return reason
     if git.tracks(path):
         return "git-tracked"
-    if _covered(str(path), opened):
+    if _open_in_tree(path, opened):
         return "open-by-process"
     reason = content_problem(path, allow_databases=is_tool_cache(path, entry["disposition"]), manifest=manifest)
     if reason is None and entry["disposition"] == "temporary" and entry["cleanup"] == "after-success":

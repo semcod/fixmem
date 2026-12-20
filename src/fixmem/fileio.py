@@ -23,6 +23,13 @@ def linked(info: os.stat_result) -> bool:
     )
 
 
+def entry_metadata(entry: os.DirEntry) -> os.stat_result:
+    """Windows DirEntry.stat omits device, inode and link count."""
+    if os.name == "nt":
+        return os.lstat(entry.path)
+    return entry.stat(follow_symlinks=False)
+
+
 def check_parents(path: Path) -> None:
     for folder in reversed(path.absolute().parents):
         if linked(folder.lstat()):
@@ -184,7 +191,7 @@ def directory_entries(directory: Path) -> Generator[tuple[str, bool, bool], None
         with os.scandir(directory) as entries:
             for entry in entries:
                 checkpoint()
-                info = entry.stat(follow_symlinks=False)
+                info = entry_metadata(entry)
                 is_link = linked(info)
                 yield entry.name, stat.S_ISDIR(info.st_mode) and not is_link, is_link
 

@@ -88,3 +88,10 @@ protocols, aggregate pressure and local event export against the acceptance
 criteria. Keep the existing default CLI behavior. PLF-001 and PLF-004 retain
 their rollout and external adoption work. No posting events to another
 service, unattended daemon, approval grant or application to a host.
+
+The December 20 continuation starts at `00c863a`. Recheck the remaining
+acceptance gaps in the supplied checklist. Exercise FM-111, FM-306 and
+FM-407 against available system capabilities, including isolated Windows
+Python tests under Wine. Check conflict handling and local package gates
+for FM-213, FM-403 and FM-406. Keep native platform sign-off, the upstream
+cache decision, CI rollout and release in PLF-003 and PLF-005.

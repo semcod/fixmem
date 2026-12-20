@@ -42,6 +42,8 @@
 - CLI project-root detection recognizes repository manifests without requiring `.cache`
 
 ### Fixed
+- Read Windows file identities with a direct metadata lookup so a regular child stays on the correct volume. Treat reparse points as links in snapshots.
+- Protect open names escaped by `lsof` and report ambiguous results as incomplete. Anchor the fallback cleanup lock to the checked directory.
 - Exclude paths below bind mounts, recheck moved parent directories and refuse removal on systems with only path-based operations.
 - Share observed process use across classification and explanation, including open descendants and incomplete visibility.
 - Count source exclusions and parse errors, and detect an empty file replaced during a read.
