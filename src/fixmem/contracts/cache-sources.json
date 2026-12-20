@@ -1,0 +1,11 @@
+{
+  "format": "wellmanifest.cache/v1",
+  "sha256": {
+    "cache/schema/project-cache.schema.json": "f56619506d20ed1703b5409e8b7675e56798388393dbd09bb4ab546481928d2f",
+    "wellman/src/wellman/schemas/project-cache.schema.json": "f56619506d20ed1703b5409e8b7675e56798388393dbd09bb4ab546481928d2f",
+    "cache/spec/CACHE.md": "1b2d6a5e1af45bf6a517ace79b38552114e5144a2d80c100c03dd14d911faf4e",
+    "cache/standard/cache_check.py": "6509fdf9a83cb999e6c35fcae846f46146a044268a54e923374094a2f9b58abb",
+    "wellman/src/wellman/cache_pack_checker.py": "dbb8e03bd5614e43533edc11985a338f34f4df3f07776ba80366dd3494c0100d",
+    "cache/examples/artifacts.cache": "335ad60dd7d3b83157d534592b36f9810adb391ef0a7d3a6dbeffc59676a4722"
+  }
+}

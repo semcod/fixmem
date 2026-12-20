@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import tempfile
+import re
+import stat
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable
+
+from . import patterns
+from .fileio import UNCHECKED, atomic_write, checked_path, file_revision, json_bytes, linked, open_regular, pinned_directory
+from .inventory import Inventory
 
 SCHEMA = "wellmanifest.cache/v1"
 ENTRY_FIELDS = {"pattern", "kind", "disposition", "cleanup", "reason"}
@@ -138,9 +145,8 @@ def validate_document(document: object, source: str = ".cache") -> list[dict[str
         findings.append(finding("CACHE-SCHEMA-003", f"schema must be {SCHEMA}", source))
     if "project" in document:
         project = document["project"]
-        if (not isinstance(project, str) or not 1 <= len(project) <= 128
-                or any(c.isspace() for c in project)):
-            findings.append(finding("CACHE-SCHEMA-004", "project must be a bounded identifier", source))
+        if not isinstance(project, str) or not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", project):
+            findings.append(finding("CACHE-SCHEMA-004", "project must match [A-Za-z0-9_.:/-]{1,128}", source))
     entries = document.get("entries")
     if not isinstance(entries, list):
         findings.append(finding("CACHE-SCHEMA-005", "entries must be an array", source))
@@ -165,11 +171,13 @@ def validate_document(document: object, source: str = ".cache") -> list[dict[str
         if not isinstance(pattern, str) or not pattern.strip() or len(pattern) > 512:
             findings.append(finding("CACHE-PATH-001", "pattern must be a non-empty bounded string", location))
         else:
-            if pattern.startswith("/") or "\\" in pattern:
+            if pattern.startswith("/") or "\\" in pattern or (len(pattern) > 1 and pattern[1] == ":"):
                 findings.append(finding("CACHE-PATH-002", "pattern must be relative POSIX", location))
             parts = pattern.split("/")
-            if ".." in parts or any(part == "" for part in parts):
-                findings.append(finding("CACHE-PATH-003", "pattern cannot contain empty or parent segments", location))
+            if any(part in {"", ".", ".."} or "\x00" in part for part in parts):
+                findings.append(finding("CACHE-PATH-003", "pattern contains a noncanonical path component", location))
+            if any("**" in part and part != "**" for part in parts):
+                findings.append(finding("CACHE-PATH-006", "** must be an entire component", location))
             if pattern == ".cache":
                 findings.append(finding("CACHE-PATH-004", "pattern cannot target .cache itself", location))
             if any(pattern == prefix or pattern.startswith(prefix + "/")
@@ -178,47 +186,115 @@ def validate_document(document: object, source: str = ".cache") -> list[dict[str
             if pattern in seen:
                 findings.append(finding("CACHE-DUPLICATE-001", "duplicate pattern", location))
             seen.add(pattern)
-        if kind not in KINDS:
+        if not isinstance(kind, str) or kind not in KINDS:
             findings.append(finding("CACHE-POLICY-001", "invalid kind", location))
-        if disposition not in DISPOSITIONS:
+        if not isinstance(disposition, str) or disposition not in DISPOSITIONS:
             findings.append(finding("CACHE-POLICY-002", "invalid disposition", location))
-        if cleanup not in CLEANUP:
+        if not isinstance(cleanup, str) or cleanup not in CLEANUP:
             findings.append(finding("CACHE-POLICY-003", "invalid cleanup policy", location))
-        if disposition in DISPOSITIONS and cleanup in CLEANUP and cleanup not in ALLOWED_CLEANUP[disposition]:
+        if (isinstance(disposition, str) and disposition in DISPOSITIONS
+                and isinstance(cleanup, str) and cleanup in CLEANUP and cleanup not in ALLOWED_CLEANUP[disposition]):
             findings.append(finding("CACHE-POLICY-004", f"cleanup {cleanup} is not allowed for {disposition}", location))
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 240 or "\n" in reason:
             findings.append(finding("CACHE-SCHEMA-009", "reason must be a single bounded line", location))
     return findings
 
 
-def load_cache(root: Path) -> dict[str, Any]:
-    path = Path(root) / ".cache"
-    if not path.is_file() or path.is_symlink():
-        raise ValueError(f"missing regular .cache file: {path}")
-    raw = path.read_text(encoding="utf-8")
+class DeclarationDirectory(ValueError):
+    """A project already uses .cache as a storage directory."""
+
+    code = "CACHE-DIRECTORY-CONFLICT"
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.message = f"directory occupies declaration path: {path}"
+        super().__init__(f"{self.code}: {self.message}")
+
+    def finding(self) -> dict[str, str]:
+        return finding(self.code, self.message, str(self.path))
+
+
+def declaration_kind(path: Path) -> str | None:
+    """Inspect an occupied declaration name without following links or opening it."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if linked(info):
+        return "link"
+    if stat.S_ISDIR(info.st_mode):
+        return "directory"
+    return "file" if stat.S_ISREG(info.st_mode) else "special"
+
+
+def _check_file(path: Path) -> None:
+    kind = declaration_kind(path)
+    if kind == "directory":
+        raise DeclarationDirectory(path)
+    if kind in {"link", "special"}:
+        raise ValueError(f"refusing linked or special declaration: {path}")
+
+
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON field in declaration: {key}")
+        result[key] = value
+    return result
+
+
+def _read_document(path: Path) -> tuple[dict[str, Any], str]:
+    _check_file(path)
+    try:
+        with open_regular(path) as stream:
+            data = json_bytes(stream)
+            raw = data.decode("utf-8")
+    except FileNotFoundError as error:
+        raise ValueError(f"missing regular .cache file: {path}") from error
     if raw.startswith("\ufeff"):
         raise ValueError("UTF-8 BOM is forbidden in .cache")
     if "\r" in raw:
         raise ValueError("only LF line endings are canonical in .cache")
-    document = json.loads(raw)
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_fields), hashlib.sha256(data).hexdigest()
+    except RecursionError as error:
+        raise ValueError("declaration nesting exceeds parser limits") from error
+
+
+def load_cache(root: Path) -> dict[str, Any]:
+    return load_snapshot(root)[0]
+
+
+def load_snapshot(root: Path) -> tuple[dict[str, Any], str]:
+    """Return a validated declaration and the digest of the bytes actually parsed."""
+    path = checked_path(root) / ".cache"
+    document, digest = _read_document(path)
     findings = validate_document(document, str(path))
     if findings:
         raise ValueError("; ".join(f"{item['code']} {item['path']}: {item['message']}" for item in findings))
-    return document
+    return document, digest
 
 
 def validate_path(path: Path) -> dict[str, Any]:
-    path = Path(path)
-    target = path / ".cache" if path.is_dir() else path
+    return validated_snapshot(path)[0]
+
+
+def validated_snapshot(path: Path) -> tuple[dict[str, Any], dict[str, Any] | None, str | None]:
+    """Report only the declaration and hash belonging to the bytes just validated."""
+    target = Path(path)
     try:
-        document = load_cache(target.parent) if target.name == ".cache" else None
-        if document is None:
-            raw = target.read_text(encoding="utf-8")
-            document = json.loads(raw)
+        path = checked_path(path, allow_missing=True)
+        target = path / ".cache" if path.name != ".cache" and path.is_dir() else path
+        document, digest = _read_document(target)
         findings = validate_document(document, str(target))
-    except (OSError, ValueError, json.JSONDecodeError) as error:
-        return {"passed": False, "file": str(target), "findings": [finding("CACHE-001", str(error), str(target))]}
-    return {"passed": not findings, "file": str(target), "schema": SCHEMA, "findings": findings}
+    except DeclarationDirectory as error:
+        return {"passed": False, "file": str(target), "findings": [error.finding()]}, None, None
+    except (OSError, ValueError) as error:
+        result = {"passed": False, "file": str(target), "findings": [finding("CACHE-001", str(error), str(target))]}
+        return result, None, None
+    result = {"passed": not findings, "file": str(target), "schema": SCHEMA, "findings": findings}
+    return (result, None, None) if findings else (result, document, digest)
 
 
 def default_entries(profile: str = "generic") -> list[dict[str, Any]]:
@@ -229,30 +305,44 @@ def default_entries(profile: str = "generic") -> list[dict[str, Any]]:
     raise ValueError(f"unknown cache profile: {profile}")
 
 
-def _atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+@contextmanager
+def declaration_lock(root: Path):
+    """Lock the stable directory inode across read, merge and atomic replacement."""
+    # Report storage conflicts even where writers are unavailable. Writers
+    # check again under the lock before reading or publishing a replacement.
+    _check_file(root / ".cache")
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(temporary, 0o644)
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        import fcntl
+    except ImportError as error:
+        raise ValueError("declaration updates require advisory file locks") from error
+    with pinned_directory(root.absolute(), create=True) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
 
 
 def write_cache(root: Path, entries: Iterable[dict[str, Any]], *, project: str | None = None,
-                merge: bool = False, force: bool = False) -> dict[str, Any]:
-    root = Path(root)
+                merge: bool = False, force: bool = False, expected_sha256=UNCHECKED) -> dict[str, Any]:
+    root = checked_path(root, allow_missing=True)
+    with declaration_lock(root):
+        return _write_locked(root, entries, project=project, merge=merge, force=force,
+                             expected_sha256=expected_sha256)
+
+
+def _write_locked(root: Path, entries: Iterable[dict[str, Any]], *, project: str | None = None,
+                  merge: bool = False, force: bool = False, expected_sha256=UNCHECKED) -> dict[str, Any]:
     path = root / ".cache"
+    _check_file(path)
+    existing = None
     new_entries = list(entries)
-    if path.exists() and not force:
+    revision = file_revision(path)
+    if expected_sha256 is not UNCHECKED and expected_sha256 != revision:
+        raise ValueError(f"declaration changed after preview: {path}")
+    if revision is not None and not force:
         if not merge:
             raise FileExistsError(f".cache already exists: {path}; use --merge or --force")
-        existing = load_cache(root)
+        existing, loaded = load_snapshot(root)
+        if loaded != revision:
+            raise ValueError(f"declaration changed during merge: {path}")
         merged = {entry["pattern"]: entry for entry in existing["entries"]}
         for entry in new_entries:
             merged[entry["pattern"]] = entry
@@ -260,12 +350,15 @@ def write_cache(root: Path, entries: Iterable[dict[str, Any]], *, project: str |
         if project is None:
             project = existing.get("project")
     document: dict[str, Any] = {"schema": SCHEMA, "entries": new_entries}
-    if project:
+    if project is not None:
         document["project"] = project
     findings = validate_document(document, str(path))
     if findings:
         raise ValueError("; ".join(f"{item['code']} {item['path']}: {item['message']}" for item in findings))
-    _atomic_write(path, json.dumps(document, indent=2, ensure_ascii=False) + "\n")
+    if document == existing:
+        return document
+    atomic_write(path, json.dumps(document, indent=2, ensure_ascii=False) + "\n", mode=0o644,
+                 expected_sha256=revision)
     return document
 
 
@@ -273,30 +366,53 @@ def add_entry(root: Path, entry: dict[str, Any], *, project: str | None = None) 
     return write_cache(root, [entry], project=project, merge=True)
 
 
-def match_entries(root: Path, document: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    root = Path(root).resolve()
+def kinds_match(path: Path, entries: Iterable[dict[str, Any]]) -> bool:
+    try:
+        info = path.lstat()
+        mode = info.st_mode
+    except OSError:
+        return False
+    if linked(info) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+        return False
+    kind = "directory" if stat.S_ISDIR(mode) else "file"
+    return all(entry["kind"] in {"any", kind} for entry in entries)
+
+
+def retention_reason(root: Path, relative: str, *, include_manual: bool = True) -> str | None:
+    """Check only the path and its ancestors, without a project-wide glob."""
+    if not os.path.lexists(root / ".cache"):
+        return None
+    try:
+        document = load_cache(root)
+    except (OSError, ValueError):
+        return "invalid-declaration"
+    path = Path(relative)
+    for entry in document["entries"]:
+        if entry["disposition"] in {"generated", "temporary"} and (
+                include_manual or entry["cleanup"] != "manual"):
+            continue
+        if any(patterns.matches(entry["pattern"], p.as_posix()) for p in (path, *path.parents) if p.parts):
+            return "retained-declaration" if entry["cleanup"] != "manual" else "manual-review"
+    return None
+
+
+def retained_paths(matches: dict[str, list[dict[str, Any]]], *, include_manual: bool) -> set[str]:
+    """Policy applies to the whole matched path, including every descendant."""
+    return {path for path, entries in matches.items() if any(
+        item["disposition"] not in {"generated", "temporary"}
+        or (not include_manual and item["cleanup"] == "manual")
+        for item in entries
+    )}
+
+
+def match_entries(root: Path, document: dict[str, Any] | None = None, *,
+                  inventory: Inventory | None = None) -> list[dict[str, Any]]:
+    root = checked_path(root)
     document = document or load_cache(root)
-    results: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
-    for entry in document.get("entries", []):
-        pattern = entry["pattern"]
-        if pattern.startswith("/") or ".." in pattern.split("/"):
-            continue
-        try:
-            matches = sorted(root.glob(pattern))
-        except (OSError, ValueError):
-            continue
-        for path in matches:
-            try:
-                relative = path.relative_to(root).as_posix()
-            except ValueError:
-                continue
-            if relative == ".git" or relative.startswith((".git/", ".subactor/", ".worktrees/")):
-                continue
-            key = (relative, pattern)
-            if key in seen:
-                continue
-            seen.add(key)
-            results.append({"path": relative, "pattern": pattern, "entry": entry,
-                            "exists": path.exists(), "is_symlink": path.is_symlink()})
-    return results
+    entries = document.get("entries", [])
+    names = [entry["pattern"] for entry in entries]
+    return [
+        {"path": relative, "pattern": names[i], "entry": entries[i],
+         "exists": exists, "is_symlink": linked}
+        for i, relative, exists, linked in sorted(patterns.expand(root, names, inventory))
+    ]

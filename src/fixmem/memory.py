@@ -4,10 +4,87 @@ from __future__ import annotations
 
 import os
 import re
+import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 _VMSWAP = re.compile(r"^VmSwap:\s*(\d+)\s*kB\b", re.IGNORECASE | re.MULTILINE)
+
+
+def normalize_peak(value: int, system: str) -> int | None:
+    """Convert the platform's getrusage high-water mark to bytes."""
+    if value <= 0:
+        return None
+    if system == "darwin":
+        return value
+    if system.startswith(("linux", "freebsd")):
+        return value * 1024
+    return None
+
+
+@lru_cache(maxsize=1)
+def _working_set_query():
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        # PROCESS_MEMORY_COUNTERS starts with two DWORDs and eight SIZE_Ts.
+        _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD),
+                    ("peak", ctypes.c_size_t), ("current", ctypes.c_size_t),
+                    ("quota_and_pagefile", ctypes.c_size_t * 6)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    query = kernel.K32GetProcessMemoryInfo
+    query.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    query.restype = wintypes.BOOL
+
+    def sample():
+        counters = Counters(cb=ctypes.sizeof(Counters))
+        if not query(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+            return 0, 0
+        return counters.current, counters.peak
+
+    return sample
+
+
+def _working_set() -> tuple[int, int]:
+    try:
+        return _working_set_query()()
+    except (AttributeError, ImportError, OSError):
+        return 0, 0
+
+
+def peak_rss_bytes() -> int | None:
+    """Prefer the Linux high-water mark since exec, independent of the launcher."""
+    if sys.platform == "win32":
+        return _working_set()[1] or None
+    if sys.platform == "linux":
+        try:
+            for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+                if line.startswith("VmHWM:"):
+                    return normalize_peak(int(line.split()[1]), sys.platform)
+        except (OSError, ValueError, IndexError):
+            pass
+    try:
+        import resource
+        return normalize_peak(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, sys.platform)
+    except (ImportError, OSError):
+        return None
+
+
+def resident_bytes() -> int:
+    """Sample current RSS or use a conservative peak where only that is known."""
+    if sys.platform == "win32":
+        return _working_set()[0]
+    if sys.platform == "linux":
+        try:
+            pages = int(Path("/proc/self/statm").read_text(encoding="ascii").split()[1])
+            return pages * os.sysconf("SC_PAGE_SIZE")
+        except (OSError, ValueError, IndexError):
+            pass
+    return peak_rss_bytes() or 0
 
 
 def parse_proc_status_vmswap_bytes(text: str) -> int:
@@ -22,6 +99,8 @@ def parse_proc_status_vmswap_bytes(text: str) -> int:
 
 def read_meminfo(path: Path = Path("/proc/meminfo")) -> dict[str, int]:
     values: dict[str, int] = {}
+    if sys.platform != "linux" and path == Path("/proc/meminfo"):
+        return values
     try:
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             key, sep, rest = line.partition(":")
@@ -36,6 +115,8 @@ def read_meminfo(path: Path = Path("/proc/meminfo")) -> dict[str, int]:
 
 
 def read_swappiness(path: Path = Path("/proc/sys/vm/swappiness")) -> int | None:
+    if sys.platform != "linux" and path == Path("/proc/sys/vm/swappiness"):
+        return None
     try:
         return int(path.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
@@ -43,6 +124,8 @@ def read_swappiness(path: Path = Path("/proc/sys/vm/swappiness")) -> int | None:
 
 
 def read_pressure(resource: str = "memory", kind: str = "full") -> float | None:
+    if sys.platform != "linux":
+        return None
     try:
         for line in Path("/proc/pressure").joinpath(resource).read_text().splitlines():
             if line.startswith(kind + " "):
@@ -103,6 +186,8 @@ def _read_int(path: Path) -> int:
 
 def scan_process_memory(limit: int = 25) -> list[dict[str, Any]]:
     rows = []
+    if sys.platform != "linux":
+        return rows
     proc = Path("/proc")
     for entry in proc.glob("[0-9]*"):
         pid = entry.name

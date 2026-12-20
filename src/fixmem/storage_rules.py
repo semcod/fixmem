@@ -72,7 +72,7 @@ def decide_file(row: dict) -> dict:
             "Plik jest aktywnym swapem.",
         )
         next_step = "Zachowaj; zmiana swapu wymaga osobnej procedury administracyjnej."
-    elif row.get("open_pids"):
+    elif row.get("open_pids") or row.get("open_by_process"):
         decision, rule, reason = (
             "protected",
             "OPEN_OR_MAPPED",
@@ -197,7 +197,7 @@ def decide_file(row: dict) -> dict:
         "reasons": reasons,
         "next_step": next_step,
         "dependency_status": "active"
-        if row.get("open_pids") or row.get("active_swap")
+        if row.get("open_pids") or row.get("open_by_process") or row.get("active_swap")
         else "unverified",
         "automatic_delete": False,
         "reclaimable_bytes": None,

@@ -74,5 +74,34 @@ class AnalysisTests(unittest.TestCase):
         self.assertGreater(payload["summary"]["candidates"], 0)
 
 
+class DestinationTests(unittest.TestCase):
+    def test_extract_destination_only(self):
+        findings = analysis._analyze_python("write.py", """
+base = Path("runtime")
+out = base / "custom-index"
+out.mkdir()
+(out / "data.bin").write_text(".pytest_cache")
+open(file="other/data.bin", mode="wb")
+Path("read.txt").open("r")
+Path("write.txt").open("w")
+os.rename("input", "renamed")
+Path("a").replace("b")
+unknown.write_text("build")
+open("../outside", "w")
+""")
+        self.assertEqual({row["path"] for row in findings}, {
+            "runtime/custom-index", "runtime/custom-index/data.bin", "other/data.bin",
+            "write.txt", "renamed", "b",
+        })
+        self.assertTrue(all(row["reviewRequired"] and row["cleanup"] == "never"
+                            and row["disposition"] == "evidence" for row in findings))
+
+    def test_unknown_text_destinations_and_payload(self):
+        rows = analysis._analyze_text("x.ts", "fs.writeFileSync('custom/data', 'build')", "typescript")
+        self.assertEqual([row["path"] for row in rows], ["custom/data"])
+        rows = analysis._analyze_text("x.sh", "mkdir -p runtime/vectors # build", "shell")
+        self.assertEqual([row["path"] for row in rows], ["runtime/vectors"])
+
+
 if __name__ == "__main__":
     unittest.main()

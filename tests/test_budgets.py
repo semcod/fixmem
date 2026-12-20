@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from fixmem import index, observe  # noqa: E402
+from fixmem import fileio, index, observe  # noqa: E402
 
 
 class BudgetTests(unittest.TestCase):
@@ -28,6 +28,7 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(report["stoppedReason"], "max-memory")
         self.assertEqual(report["exitCode"], 0)
 
+    @unittest.skipUnless(fileio.PINNED_READS, "requires a persistent inventory")
     def test_index_memory_budget_stops_before_scan(self):
         report = index.build_index(self.root, max_memory_mb=0)
         self.assertTrue(report["truncated"])
@@ -47,6 +48,7 @@ class BudgetTests(unittest.TestCase):
         self.assertFalse(payload["complete"])
         self.assertEqual(payload["stoppedReason"], "max-seconds")
 
+    @unittest.skipUnless(fileio.PINNED_REMOVAL, "requires a protected benchmark database")
     def test_benchmark_cold_warm_and_cleanup(self):
         report = index.benchmark(self.root)
         self.assertEqual(report["schema"], "fixmem.benchmark/v1")
@@ -64,6 +66,11 @@ class BudgetTests(unittest.TestCase):
             [sys.executable, "-m", "fixmem", "bench", str(self.root), "--json"],
             capture_output=True, text=True, check=False, env=env,
         )
+        if not fileio.PINNED_REMOVAL:
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("descriptor-relative removal", result.stdout + result.stderr)
+            self.assertFalse((self.root / ".fixmem").exists())
+            return
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         payload = json.loads(result.stdout)
         self.assertEqual(payload["schema"], "fixmem.benchmark/v1")

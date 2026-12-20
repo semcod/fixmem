@@ -26,9 +26,9 @@ class ReproTests(unittest.TestCase):
         (self.root / "build.py").write_text(
             "from pathlib import Path\n"
             "Path('.pytest_cache').mkdir(exist_ok=True)\n"
-            "Path('.pytest_cache/state').write_text('new')\n"
+            "Path('.pytest_cache/state').write_text('old')\n"
             "Path('__pycache__').mkdir(exist_ok=True)\n"
-            "Path('__pycache__/mod.pyc').write_bytes(b'new')\n"
+            "Path('__pycache__/mod.pyc').write_bytes(b'old')\n"
             "Path('output.txt').write_text('built')\n"
         )
 

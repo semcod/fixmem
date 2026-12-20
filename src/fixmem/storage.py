@@ -6,13 +6,20 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import stat
+import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack, closing, nullcontext
 from pathlib import Path
 from typing import Any
 
-from . import cachefile, safety
+from . import accounting, cachefile, compose, mounts, patterns, safety, xdg
+from .fileio import PINNED_REMOVAL, atomic_write, checked_path, directory_entries, linked, pinned_directory
+from .inventory import Inventory
+from .receipts import CleanupReceipt, free_bytes
+from .removal import CheckedTree, LinkUpdates, stamp
 
 
 def _safe_relative(root: Path, relative: str) -> Path | None:
@@ -20,44 +27,23 @@ def _safe_relative(root: Path, relative: str) -> Path | None:
     if not relative or relative.startswith("/") or ".." in relative.split("/"):
         return None
     candidate = root / relative
-    if candidate == root or candidate.parent.resolve() != candidate.parent:
+    try:
+        if candidate == root or candidate.parent.resolve(strict=True) != candidate.parent:
+            return None
+    except (OSError, RuntimeError):
         return None
     return candidate
 
 
 def measure_path(path: Path) -> dict[str, int]:
-    path = Path(path)
+    """Count names for one path, with no in-memory inode set for single-link files."""
+    usage = accounting.Usage()
     try:
-        info = os.lstat(path)
-    except OSError:
-        return {"files": 0, "logical_bytes": 0, "allocated_bytes": 0, "owned_allocated_bytes": 0}
-    if stat.S_ISLNK(info.st_mode):
-        return {"files": 1, "logical_bytes": info.st_size, "allocated_bytes": info.st_blocks * 512,
-                "owned_allocated_bytes": info.st_blocks * 512 if info.st_nlink == 1 else 0}
-    if not stat.S_ISDIR(info.st_mode):
-        return {"files": 1, "logical_bytes": info.st_size, "allocated_bytes": info.st_blocks * 512,
-                "owned_allocated_bytes": info.st_blocks * 512 if info.st_nlink == 1 else 0}
-    files = logical = allocated = owned = 0
-    seen: set[tuple[int, int]] = set()
-    for current, dirs, names in os.walk(path, followlinks=False):
-        for name in names:
-            file_path = Path(current) / name
-            try:
-                child = os.lstat(file_path)
-            except OSError:
-                continue
-            if not stat.S_ISREG(child.st_mode):
-                continue
-            files += 1
-            logical += child.st_size
-            allocated += child.st_blocks * 512
-            key = (child.st_dev, child.st_ino)
-            if key not in seen:
-                seen.add(key)
-                if child.st_nlink == 1:
-                    owned += child.st_blocks * 512
-    return {"files": files, "logical_bytes": logical, "allocated_bytes": allocated,
-            "owned_allocated_bytes": owned}
+        for _, size, allocated, links, _, _ in accounting.live_files(Path(path).absolute()):
+            usage.add(size, allocated, links)
+    except (OSError, ValueError):
+        pass
+    return usage.report()
 
 
 def storage_status(root: Path) -> dict[str, Any]:
@@ -84,7 +70,7 @@ DISCOVERY_SKIP = {
 PROJECT_MARKERS = (
     ".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod",
     "composer.json", "pom.xml", "build.gradle", "build.gradle.kts", "Makefile",
-    "setup.py", "setup.cfg",
+    "setup.py", "setup.cfg", *compose.FILES,
 )
 
 
@@ -98,35 +84,19 @@ def has_project_marker(path: Path) -> bool:
     return False
 
 
-def _is_project_directory(path: Path) -> bool:
-    cache = path / ".cache"
-    try:
-        if cache.is_file() or cache.is_symlink():
-            return True
-    except OSError:
-        pass
-    return has_project_marker(path)
-
-
-def _has(path: Path, name: str) -> bool:
-    try:
-        return os.path.lexists(path / name)
-    except OSError:
-        return False
-
-
 def _has_cache(path: Path) -> bool:
-    cache = path / ".cache"
-    return cache.is_file() or cache.is_symlink()
+    return cachefile.declaration_kind(path / ".cache") not in (None, "directory")
 
 
 def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = True,
-                      include_nested: bool = False) -> list[Path]:
+                      include_nested: bool = False, inventory: Inventory | None = None) -> list[Path]:
     """Find project roots.
 
-    With ``require_cache=True`` only directories with a regular .cache are
-    returned.  With ``require_cache=False`` Git repositories and projects with
-    common manifests are included even when they have no .cache yet.  A folder
+    An occupied declaration path is included even when it cannot be
+    validated. A storage directory on a workspace container does not
+    hide the projects grouped beneath it.
+    With ``require_cache=False`` Git repositories and projects with
+    common manifests are included even when they have no .cache yet. A folder
     with a manifest that only groups such projects is not a project itself.
     ``include_nested`` also returns projects inside a project or repository
     (monorepos) instead of stopping at the outer root.
@@ -137,13 +107,15 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
 
     def walk(current: Path, depth: int) -> list[Path]:
         found: list[Path] = []
-        has_cache = _has_cache(current)
+        kind = cachefile.declaration_kind(current / ".cache")
+        conflict = kind == "directory"
+        has_cache = kind is not None and not conflict
         is_git = safety.has_git_repository_marker(current)
-        if has_cache:
+        if has_cache or (conflict and is_git):
             found.append(current)
             if not include_nested:
                 return found
-        elif is_git and depth and require_cache:
+        elif is_git and depth and require_cache and not include_nested:
             return []
         elif is_git and (depth or not require_cache):
             if not require_cache:
@@ -153,48 +125,81 @@ def discover_projects(root: Path, *, max_depth: int = 4, require_cache: bool = T
             elif not include_nested:
                 return []
         if depth < max_depth:
-            try:
-                entries = sorted(current.iterdir(), key=lambda item: item.name)
-            except OSError:
-                entries = []
-            for entry in entries:
-                if entry.name.startswith(".") or entry.name in DISCOVERY_SKIP:
+            names = (inventory.children(current, "directory") if inventory is not None else
+                     (name for name, folder, link in directory_entries(current) if folder and not link))
+            for name in names:
+                if name.startswith(".") or name in DISCOVERY_SKIP:
                     continue
-                try:
-                    if entry.is_symlink() or not entry.is_dir():
-                        continue
-                except OSError:
-                    continue
+                entry = current / name
+                info = entry.lstat()
+                if linked(info) or not stat.S_ISDIR(info.st_mode):
+                    raise OSError(f"project directory changed during discovery: {entry}")
                 found += walk(entry, depth + 1)
-        if not require_cache and not has_cache and not is_git and _is_project_directory(current):
+        if conflict and not is_git:
+            # A bare .cache on a grouping directory (for example a home
+            # directory) must not make all its descendants unmanageable.
+            if not found or has_project_marker(current):
+                found.insert(0, current)
+        elif not require_cache and not has_cache and not is_git and has_project_marker(current):
             if include_nested:
                 found.insert(0, current)
             elif not any(safety.has_git_repository_marker(item) or _has_cache(item) for item in found):
                 return [current]
         return found
 
-    return walk(root, 0)
+    projects = sorted(walk(root, 0), key=lambda path: path.parts)
+    if inventory is not None:
+        for project in projects:
+            inventory.check_project(project)
+    return projects
 
-def scan_workspace(root: Path, *, max_depth: int = 4) -> dict[str, Any]:
+def _measure_reports(results, key, *, inventory=None, extra=()):
+    groups = {Path(result["root"]): [Path(result["root"]) / item["path"] for item in result[key]]
+              for result in results if result["passed"]}
+    try:
+        measured = accounting.measure(groups, inventory=inventory, extra=extra)
+    except OSError as error:
+        # Never return partial totals or actionable candidates from a failed measurement.
+        for result in results:
+            if result["passed"]:
+                result.update(passed=False, error=f"measurement incomplete: {error}")
+                result[key] = []
+        return {"matches": 0, **accounting.Usage().report()}
+    matches = 0
+    for result in results:
+        if not result["passed"]:
+            continue
+        project = Path(result["root"])
+        for item in result[key]:
+            item.update(measured.paths[project / item["path"]].report())
+            if inventory is not None:
+                item["inventoryGeneration"] = inventory.generation
+        for item in result.get("skipped", ()):
+            if item["reason"] == "manual-review":
+                item.update(measured.paths[project / item["path"]].report())
+        count = len(result[key])
+        matches += count
+        result["totals"] = {"matches": count, **measured.projects[project].report()}
+    return {"matches": matches, **measured.total.report()}
+
+
+def scan_workspace(root: Path, *, max_depth: int = 4, include_nested: bool = False,
+                   inventory: Inventory | None = None) -> dict[str, Any]:
     root = Path(root).resolve()
-    projects = discover_projects(root, max_depth=max_depth)
+    projects = discover_projects(root, max_depth=max_depth, include_nested=include_nested, inventory=inventory)
     results = []
     for project in projects:
-        result = scan_project(project)
+        result = _scan_entries(project, inventory)
         result["projectRoot"] = str(project)
         results.append(result)
+    totals = _measure_reports(results, "entries", inventory=inventory)
     return {
         "schema": "fixmem.workspace-scan/v1",
         "root": str(root),
-        "passed": all(item.get("passed") for item in results) if results else True,
+        "passed": all(item.get("passed") for item in results),
         "projects": results,
         "projectCount": len(results),
-        "totals": {
-            "matches": sum(item.get("totals", {}).get("matches", 0) for item in results),
-            "logical_bytes": sum(item.get("totals", {}).get("logical_bytes", 0) for item in results),
-            "allocated_bytes": sum(item.get("totals", {}).get("allocated_bytes", 0) for item in results),
-            "owned_allocated_bytes": sum(item.get("totals", {}).get("owned_allocated_bytes", 0) for item in results),
-        },
+        "totals": totals,
         "read_only": True,
     }
 
@@ -208,31 +213,33 @@ def cleanup_workspace_plan(root: Path, *, max_depth: int = 4, include_manual: bo
                            allow_hidden_processes: bool = False,
                            image_roots: Sequence[Path] = (),
                            process_snapshot: tuple[set[str], int] | None = None,
-                           git_index: safety.GitIndex | None = None) -> dict[str, Any]:
-    root = Path(root).resolve()
-    projects = discover_projects(root, max_depth=max_depth)
+                           git_index: safety.GitIndex | None = None,
+                           inventory: Inventory | None = None) -> dict[str, Any]:
+    root = checked_path(root)
+    projects = discover_projects(root, max_depth=max_depth, inventory=inventory)
     snapshot = process_snapshot if process_snapshot is not None else safety.open_paths()
     git = git_index if git_index is not None else safety.GitIndex()
     results = []
     for project in projects:
-        plan = cleanup_plan(project, include_manual=include_manual, image_roots=image_roots,
-                            allow_hidden_processes=allow_hidden_processes,
-                            process_snapshot=snapshot, git_index=git)
+        plan = _eligible(project, include_manual=include_manual, image_roots=image_roots,
+                         allow_hidden_processes=allow_hidden_processes,
+                         process_snapshot=snapshot, git_index=git)
         plan["projectRoot"] = str(project)
         results.append(plan)
+    totals = _finish_plans(results, inventory)
     payload = {
         "schema": "fixmem.workspace-cleanup-plan/v1",
         "root": str(root),
         "passed": all(item.get("passed", False) for item in results) if results else True,
         "projects": results,
         "projectCount": len(results),
-        "potential_owned_allocated_bytes": sum(
-            item.get("potential_owned_allocated_bytes", 0) for item in results
-        ),
+        "totals": totals,
+        "potential_owned_allocated_bytes": totals["owned_allocated_bytes"],
         "dry_run": True,
     }
     payload["planId"] = _plan_hash({
         "root": str(root),
+        "maxDepth": max_depth,
         "projects": [{"root": item.get("root"), "planId": item.get("planId")} for item in results],
     })
     return payload
@@ -244,54 +251,42 @@ def apply_workspace_cleanup(root: Path, *, confirmed: bool = False, max_depth: i
                             allow_hidden_processes: bool = False,
                             allow_unreceipted: bool = False,
                             image_roots: Sequence[Path] = ()) -> dict[str, Any]:
-    root = Path(root).resolve()
+    root = checked_path(root)
     if not confirmed:
         raise ValueError("apply requires explicit confirmation (--yes)")
-    snapshot = safety.open_paths()
-    git = safety.GitIndex()
-    plan = cleanup_workspace_plan(root, max_depth=max_depth, include_manual=include_manual,
-                                  image_roots=image_roots,
-                                  allow_hidden_processes=allow_hidden_processes,
-                                  process_snapshot=snapshot, git_index=git)
     recorded_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    if expected_plan_id is not None and plan.get("planId") != expected_plan_id:
-        return {
-            "schema": "fixmem.workspace-cleanup-receipt/v1",
-            "recordedAt": recorded_at,
-            "root": str(root),
-            "dry_run": False,
-            "status": "plan-mismatch",
-            "passed": False,
-            "error": "cleanup plan changed: expected planId does not match the current plan",
-            "expectedPlanId": expected_plan_id,
-            "actualPlanId": plan.get("planId"),
-            "projects": [],
-            "projectCount": 0,
-            "removed": 0,
-            "failed": 0,
-            "freed_owned_allocated_bytes": 0,
-        }
-    receipts = []
-    for project_plan in plan.get("projects", []):
-        project = Path(project_plan["root"])
-        try:
-            receipts.append(apply_cleanup(
-                project, confirmed=True, include_manual=include_manual, image_roots=image_roots,
-                expected_plan_id=project_plan.get("planId"),
-                allow_hidden_processes=allow_hidden_processes,
-                allow_unreceipted=allow_unreceipted,
-                process_snapshot=snapshot, git_index=git,
-            ))
-        except (OSError, ValueError) as error:
-            receipts.append({
-                "schema": "fixmem.cleanup-receipt/v1", "root": str(project),
-                "dry_run": False, "status": "failed", "passed": False,
-                "removed": [], "failed": [{"error": str(error)}],
-                "freed_owned_allocated_bytes": 0,
-            })
+
+    def blocked(status, error, **details):
+        return {"schema": "fixmem.workspace-cleanup-receipt/v1", "recordedAt": recorded_at,
+                "root": str(root), "dry_run": False, "status": status, "passed": False,
+                "error": error, "projects": [], "projectCount": 0, "removed": 0, "failed": 0,
+                "freed_owned_allocated_bytes": 0, **details}
+
+    projects = sorted(discover_projects(root, max_depth=max_depth))
+    with ExitStack() as locks:
+        for project in projects:
+            lock = _CleanupLock(project)
+            error = lock.acquire()
+            if error:
+                status = error if error == "cleanup-backend-unsupported" else "locked"
+                return blocked(status, f"{error}: {project}")
+            locks.callback(lock.release)
+        plan = cleanup_workspace_plan(root, max_depth=max_depth, include_manual=include_manual,
+                                      image_roots=image_roots, allow_hidden_processes=allow_hidden_processes)
+        if sorted(Path(item["root"]) for item in plan["projects"]) != projects:
+            return blocked("plan-mismatch", "workspace membership changed during locking")
+        if not plan["passed"] or any(not item.get("planId") for item in plan["projects"]):
+            return blocked("incomplete-plan", "workspace plan incomplete, no removals attempted",
+                           projects=plan["projects"], projectCount=plan["projectCount"])
+        if plan["planId"] != expected_plan_id:
+            return blocked("plan-mismatch", "reviewed workspace planId required and must match",
+                           expectedPlanId=expected_plan_id, actualPlanId=plan["planId"])
+        receipts = _apply_locked_group(plan["projects"], allow_unreceipted=allow_unreceipted,
+                                       approval_id=plan["planId"])
     payload = {
         "schema": "fixmem.workspace-cleanup-receipt/v1",
         "recordedAt": recorded_at,
+        "planId": plan["planId"],
         "root": str(root),
         "dry_run": False,
         "projects": receipts,
@@ -309,22 +304,32 @@ def apply_workspace_cleanup(root: Path, *, confirmed: bool = False, max_depth: i
     return payload
 
 
-def scan_project(root: Path) -> dict[str, Any]:
-    root = Path(root).resolve()
+def scan_project(root: Path, *, inventory: Inventory | None = None) -> dict[str, Any]:
+    result = _scan_entries(Path(root).resolve(), inventory)
+    _measure_reports([result], "entries", inventory=inventory)
+    return result
+
+
+def _scan_entries(root: Path, inventory: Inventory | None) -> dict[str, Any]:
+    if inventory is not None:
+        inventory.check_project(root)
     try:
         document = cachefile.load_cache(root)
+        matched = cachefile.match_entries(root, document, inventory=inventory)
     except (OSError, ValueError) as error:
         return {"schema": "fixmem.project-scan/v1", "root": str(root), "passed": False,
                 "error": str(error), "entries": [], "matches": []}
     entries = []
     seen: set[str] = set()
-    for match in cachefile.match_entries(root, document):
+    for match in matched:
         relative = match["path"]
         if relative in seen:
             continue
         seen.add(relative)
-        path = root / relative
-        usage = measure_path(path)
+        path = _safe_relative(root, relative)
+        if path is None:
+            return {"schema": "fixmem.project-scan/v1", "root": str(root), "passed": False,
+                    "error": f"unsafe path: {relative}", "entries": [], "matches": []}
         entries.append({
             "path": relative,
             "pattern": match["pattern"],
@@ -332,7 +337,6 @@ def scan_project(root: Path) -> dict[str, Any]:
             "disposition": match["entry"]["disposition"],
             "cleanup": match["entry"]["cleanup"],
             "is_symlink": match["is_symlink"],
-            **usage,
         })
     return {
         "schema": "fixmem.project-scan/v1",
@@ -340,12 +344,6 @@ def scan_project(root: Path) -> dict[str, Any]:
         "passed": True,
         "project": document.get("project"),
         "entries": entries,
-        "totals": {
-            "matches": len(entries),
-            "logical_bytes": sum(item["logical_bytes"] for item in entries),
-            "allocated_bytes": sum(item["allocated_bytes"] for item in entries),
-            "owned_allocated_bytes": sum(item["owned_allocated_bytes"] for item in entries),
-        },
         "read_only": True,
     }
 
@@ -383,64 +381,147 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
                  allow_hidden_processes: bool = False,
                  image_roots: Sequence[Path] = (),
                  process_snapshot: tuple[set[str], int] | None = None,
-                 git_index: safety.GitIndex | None = None) -> dict[str, Any]:
-    root = Path(root).resolve()
+                 git_index: safety.GitIndex | None = None,
+                 inventory: Inventory | None = None) -> dict[str, Any]:
+    plan = _eligible(root, include_manual=include_manual, allow_hidden_processes=allow_hidden_processes,
+                     image_roots=image_roots, process_snapshot=process_snapshot, git_index=git_index)
+    _finish_plans([plan], inventory)
+    return plan
+
+
+def _finish_plans(plans, inventory):
+    if inventory is not None:
+        for plan in plans:
+            inventory.check_project(Path(plan["root"]))
+    manual = (Path(plan["root"]) / row["path"] for plan in plans for row in plan["skipped"]
+              if row["reason"] == "manual-review")
+    totals = _measure_reports(plans, "candidates", inventory=inventory, extra=manual)
+    for plan in plans:
+        if not plan["passed"]:
+            continue
+        plan["potential_owned_allocated_bytes"] = plan["totals"]["owned_allocated_bytes"]
+        # Published plan identities describe the same live candidates regardless
+        # of which inventory supplied their measurements.
+        rows = [{key: value for key, value in item.items() if key != "inventoryGeneration"}
+                for item in plan["candidates"]]
+        plan["planId"] = _plan_hash({
+            "root": plan["root"], "policy": plan["policy"], "candidates": rows,
+            "declarationSha256": plan["declarationSha256"], "projectIdentity": plan["projectIdentity"],
+        })
+    return totals
+
+
+def _mount_problem(root: Path, path: Path, table: dict[str, int], ordered: list[str]) -> str | None:
+    if not table and sys.platform == "linux":
+        return "mount-unverified"
+    if safety._covered(str(path), ordered) or mounts.identity(root, table) != mounts.identity(path, table):
+        return "foreign-mount"
+    return None
+
+
+class CandidateChecks:
+    """Live per-project checks shared by cleanup plans and path explanations."""
+
+    def __init__(self, root: Path, opened: set[str], *, git: safety.GitIndex | None = None,
+                 image_roots: Sequence[Path] = ()):
+        self.root = root
+        self.opened = sorted(opened)
+        self.git = git if git is not None else safety.GitIndex()
+        self.image_roots = image_roots
+        self.images: safety.DiskImages | None = None
+        self.volumes = compose.inspect(root)
+        self.mount_table = mounts.snapshot()
+        self.mount_points = sorted(self.mount_table)
+
+    def check(self, relative: str, entries: list[dict[str, Any]], *, include_manual: bool = False,
+              record: bool = False) -> tuple[str | None, dict[str, Any] | None]:
+        entry = _strictest(entries)
+        if entry["disposition"] not in {"temporary", "generated"}:
+            return f"disposition={entry['disposition']}", None
+        path = _safe_relative(self.root, relative)
+        if path is None:
+            return "unsafe-path", None
+        if path.is_symlink():
+            return "symlink", None
+        if not cachefile.kinds_match(path, entries):
+            return "kind-mismatch", None
+        if any(os.path.lexists(self.root / parent / ".cache") for parent in Path(relative).parents if parent.parts):
+            return "nested-declaration", None
+        boundary = _mount_problem(self.root, path, self.mount_table, self.mount_points)
+        if boundary:
+            return boundary, None
+        try:
+            before = path.lstat()
+            with (closing(CheckedTree()) if record else nullcontext()) as manifest:
+                reason = self.volumes.reason(path) or safety.check_candidate(
+                    path, relative, entry, git=self.git, opened=self.opened, manifest=manifest
+                )
+                digest = manifest.digest() if manifest is not None and reason is None else None
+            if reason is None and not safety.is_tool_cache(path, entry["disposition"]):
+                if self.images is None:
+                    self.images = safety.DiskImages(self.root, *self.image_roots)
+                reason = self.images.problem(path)
+            if reason:
+                return reason, None
+            if entry["cleanup"] != "after-success" and not include_manual:
+                return "manual-review", None
+            info = os.lstat(path)
+            if stamp(info) != stamp(before) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                return "path-changed", None
+            return None, _observation(info, digest) if digest is not None else None
+        except (OSError, sqlite3.Error):
+            return "unreadable-content", None
+
+
+def _eligible(root: Path, *, include_manual: bool, allow_hidden_processes: bool,
+              image_roots: Sequence[Path], process_snapshot: tuple[set[str], int] | None,
+              git_index: safety.GitIndex | None) -> dict[str, Any]:
+    root = checked_path(root)
+    project = root.lstat()
     extra = [Path(item).resolve() for item in image_roots]
     for item in extra:
         if not item.is_dir():
             raise ValueError(f"image root is not a directory: {item}")
     try:
-        document = cachefile.load_cache(root)
+        document, declaration = cachefile.load_snapshot(root)
+        if any(patterns.unrestricted(entry["pattern"]) for entry in document["entries"]):
+            raise ValueError("unsafe root wildcard in declaration")
+        matches: dict[str, list[dict[str, Any]]] = {}
+        for match in cachefile.match_entries(root, document):
+            matches.setdefault(match["path"], []).append(match["entry"])
     except (OSError, ValueError) as error:
         return {"schema": "fixmem.cleanup-plan/v1", "root": str(root), "passed": False,
                 "error": str(error), "candidates": [], "skipped": []}
-    matches: dict[str, list[dict[str, Any]]] = {}
-    for match in cachefile.match_entries(root, document):
-        matches.setdefault(match["path"], []).append(match["entry"])
     candidates: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     warnings: list[str] = []
     opened, hidden = process_snapshot if process_snapshot is not None else safety.open_paths()
+    if not _HAS_DIR_FD:
+        warnings.append("cleanup-backend-unsupported: descriptor-relative removal is unavailable")
     if hidden and not allow_hidden_processes:
-        warnings.append(f"open files of {hidden} processes of other users are not visible; cleanup is blocked")
+        warnings.append(f"open-file verification incomplete ({hidden} processes or visibility gaps), cleanup is blocked")
         warnings.append("open-files-unverified: install permissions or run as the owner to verify open files")
     elif hidden:
-        warnings.append(f"open files of {hidden} processes of other users are not visible; acknowledged by option")
-    ordered = sorted(opened)
-    git = git_index if git_index is not None else safety.GitIndex()
-    images: safety.DiskImages | None = None
+        warnings.append(f"acknowledged incomplete open-file verification ({hidden} processes or visibility gaps)")
+    checks = CandidateChecks(root, opened, git=git_index, image_roots=extra)
+    if checks.volumes.unresolved:
+        warnings.append("Compose mount verification failed for " + ", ".join(checks.volumes.unresolved))
+    barriers = cachefile.retained_paths(matches, include_manual=include_manual)
     for relative, entries in matches.items():
         entry = _strictest(entries)
+        if any(parent.as_posix() in barriers for parent in Path(relative).parents):
+            skipped.append({"path": relative, "reason": "retained-ancestor"})
+            continue
         if entry["disposition"] not in {"temporary", "generated"}:
             skipped.append({"path": relative, "reason": f"disposition={entry['disposition']}"})
             continue
         if hidden and not allow_hidden_processes:
             skipped.append({"path": relative, "reason": "open-files-unverified"})
             continue
-        path = _safe_relative(root, relative)
-        if path is None:
-            skipped.append({"path": relative, "reason": "unsafe-path"})
-            continue
-        if path.is_symlink():
-            skipped.append({"path": relative, "reason": "symlink"})
-            continue
-        reason = safety.check_candidate(path, relative, entry, git=git, opened=ordered)
-        if reason is None and not safety.is_tool_cache(path, entry["disposition"]):
-            images = images or safety.DiskImages(root, *extra)
-            reason = images.problem(path)
+        reason, observation = checks.check(relative, entries, include_manual=include_manual, record=True)
         if reason:
             skipped.append({"path": relative, "reason": reason})
             continue
-        usage = measure_path(path)
-        if entry["cleanup"] != "after-success" and not include_manual:
-            skipped.append({"path": relative, "reason": "manual-review", **usage})
-            continue
-        try:
-            info = os.lstat(path)
-            observation = {"dev": info.st_dev, "ino": info.st_ino,
-                           "mtimeNs": info.st_mtime_ns, "bytes": info.st_size}
-        except OSError:
-            observation = None
         candidates.append({
             "path": relative,
             "pattern": entry["pattern"],
@@ -448,8 +529,8 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
             "cleanup": entry["cleanup"],
             "reason": entry["reason"],
             "observation": observation,
-            **usage,
         })
+    images = checks.images
     if images and images.unreadable:
         warnings.append(f"{len(images.unreadable)} unreadable paths may hold disk images, first: {images.unreadable[0]}")
     # Removing a folder would also remove every path inside it that has to stay.
@@ -468,62 +549,80 @@ def cleanup_plan(root: Path, *, include_manual: bool = False,
         "schema": "fixmem.cleanup-plan/v1",
         "root": str(root),
         "passed": True,
+        "applySupported": _HAS_DIR_FD,
+        "declarationSha256": declaration,
+        "projectIdentity": [project.st_dev, project.st_ino],
+        "policy": {"includeManual": include_manual, "allowUnverifiedOpenFiles": allow_hidden_processes,
+                   "imageRoots": sorted(set(map(str, extra)))},
         "candidates": kept,
         "skipped": skipped,
         "warnings": warnings,
-        "potential_owned_allocated_bytes": sum(item["owned_allocated_bytes"] for item in kept),
         "dry_run": True,
     }
-    payload["planId"] = _plan_hash({"root": str(root), "candidates": kept})
     return payload
 
 
 def _write_receipt(path: Path, receipt: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.parent.parent.name == ".fixmem":
-        ignore = path.parent.parent / ".gitignore"
-        if not ignore.exists():
-            ignore.write_text("*\n", encoding="utf-8")
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    try:
+        if path.parent.parent.name == ".fixmem":
+            with pinned_directory(path.parent.parent, create=True) as state:
+                try:
+                    fd = os.open(".gitignore", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                 0o600, dir_fd=state)
+                except FileExistsError:
+                    info = os.stat(".gitignore", dir_fd=state, follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise OSError("unsafe receipt ignore file")
+                else:
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(b"*\n")
+        atomic_write(path, json.dumps(receipt, indent=2) + "\n")
+    except ValueError as error:
+        raise OSError(str(error)) from error
 
 
 class _CleanupLock:
-    """Exclusive per-project lock on the project folder itself.
-
-    It needs no disk space and the kernel releases it when the process ends,
-    so neither a full disk nor a killed run leaves the project locked.
-    """
+    """Prefer a kernel lock on the project. A fallback file may survive a crash."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
         self._handle: int | None = None
-        self._fallback_path: Path | None = None
+        self._fallback_parent: os.stat_result | None = None
 
     def acquire(self) -> str | None:
+        if not _HAS_DIR_FD:
+            return "cleanup-backend-unsupported"
         try:
             import fcntl
         except ImportError:
             fcntl = None
         if fcntl is None:
-            path = self.root / ".fixmem" / "cleanup.lock"
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with pinned_directory(self.root) as project, \
+                        pinned_directory(Path(".fixmem"), project, create=True) as state:
+                    parent = os.fstat(state)
+                    if (parent.st_dev != os.fstat(project).st_dev
+                            or mounts.descriptor_mount(project) != mounts.descriptor_mount(state)
+                            or not _still_named(self.root / ".fixmem", state)):
+                        return "cleanup-lock-error: unsafe state directory"
+                    self._handle = os.open("cleanup.lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                           0o600, dir_fd=state)
+                    self._fallback_parent = parent
+                    payload = json.dumps({"pid": os.getpid()}).encode("utf-8")
+                    if os.write(self._handle, payload) != len(payload):
+                        raise OSError("incomplete cleanup lock")
+                    if not _still_named(self.root / ".fixmem", state):
+                        raise OSError("cleanup lock directory changed")
             except FileExistsError:
                 return "cleanup-lock-held"
-            except OSError as error:
+            except (OSError, ValueError) as error:
+                self.release()
                 return f"cleanup-lock-error: {error}"
-            try:
-                os.write(handle, json.dumps({"pid": os.getpid()}).encode("utf-8"))
-            finally:
-                os.close(handle)
-            self._fallback_path = path
             return None
         try:
-            handle = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        except OSError as error:
+            with pinned_directory(self.root) as directory:
+                handle = os.dup(directory)
+        except (OSError, ValueError) as error:
             return f"cleanup-lock-error: {error}"
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -534,15 +633,24 @@ class _CleanupLock:
         return None
 
     def release(self) -> None:
-        if self._handle is not None:
+        if self._handle is None:
+            return
+        try:
+            if self._fallback_parent is not None:
+                # Keep the original file open through the identity check so
+                # an unlinked inode cannot be reused by a different owner.
+                with pinned_directory(self.root / ".fixmem") as state:
+                    current = os.stat("cleanup.lock", dir_fd=state, follow_symlinks=False)
+                    if (os.path.samestat(self._fallback_parent, os.fstat(state))
+                            and os.path.samestat(os.fstat(self._handle), current)
+                            and current.st_nlink == 1):
+                        os.unlink("cleanup.lock", dir_fd=state)
+        except (OSError, ValueError):
+            pass
+        finally:
             os.close(self._handle)
             self._handle = None
-        if self._fallback_path is not None:
-            try:
-                self._fallback_path.unlink()
-            except OSError:
-                pass
-            self._fallback_path = None
+            self._fallback_parent = None
 
 
 _DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
@@ -555,185 +663,138 @@ def _open_parent_fd(root: Path, relative: str) -> tuple[int, str]:
     parts = Path(relative).parts
     if not parts or ".." in parts or relative.startswith("/"):
         raise OSError("unsafe-path")
-    descriptor = os.open(root, _DIR_FLAGS)
     try:
-        for part in parts[:-1]:
-            child = os.open(part, _DIR_FLAGS, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor, parts[-1]
+        with pinned_directory(root.joinpath(*parts[:-1])) as directory:
+            return os.dup(directory), parts[-1]
+    except ValueError as error:
+        raise OSError("unsafe-path") from error
 
 
-def _empty_directory_fd(descriptor: int, device: int) -> str | None:
-    """Remove contents relative to an open descriptor without following symlinks."""
-    while True:
-        try:
-            with os.scandir(descriptor) as iterator:
-                entries = list(iterator)
-        except OSError as error:
-            return str(error)
-        if not entries:
-            return None
-        changed = False
-        for entry in entries:
-            try:
-                if entry.is_symlink():
-                    os.unlink(entry.name, dir_fd=descriptor)
-                    changed = True
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    child = os.open(entry.name, _DIR_FLAGS, dir_fd=descriptor)
-                    try:
-                        info = os.fstat(child)
-                        if info.st_dev != device:
-                            return "foreign-mount"
-                        problem = _empty_directory_fd(child, device)
-                        if problem:
-                            return problem
-                    finally:
-                        os.close(child)
-                    os.rmdir(entry.name, dir_fd=descriptor)
-                    changed = True
-                else:
-                    os.unlink(entry.name, dir_fd=descriptor)
-                    changed = True
-            except OSError as error:
-                return str(error)
-        if not changed:
+def _observation(info: os.stat_result, tree_digest: str, updates: LinkUpdates | None = None) -> dict[str, Any]:
+    links, ctime = updates.original(info) if updates else (info.st_nlink, info.st_ctime_ns)
+    return {"dev": info.st_dev, "ino": info.st_ino, "mode": info.st_mode, "links": links,
+            "mtimeNs": info.st_mtime_ns, "ctimeNs": ctime, "bytes": info.st_size,
+            "treeSha256": tree_digest}
+
+
+def _still_named(path: Path, descriptor: int) -> bool:
+    """Do not follow a pinned directory if it has moved out of the selected tree."""
+    try:
+        with pinned_directory(path) as live:
+            return (os.path.samestat(os.fstat(live), os.fstat(descriptor))
+                    and mounts.descriptor_mount(live) == mounts.descriptor_mount(descriptor))
+    except (OSError, ValueError):
+        return False
+
+
+def _empty_directory_fd(descriptor: int, manifest: CheckedTree, relative: str = "", *,
+                        target: Path) -> str | None:
+    """Visit only the names checked in the last live validation pass."""
+    device = os.fstat(descriptor).st_dev
+    for name, metadata in manifest.children(relative):
+        if not _still_named(target, descriptor):
             return "directory-changed"
-
-
-_HAS_DIR_FD = (
-    hasattr(os, "supports_dir_fd")
-    and all(function in os.supports_dir_fd for function in (os.open, os.stat, os.unlink, os.rmdir))
-    and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
-)
-
-
-def _empty_directory_portable(path: Path, device: int) -> str | None:
-    while True:
-        try:
-            with os.scandir(path) as iterator:
-                entries = sorted(iterator, key=lambda item: item.name)
-        except OSError as error:
-            return str(error)
-        if not entries:
-            return None
-        changed = False
-        for entry in entries:
-            try:
-                info = entry.stat(follow_symlinks=False)
-                if stat.S_ISLNK(info.st_mode):
-                    os.unlink(entry.path)
-                    changed = True
-                    continue
-                if info.st_dev != device:
+        info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        if stamp(info, manifest.links) != metadata or safety.protected_name(name):
+            return "directory-changed"
+        if info.st_dev != device:
+            return "foreign-mount"
+        if stat.S_ISDIR(info.st_mode):
+            with pinned_directory(Path(name), descriptor) as child:
+                if stamp(os.fstat(child)) != metadata:
+                    return "directory-changed"
+                if mounts.descriptor_mount(child) != mounts.descriptor_mount(descriptor):
                     return "foreign-mount"
-                if stat.S_ISDIR(info.st_mode):
-                    problem = _empty_directory_portable(Path(entry.path), device)
-                    if problem:
-                        return problem
-                    os.rmdir(entry.path)
-                else:
-                    os.unlink(entry.path)
-                changed = True
-            except OSError as error:
-                return str(error)
-        if not changed:
-            return "directory-changed"
-
-
-def _remove_portable(root: Path, item: dict[str, Any]) -> str | None:
-    path = _safe_relative(root, item["path"])
-    if path is None:
-        return "unsafe-path"
-    try:
-        current = os.lstat(path)
-        before = item["observation"]
-        if before is None or (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size) != (
-                before["dev"], before["ino"], before["mtimeNs"], before["bytes"]):
-            return "path changed after plan"
-        if stat.S_ISLNK(current.st_mode):
-            return "symlink"
-        if not stat.S_ISDIR(current.st_mode) and not stat.S_ISREG(current.st_mode):
-            return "special-file"
-        tool_cache = safety.is_tool_cache(path, item["disposition"])
-        problem = safety.content_problem(path, allow_databases=tool_cache)
-        if problem:
-            return problem
-        if item["disposition"] == "temporary" and item["cleanup"] == "after-success":
-            problem = safety.run_result(path)
-            if problem:
-                return problem
-        if stat.S_ISDIR(current.st_mode):
-            if current.st_dev != os.lstat(path.parent).st_dev:
-                return "foreign-mount"
-            problem = _empty_directory_portable(path, current.st_dev)
-            if problem:
-                return problem
-            os.rmdir(path)
+                problem = _empty_directory_fd(child, manifest, os.path.join(relative, name), target=target / name)
+                if problem:
+                    return problem
+            if (not _still_named(target, descriptor)
+                    or not os.path.samestat(info, os.stat(name, dir_fd=descriptor, follow_symlinks=False))):
+                return "directory-changed"
+            os.rmdir(name, dir_fd=descriptor)
+        elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            manifest.links.unlink(name, info, dir_fd=descriptor)
         else:
-            os.unlink(path)
-    except OSError as error:
-        return str(error)
+            return "special-file"
     return None
 
 
-def _remove(root: Path, item: dict[str, Any]) -> str | None:
-    """Remove one planned path using descriptors; return the error when it stays."""
-    if not _HAS_DIR_FD:
-        return _remove_portable(root, item)
-    relative = item["path"]
-    path = _safe_relative(root, relative)
-    if path is None:
-        return "unsafe-path"
+_HAS_DIR_FD = PINNED_REMOVAL
+
+
+def _remove_fd(root: Path, relative: str, current: os.stat_result, manifest: CheckedTree) -> str | None:
+    parent_fd, name = _open_parent_fd(root, relative)
+    target = root / relative
     try:
-        parent_fd, name = _open_parent_fd(root, relative)
-    except OSError as error:
-        return str(error) if str(error) else "unsafe-path"
-    try:
-        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-        before = item["observation"]
-        if before is None or (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size) != (
-                before["dev"], before["ino"], before["mtimeNs"], before["bytes"]):
+        with pinned_directory(root) as project:
+            if (os.fstat(project).st_dev != current.st_dev
+                    or mounts.descriptor_mount(project) != mounts.descriptor_mount(parent_fd)):
+                return "foreign-mount"
+        if not _still_named(target.parent, parent_fd):
+            return "directory-changed"
+        if stamp(os.stat(name, dir_fd=parent_fd, follow_symlinks=False)) != stamp(current):
             return "path changed after plan"
-        if stat.S_ISLNK(current.st_mode):
-            return "symlink"
-        if not stat.S_ISDIR(current.st_mode) and not stat.S_ISREG(current.st_mode):
-            return "special-file"
-        tool_cache = safety.is_tool_cache(path, item["disposition"])
-        problem = safety.content_problem(path, allow_databases=tool_cache)
-        if problem:
-            return problem
-        if item["disposition"] == "temporary" and item["cleanup"] == "after-success":
-            problem = safety.run_result(path)
-            if problem:
-                return problem
         if stat.S_ISDIR(current.st_mode):
-            directory = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
-            try:
-                info = os.fstat(directory)
-                if (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) != (
-                        before["dev"], before["ino"], before["mtimeNs"], before["bytes"]):
+            with pinned_directory(Path(name), parent_fd) as directory:
+                if stamp(os.fstat(directory)) != stamp(current):
                     return "path changed after plan"
-                if info.st_dev != os.fstat(parent_fd).st_dev:
+                if mounts.descriptor_mount(directory) != mounts.descriptor_mount(parent_fd):
                     return "foreign-mount"
-                problem = _empty_directory_fd(directory, info.st_dev)
+                problem = _empty_directory_fd(directory, manifest, target=target)
                 if problem:
                     return problem
-            finally:
-                os.close(directory)
+            if (not _still_named(target.parent, parent_fd)
+                    or not os.path.samestat(current, os.stat(name, dir_fd=parent_fd, follow_symlinks=False))):
+                return "directory-changed"
             os.rmdir(name, dir_fd=parent_fd)
         else:
-            os.unlink(name, dir_fd=parent_fd)
-    except OSError as error:
-        return str(error)
+            manifest.links.unlink(name, current, dir_fd=parent_fd)
     finally:
         os.close(parent_fd)
     return None
+
+
+def _remove(root: Path, item: dict[str, Any], updates: LinkUpdates | None = None) -> str | None:
+    """Revalidate the whole planned tree before removing the first entry."""
+    relative = item["path"]
+    path = _safe_relative(root, relative)
+    if path is None or safety.is_protected_path(relative):
+        return "unsafe-path"
+    try:
+        current = path.lstat()
+        before = item.get("observation")
+        if not before or _observation(current, before.get("treeSha256"), updates) != before:
+            return "path changed after plan"
+        if stat.S_ISLNK(current.st_mode):
+            return "symlink"
+        if not stat.S_ISDIR(current.st_mode) and not stat.S_ISREG(current.st_mode):
+            return "special-file"
+        table = mounts.snapshot()
+        boundary = _mount_problem(root, path, table, sorted(table))
+        if boundary:
+            return boundary
+        if current.st_dev != path.parent.lstat().st_dev:
+            return "foreign-mount"
+        with closing(CheckedTree(updates)) as manifest:
+            tool_cache = safety.is_tool_cache(path, item["disposition"])
+            problem = safety.content_problem(path, allow_databases=tool_cache, manifest=manifest)
+            if problem:
+                return problem
+            if manifest.digest() != before.get("treeSha256"):
+                return "directory-changed"
+            if item["disposition"] == "temporary" and item["cleanup"] == "after-success":
+                problem = safety.run_result(path)
+                if problem:
+                    return problem
+            if not _HAS_DIR_FD:
+                return "cleanup-backend-unsupported"
+            # A state/config/data alias can move without changing the target tree.
+            if reason := xdg.retention_reason(path):
+                return reason
+            return _remove_fd(root, relative, current, manifest)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+        return str(error) or "unreadable-content"
+
 
 def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool = False,
                   expected_plan_id: str | None = None,
@@ -742,7 +803,7 @@ def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool =
                   image_roots: Sequence[Path] = (),
                   process_snapshot: tuple[set[str], int] | None = None,
                   git_index: safety.GitIndex | None = None) -> dict[str, Any]:
-    root = Path(root).resolve()
+    root = checked_path(root)
     if not confirmed:
         raise ValueError("apply requires explicit confirmation (--yes)")
     lock = _CleanupLock(root)
@@ -753,7 +814,7 @@ def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool =
             "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "root": str(root),
             "dry_run": False,
-            "status": "locked",
+            "status": "cleanup-backend-unsupported" if lock_error == "cleanup-backend-unsupported" else "locked",
             "passed": False,
             "error": lock_error,
             "planned": [], "removed": [], "failed": [], "skipped": [], "warnings": [],
@@ -763,95 +824,160 @@ def apply_cleanup(root: Path, *, confirmed: bool = False, include_manual: bool =
         plan = cleanup_plan(root, include_manual=include_manual, image_roots=image_roots,
                             allow_hidden_processes=allow_hidden_processes,
                             process_snapshot=process_snapshot, git_index=git_index)
-        if not plan.get("passed"):
-            return plan
-        now = time.gmtime()
-        recorded_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", now)
-        if expected_plan_id is not None and plan.get("planId") != expected_plan_id:
-            return {
-                "schema": "fixmem.cleanup-receipt/v1",
-                "recordedAt": recorded_at,
-                "root": str(root),
-                "dry_run": False,
-                "status": "plan-mismatch",
-                "passed": False,
-                "error": "cleanup plan changed: expected planId does not match the current plan",
-                "expectedPlanId": expected_plan_id,
-                "actualPlanId": plan.get("planId"),
-                "planned": [],
-                "removed": [],
-                "failed": [],
-                "skipped": plan["skipped"],
-                "warnings": plan["warnings"],
-                "freed_owned_allocated_bytes": 0,
-            }
-        receipt: dict[str, Any] = {
+        return _apply_locked_plan(root, plan, confirmed=confirmed, expected_plan_id=expected_plan_id,
+                                  allow_unreceipted=allow_unreceipted)
+    finally:
+        lock.release()
+
+
+def _apply_locked_plan(root: Path, plan: dict[str, Any], *, confirmed: bool,
+                       expected_plan_id: str | None, allow_unreceipted: bool) -> dict[str, Any]:
+    """The caller holds the project lock and supplies freshly validated operations."""
+    if not confirmed:
+        raise ValueError("apply requires explicit confirmation (--yes)")
+    if not plan.get("passed"):
+        return plan
+    now = time.gmtime()
+    recorded_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", now)
+    if not expected_plan_id or plan.get("planId") != expected_plan_id:
+        return {
             "schema": "fixmem.cleanup-receipt/v1",
             "recordedAt": recorded_at,
             "root": str(root),
-            "planId": plan.get("planId"),
             "dry_run": False,
-            "status": "started",
+            "status": "plan-mismatch",
             "passed": False,
-            "receiptWritten": False,
-            "planned": [item["path"] for item in plan["candidates"]],
+            "error": "cleanup plan changed: expected planId does not match the current plan",
+            "expectedPlanId": expected_plan_id,
+            "actualPlanId": plan.get("planId"),
+            "planned": [],
             "removed": [],
             "failed": [],
             "skipped": plan["skipped"],
             "warnings": plan["warnings"],
             "freed_owned_allocated_bytes": 0,
         }
-        path = root / ".fixmem" / "receipts" / f"{time.strftime('%Y%m%dT%H%M%SZ', now)}-{os.getpid()}.json"
-        candidates = [path]
-        fallback = os.environ.get("FIXMEM_EMERGENCY_DIR")
-        if fallback:
-            candidates.append(Path(fallback).expanduser().resolve() / f"{root.name}-{path.name}")
+    return _apply_locked_group([plan], approval_id=expected_plan_id,
+                               allow_unreceipted=allow_unreceipted)[0]
 
-        def record() -> OSError | None:
-            last_error: OSError | None = None
-            for candidate in candidates:
+
+def _declaration_stamp(root: Path, identity: list[int]) -> bytes:
+    with pinned_directory(root) as project:
+        info = os.fstat(project)
+        if [info.st_dev, info.st_ino] != identity:
+            raise ValueError("project changed after approval")
+        return stamp(os.stat(".cache", dir_fd=project, follow_symlinks=False))
+
+
+SelectionCheck = Callable[[Path, str, set[Path]], None]
+
+
+def _recheck_targets(plan: dict[str, Any], processes: safety.ProcessSnapshot, git: safety.GitIndex,
+                     targets: set[Path], check_selection: SelectionCheck | None) -> tuple[bytes, dict | None]:
+    """Recheck the reviewed set after receipt I/O without adding any new paths."""
+    root = Path(plan["root"])
+    identity = plan["projectIdentity"]
+    revision = _declaration_stamp(root, identity)
+    if not plan["candidates"]:
+        if (cachefile.load_snapshot(root)[1] != plan["declarationSha256"]
+                or _declaration_stamp(root, identity) != revision):
+            raise ValueError("declaration changed after preflight")
+        return revision, None
+
+    policy = plan["policy"]
+    live = _eligible(root, include_manual=policy["includeManual"],
+                     allow_hidden_processes=policy["allowUnverifiedOpenFiles"],
+                     image_roots=[Path(name) for name in policy["imageRoots"]],
+                     process_snapshot=processes.observed, git_index=git)
+    if not live["passed"]:
+        raise ValueError(live["error"])
+    if (live["declarationSha256"] != plan["declarationSha256"] or live["projectIdentity"] != identity
+            or live["policy"] != policy or _declaration_stamp(root, identity) != revision):
+        raise ValueError("declaration or policy changed after preflight")
+    available = {item["path"]: item for item in live["candidates"]}
+    skipped = {item["path"]: item["reason"] for item in live["skipped"]}
+    for item in plan["candidates"]:
+        name = item["path"]
+        current = available.get(name)
+        if current is None or any(item[key] != value for key, value in current.items()):
+            return revision, {"path": name, "error": skipped.get(name, "path changed after plan")}
+        if check_selection is not None:
+            try:
+                check_selection(root, name, targets)
+            except (OSError, ValueError) as error:
+                return revision, {"path": name, "error": str(error)}
+    return revision, None
+
+
+def _apply_locked_group(plans: list[dict[str, Any]], *, approval_id: str,
+                        allow_unreceipted: bool,
+                        check_selection: SelectionCheck | None = None) -> list[dict[str, Any]]:
+    """All locks and approvals are checked by the caller before any removal."""
+    targets = {Path(plan["root"]) / item["path"] for plan in plans for item in plan["candidates"]}
+    records = [CleanupReceipt(plan, approval_id, targets, _write_receipt) for plan in plans]
+    prepared = []
+    revisions = []
+    try:
+        for record in records:
+            error = record.record()
+            if error is not None and not allow_unreceipted:
+                record.data.update(status="receipt-failed", passed=False)
+                record.data["failed"].append({"path": str(record.paths[0]), "error": f"receipt not written: {error}"})
+                break
+            prepared.append(record)
+        else:
+            # A caller's cached snapshots and the initial planning pass cannot
+            # authorize removal after a potentially slow receipt write.
+            processes, git = safety.ProcessSnapshot(), safety.GitIndex()
+            for record, plan in zip(records, plans):
                 try:
-                    _write_receipt(candidate, receipt)
-                    receipt["receipt"] = str(candidate)
-                    receipt["receiptWritten"] = True
-                    return None
-                except OSError as error:
-                    last_error = error
-            receipt["receiptWritten"] = False
-            receipt["warnings"].append(f"receipt not written: {last_error}")
-            return last_error
+                    revision, failure = _recheck_targets(plan, processes, git, targets, check_selection)
+                except (OSError, ValueError) as error:
+                    failure = {"path": ".cache", "error": str(error)}
+                if failure is not None:
+                    record.data["failed"].append(failure)
+                    record.finish("plan-mismatch", allow_unreceipted=allow_unreceipted)
+                    break
+                revisions.append(revision)
+            else:
+                from .event_commands import approved
+                if records:
+                    approved(approval_id)
+                for plan, record, revision in zip(plans, records, revisions):
+                    _execute_plan(plan, record, revision, allow_unreceipted=allow_unreceipted)
+                    if not record.data["passed"]:
+                        break
+    finally:
+        for record in prepared:
+            if record.data["status"] == "started":
+                record.finish("aborted", allow_unreceipted=allow_unreceipted)
+    return [record.data for record in records if record.data["status"] != "started"]
 
-        initial_error = record()
-        if initial_error is not None and not allow_unreceipted:
-            receipt["status"] = "receipt-failed"
-            receipt["passed"] = False
-            receipt["failed"].append({"path": str(path), "error": f"receipt not written: {initial_error}"})
-            return receipt
-        try:
+
+def _execute_plan(plan: dict[str, Any], record: CleanupReceipt, revision: bytes,
+                  *, allow_unreceipted: bool) -> None:
+    receipt = record.data
+    status = "interrupted"
+    try:
+        receipt["observedFreeBeforeBytes"] = free_bytes(record.root)
+        with closing(LinkUpdates()) as updates:
             for item in plan["candidates"]:
-                error = _remove(root, item)
+                if not record.begin(item["path"], allow_unreceipted=allow_unreceipted):
+                    break
+                try:
+                    if _declaration_stamp(record.root, plan["projectIdentity"]) != revision:
+                        raise ValueError("declaration changed during cleanup")
+                except (OSError, ValueError) as error:
+                    receipt["activePath"] = None
+                    receipt["failed"].append({"path": item["path"], "error": str(error)})
+                    break
+                error = _remove(record.root, item, updates)
                 if error:
                     receipt["failed"].append({"path": item["path"], "error": error})
-                else:
-                    receipt["removed"].append({**item, "removed": True})
-                    receipt["freed_owned_allocated_bytes"] += item["owned_allocated_bytes"]
-            receipt["status"] = "completed-with-errors" if receipt["failed"] else "finished"
-            receipt["passed"] = not receipt["failed"]
-        finally:
-            if receipt["status"] not in {"finished", "completed-with-errors"}:
-                receipt["status"] = "interrupted"
-                receipt["passed"] = False
-            update_error = record()
-            if not receipt["receiptWritten"]:
-                if allow_unreceipted and update_error is not None:
-                    if receipt["status"] == "finished":
-                        receipt["status"] = "finished-unreceipted"
-                        receipt["passed"] = True
-                    elif receipt["status"] == "completed-with-errors":
-                        receipt["passed"] = False
-                elif update_error is not None:
-                    receipt["status"] = "receipt-update-failed"
-                    receipt["passed"] = False
-        return receipt
+                    break
+                receipt["removed"].append({**item, "removed": True})
+                receipt["activePath"] = None
+                receipt["freed_owned_allocated_bytes"] += item["owned_allocated_bytes"]
+        status = "completed-with-errors" if receipt["failed"] else "finished"
     finally:
-        lock.release()
+        record.finish(status, allow_unreceipted=allow_unreceipted)

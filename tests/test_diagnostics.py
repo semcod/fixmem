@@ -4,11 +4,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from fixmem import cachefile, diagnostics  # noqa: E402
+from fixmem import cachefile, diagnostics, safety  # noqa: E402
 
 
 class DiagnosticsTests(unittest.TestCase):
@@ -26,7 +27,8 @@ class DiagnosticsTests(unittest.TestCase):
             "pattern": "**/__pycache__", "kind": "directory", "disposition": "generated",
             "cleanup": "after-success", "reason": "bytecode",
         }])
-        declared = diagnostics.explain_path(self.root / "__pycache__")
+        with patch.object(safety, "open_paths", return_value=(set(), 0)):
+            declared = diagnostics.explain_path(self.root / "__pycache__")
         self.assertTrue(declared["declared"])
         self.assertEqual(declared["classification"]["classification"], "generated")
         self.assertTrue(declared["removableByClean"])

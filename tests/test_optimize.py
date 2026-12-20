@@ -1,4 +1,5 @@
 import json
+import random
 import shutil
 import subprocess
 import sys
@@ -81,6 +82,43 @@ class OptimizeTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in selected], ["a"])
         selected, _ = optimize.select_candidates(candidates, 10, "largest-first")
         self.assertEqual([item["path"] for item in selected], ["c"])
+
+    def test_minimum_cost_keeps_submicrosecond_order_and_handles_repeated_costs(self):
+        def candidate(path, size, seconds):
+            return {"absolutePath": path, "reclaimBytes": size, "regenerationCostSeconds": seconds}
+        rows = [candidate("expensive", 1, 0.1000004), candidate("cheap", 1, 0.1000001)]
+        selected, achieved = optimize.select_candidates(rows, 1)
+        self.assertTrue(achieved)
+        self.assertEqual([item["absolutePath"] for item in selected], ["cheap"])
+        rows = [candidate("a", 70, 3), candidate("b", 45, 2), candidate("c", 55, 2.6)]
+        rows.extend(candidate(str(i), 1, 50) for i in range(220))
+        selected, achieved = optimize.select_candidates(rows, 100)
+        self.assertTrue(achieved)
+        self.assertEqual([item["absolutePath"] for item in selected], ["b", "c"])
+
+    def test_cost_frontier_agrees_with_an_exhaustive_small_search(self):
+        rng = random.Random(308)
+        for case in range(50):
+            rows = [{"absolutePath": str(i), "reclaimBytes": rng.randint(1, 200),
+                     "regenerationCostSeconds": rng.randint(1, 900) / 1000}
+                    for i in range(9)]
+            needed = rng.randint(1, sum(row["reclaimBytes"] for row in rows))
+            chosen, achieved, method = optimize._choose(rows, needed, "min-regeneration-cost")
+            self.assertTrue(achieved)
+            self.assertEqual(method, "minimum-cost")
+            self.assertGreaterEqual(sum(row["reclaimBytes"] for row in chosen), needed)
+            subsets = ([row for i, row in enumerate(rows) if mask & (1 << i)] for mask in range(1 << len(rows)))
+            minimum = min(sum(row["regenerationCostSeconds"] for row in group) for group in subsets
+                          if sum(row["reclaimBytes"] for row in group) >= needed)
+            self.assertAlmostEqual(sum(row["regenerationCostSeconds"] for row in chosen), minimum, msg=str(case))
+
+    def test_large_fallback_is_identified_and_drops_unnecessary_selections(self):
+        rows = [{"absolutePath": str(i), "reclaimBytes": 1, "regenerationCostSeconds": 1}
+                for i in range(4097)]
+        chosen, achieved, method = optimize._choose(rows, 1, "min-regeneration-cost")
+        self.assertTrue(achieved)
+        self.assertEqual(method, "bounded-greedy")
+        self.assertEqual(len(chosen), 1)
 
     def test_optimize_is_dry_run_and_respects_manual(self):
         self.project()

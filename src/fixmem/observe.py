@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import stat
 import subprocess
@@ -9,19 +10,14 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import audit
+from . import audit, command_budget, correlation, fileio, profiles, safety
+from .budget import checkpoint
+from .fileio import checked_path
+from .memory import resident_bytes as rss_bytes
+from .patterns import suggestion
 
-OBSERVE_SKIP = {".git", ".hg", ".svn", ".fixmem"}
+OBSERVE_SKIP = {".git", ".hg", ".svn", ".fixmem", ".subactor", ".worktrees"}
 DEFAULT_MAX_FILES = 200_000
-
-
-def rss_bytes() -> int:
-    """Return current resident set size in bytes when the OS exposes it."""
-    try:
-        pages = int(Path("/proc/self/statm").read_text(encoding="ascii").split()[1])
-        return pages * os.sysconf("SC_PAGE_SIZE")
-    except (OSError, ValueError, IndexError):
-        return 0
 
 
 def budget_stop(*, max_files: int | None = None, count: int = 0,
@@ -31,8 +27,12 @@ def budget_stop(*, max_files: int | None = None, count: int = 0,
         return "max-files"
     if deadline is not None and time.monotonic() >= deadline:
         return "max-seconds"
-    if max_memory_mb is not None and rss_bytes() > max_memory_mb * 1024 * 1024:
-        return "max-memory"
+    if max_memory_mb is not None:
+        rss = rss_bytes()
+        if rss <= 0:
+            return "memory-unavailable"
+        if rss >= max_memory_mb * 1024 * 1024:
+            return "max-memory"
     return None
 
 
@@ -41,59 +41,55 @@ def snapshot_detail(root: Path, *, max_files: int | None = DEFAULT_MAX_FILES,
                     max_memory_mb: float | None = None
                     ) -> tuple[dict[str, dict[str, Any]], bool, list[str], str | None]:
     """Return snapshot metadata, truncation, unreadable paths and stop reason."""
-    root = Path(root).resolve()
+    root = checked_path(root)
     deadline = time.monotonic() + max_seconds if max_seconds is not None else None
     entries: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     stopped_reason: str | None = None
-    stack = [root]
+    stack = [(root, root.lstat())]
     while stack and stopped_reason is None:
         stopped_reason = budget_stop(max_files=max_files, count=len(entries),
                                      deadline=deadline, max_memory_mb=max_memory_mb)
         if stopped_reason:
             break
-        current = stack.pop()
+        current, expected = stack.pop()
         try:
-            iterator = os.scandir(current)
-        except OSError as error:
-            errors.append(str(error))
-            continue
-        with iterator:
-            for entry in iterator:
-                stopped_reason = budget_stop(max_files=max_files, count=len(entries),
-                                             deadline=deadline, max_memory_mb=max_memory_mb)
-                if stopped_reason:
-                    break
-                is_dir_link = entry.is_symlink()
-                if entry.name in OBSERVE_SKIP and not is_dir_link:
+            with fileio.listing(current) as (actual, iterator):
+                if fileio.linked(actual) or not os.path.samestat(expected, actual):
+                    raise OSError(f"directory changed during snapshot: {current}")
+                for entry in iterator:
+                    stopped_reason = budget_stop(max_files=max_files, count=len(entries),
+                                                 deadline=deadline, max_memory_mb=max_memory_mb)
+                    if stopped_reason:
+                        break
+                    path = current / entry.name
+                    relative = path.relative_to(root).as_posix()
                     try:
-                        if entry.is_dir(follow_symlinks=False):
-                            continue
-                    except OSError:
+                        info = fileio.entry_metadata(entry)
+                    except OSError as error:
+                        errors.append(str(error))
                         continue
-                relative = Path(entry.path).relative_to(root).as_posix()
-                try:
-                    info = entry.stat(follow_symlinks=False)
-                except OSError as error:
-                    errors.append(str(error))
-                    continue
-                if stat.S_ISLNK(info.st_mode):
-                    kind = "symlink"
-                elif stat.S_ISDIR(info.st_mode):
-                    kind = "directory"
-                elif stat.S_ISREG(info.st_mode):
-                    kind = "file"
-                else:
-                    kind = "other"
-                entries[relative] = {
-                    "kind": kind,
-                    "size": info.st_size,
-                    "mtimeNs": info.st_mtime_ns,
-                    "ino": info.st_ino,
-                    "dev": info.st_dev,
-                }
-                if kind == "directory":
-                    stack.append(Path(entry.path))
+                    if fileio.linked(info):
+                        kind = "symlink"
+                    elif stat.S_ISDIR(info.st_mode):
+                        if entry.name in OBSERVE_SKIP:
+                            continue
+                        kind = "directory"
+                    elif stat.S_ISREG(info.st_mode):
+                        kind = "file"
+                    else:
+                        kind = "other"
+                    entries[relative] = {
+                        "kind": kind,
+                        "size": info.st_size,
+                        "mtimeNs": info.st_mtime_ns,
+                        "ino": info.st_ino,
+                        "dev": info.st_dev,
+                    }
+                    if kind == "directory":
+                        stack.append((path, info))
+        except (OSError, ValueError) as error:
+            errors.append(str(error))
     return entries, stopped_reason is not None, errors, stopped_reason
 
 
@@ -108,66 +104,36 @@ def snapshot(root: Path, *, max_files: int = DEFAULT_MAX_FILES,
     return entries, truncated, errors
 
 def _candidate(path: str, kind: str, root: Path) -> dict[str, Any] | None:
-    absolute = root / path
-    name = Path(path).name
-    if kind == "directory":
-        if audit.has_cachedir_tag(absolute):
-            return {
-                "path": path, "kind": "directory", "suggestedPattern": path,
-                "disposition": "generated", "cleanup": "manual",
-                "reason": "CACHEDIR.TAG created for this cache directory",
-                "confidence": "high", "source": "observed-cachedir-tag",
-                "reviewRequired": True,
-            }
-        if name in audit.KNOWN_DIRS or name.endswith(".egg-info"):
-            info = audit.KNOWN_DIRS.get(name, {
-                "disposition": "generated", "cleanup": "manual",
-                "reason": "Python package metadata regenerated by packaging",
-            })
-            review = name in audit.REVIEW_DIR_NAMES or name.endswith(".egg-info")
-            return {
-                "path": path, "kind": "directory", "suggestedPattern": path,
-                "disposition": info["disposition"], "cleanup": info["cleanup"],
-                "reason": info["reason"], "confidence": "high", "source": "observed",
-                "reviewRequired": review or info["cleanup"] == "manual",
-            }
-    if kind == "file":
-        if name == "CACHEDIR.TAG":
-            parent = Path(path).parent.as_posix()
-            if parent == ".":
-                return None
-            return {
-                "path": parent, "kind": "directory", "suggestedPattern": parent,
-                "disposition": "generated", "cleanup": "manual",
-                "reason": "CACHEDIR.TAG created for this directory",
-                "confidence": "high", "source": "observed-cachedir-tag",
-                "reviewRequired": True,
-            }
-        if name in audit.KNOWN_FILES:
-            info = audit.KNOWN_FILES[name]
-            return {
-                "path": path, "kind": "file", "suggestedPattern": path,
-                "disposition": info["disposition"], "cleanup": info["cleanup"],
-                "reason": info["reason"], "confidence": "high", "source": "observed",
-                "reviewRequired": info["cleanup"] == "manual",
-            }
-        if name.endswith((".pyc", ".pyo")) and "__pycache__" not in Path(path).parts:
-            return {
-                "path": path, "kind": "file", "suggestedPattern": path,
-                "disposition": "generated", "cleanup": "after-success",
-                "reason": "Compiled Python bytecode created during the command",
-                "confidence": "high", "source": "observed", "reviewRequired": False,
-            }
-    return None
+    if safety.is_protected_path(path):
+        return None
+    if kind == "file" and Path(path).name == "CACHEDIR.TAG":
+        path = Path(path).parent.as_posix()
+        if path == "." or not audit.has_cachedir_tag(root / path):
+            return None
+        kind = "directory"
+    if kind == "file" and "__pycache__" in Path(path).parts:
+        return None
+    tagged = kind == "directory" and audit.has_cachedir_tag(root / path)
+    info = profiles.identify(path, kind, tagged=tagged)
+    if info is None or (Path(path).name == "work" and not tagged):
+        return None
+    review = Path(path).name in audit.REVIEW_DIR_NAMES or info["cleanup"] != "after-success"
+    pattern = suggestion(path)
+    return {**info, "path": path, "kind": kind, "suggestedPattern": pattern,
+            "confidence": "high", "category": profiles.category(Path(path).name),
+            "source": "observed-cachedir-tag" if tagged else "observed",
+            "reviewRequired": review or pattern is None, "regenerationVerified": False}
 
 
-def classify_created(created: list[str], after: dict[str, dict[str, Any]], root: Path) -> list[dict[str, Any]]:
+def classify_created(created: list[str], after: dict[str, Any], root: Path) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
     covered: set[str] = set()
     for path in sorted(created, key=lambda item: (len(Path(item).parts), item)):
-        if any(path == prefix or path.startswith(prefix + "/") for prefix in covered):
+        checkpoint()
+        if path in covered or any(part.as_posix() in covered for part in Path(path).parents):
             continue
-        kind = after[path]["kind"]
+        row = after[path]
+        kind = row if isinstance(row, str) else row["kind"]
         candidate = _candidate(path, kind, root)
         if candidate is None:
             continue
@@ -179,41 +145,60 @@ def classify_created(created: list[str], after: dict[str, dict[str, Any]], root:
 
 def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_MAX_FILES,
                 timeout: float | None = None, max_seconds: float | None = None,
-                max_memory_mb: float | None = None) -> dict[str, Any]:
-    root = Path(root).resolve()
+                max_memory_mb: float | None = None, command_stdout=None,
+                trace_writes: bool = False) -> dict[str, Any]:
+    root = checked_path(root)
     if not command:
         raise ValueError("observe requires a command after --")
+    if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+        raise ValueError("observe timeout must be finite and positive")
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
-    before, before_truncated, before_errors, before_reason = snapshot_detail(
-        root, max_files=max_files, max_seconds=max_seconds, max_memory_mb=max_memory_mb)
-    started = time.time()
-    timed_out = False
-    error: str | None = None
-    returncode: int | None = None
-    try:
-        completed = subprocess.run(list(command), cwd=root, timeout=timeout, check=False)
-        returncode = completed.returncode
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        returncode = 124
-        error = f"command timed out after {timeout}s"
-    except OSError as failure:
-        returncode = 127
-        error = str(failure)
-    duration = time.time() - started
-    after, after_truncated, after_errors, after_reason = snapshot_detail(
-        root, max_files=max_files, max_seconds=max_seconds, max_memory_mb=max_memory_mb)
-    created = sorted(set(after) - set(before))
-    deleted = sorted(set(before) - set(after))
-    modified = sorted(
-        path for path in set(before) & set(after)
-        if (before[path]["kind"], before[path]["size"], before[path]["mtimeNs"], before[path]["ino"])
-        != (after[path]["kind"], after[path]["size"], after[path]["mtimeNs"], after[path]["ino"])
-        and not (before[path]["kind"] == "directory" and after[path]["kind"] == "directory")
-    )
-    candidates = classify_created(created, after, root)
-    complete = not (before_truncated or after_truncated)
+    # Use a private database so observation cannot mutate a persistent
+    # inventory, even when the command edits the watched project itself.
+    from .watch import InventoryWatch
+    from .writer_trace import WriterTrace
+
+    trace = WriterTrace(root) if trace_writes else None
+    limits = dict(max_files=max_files, max_seconds=max_seconds, max_memory_mb=max_memory_mb)
+    command_budget.phase("snapshot-before")
+    with InventoryWatch(root, _private=True) as session:
+        before = session.refresh(**limits)
+        command_budget.phase("command")
+        started = time.time()
+        timed_out = False
+        error: str | None = None
+        returncode: int | None = None
+        try:
+            if trace is not None:
+                returncode = trace.run(command, timeout=timeout, stdout=command_stdout)
+            else:
+                returncode = command_budget.observe_command(list(command), root=root, timeout=timeout,
+                                                            stdout=command_stdout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            returncode = 124
+            error = f"command timed out after {timeout}s"
+        except OSError as failure:
+            returncode = 127
+            error = str(failure)
+        duration = time.time() - started
+        command_budget.phase("snapshot-after", exit_code=returncode)
+        after = session.refresh(**limits, capture_changes=before["complete"])
+
+    delta = after.get("changes") or {}
+    reason = before["stoppedReason"] or after["stoppedReason"] or delta.get("stoppedReason")
+    if trace is not None:
+        reason = reason or trace.reason
+    complete = before["complete"] and after["complete"] and not reason
+    # Never infer creation or deletion from a missing half of the comparison.
+    made = delta.get("created", {}) if complete else {}
+    created = sorted(made)
+    deleted = sorted(delta.get("deleted", [])) if complete else []
+    modified = sorted(delta.get("modified", [])) if complete else []
+    candidates = classify_created(created, made, root)
+    recognized = {item["path"] for item in candidates}
+    truncated = before["truncated"] or after["truncated"] or bool(delta.get("stoppedReason")) or reason == "trace-limit"
     return {
         "schema": "fixmem.observe/v1",
         "root": str(root),
@@ -224,16 +209,21 @@ def run_observe(root: Path, command: Sequence[str], *, max_files: int = DEFAULT_
         "timedOut": timed_out,
         "error": error,
         "complete": complete,
-        "truncated": not complete,
-        "stoppedReason": before_reason or after_reason,
-        "before": {"entries": len(before), "errors": before_errors, "stoppedReason": before_reason},
-        "after": {"entries": len(after), "errors": after_errors, "stoppedReason": after_reason},
+        "truncated": truncated,
+        "stoppedReason": reason,
+        "before": {"entries": before["rootEntries"], "errors": before["errors"],
+                   "stoppedReason": before["stoppedReason"]},
+        "after": {"entries": after["rootEntries"], "errors": after["errors"],
+                  "stoppedReason": after["stoppedReason"]},
+        "incremental": after["incremental"],
+        "filesystemEvents": after["filesystemEvents"],
+        **({"writerTrace": trace.report(after["filesystemEvents"])} if trace is not None else {}),
+        "watchFallback": after["watchFallback"],
+        **correlation.observation_stamps(root, created, modified),
         "created": created,
         "modified": modified,
         "deleted": deleted,
         "candidates": candidates,
-        "unknownCreated": sorted(
-            path for path in created if path not in {item["path"] for item in candidates}
-        ),
+        "unknownCreated": [path for path in created if path not in recognized],
         "observerReadOnly": True,
     }

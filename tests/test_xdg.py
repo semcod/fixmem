@@ -10,7 +10,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from fixmem import diagnostics, safety, xdg  # noqa: E402
+from fixmem import diagnostics, safety, storage, xdg  # noqa: E402
 
 
 class XdgTests(unittest.TestCase):
@@ -84,6 +84,87 @@ class XdgTests(unittest.TestCase):
                 safety.check_candidate(state_entry, "app", entry, git=safety.GitIndex(), opened=[]),
                 "xdg-durable",
             )
+
+    def declared_cache(self):
+        project = self.root / "project"
+        cache = project / ".pytest_cache"
+        cache.mkdir(parents=True)
+        (project / ".cache").write_text(json.dumps({
+            "schema": "wellmanifest.cache/v1",
+            "entries": [{"pattern": cache.name, "kind": "directory", "disposition": "generated",
+                         "cleanup": "after-success", "reason": "disposable test output"}],
+        }) + "\n", encoding="utf-8", newline="\n")
+        return cache
+
+    def test_missing_home_blocks_removal_without_crashing(self):
+        cache = self.declared_cache()
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(Path, "home", side_effect=RuntimeError("no user profile")):
+            plan = storage.cleanup_plan(cache.parent, process_snapshot=(set(), 0))
+            self.assertEqual(plan["candidates"], [])
+            self.assertEqual(plan["skipped"][0]["reason"], "xdg-unverified")
+            classified = diagnostics.classify_path(cache)
+            self.assertEqual(classified["cleanup"], "never")
+            self.assertEqual(classified["classification"], "protected")
+            self.assertIn("xdg-unverified", diagnostics.explain_path(cache)["safety"]["reasons"])
+            with self.assertRaisesRegex(ValueError, "XDG"):
+                xdg.report()
+
+    def test_declared_parent_cannot_consume_durable_root_after_review(self):
+        cache = self.declared_cache()
+        protected = cache / "database"
+        protected.mkdir()
+        control = protected / "record"
+        control.write_bytes(b"evidence")
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(safety, "open_paths", return_value=(set(), 0)):
+            before = storage.cleanup_plan(cache.parent)
+            self.assertEqual(len(before["candidates"]), 1)
+            for kind in ("STATE", "CONFIG", "DATA"):
+                with self.subTest(kind=kind), mock.patch.dict(os.environ, {f"XDG_{kind}_HOME": str(protected)}):
+                    plan = storage.cleanup_plan(cache.parent)
+                    self.assertEqual(plan["candidates"], [])
+                    self.assertEqual(plan["skipped"][0]["reason"], "contains-xdg-durable")
+                    self.assertEqual(diagnostics.classify_path(cache)["cleanup"], "never")
+                    self.assertIn("contains-xdg-durable", diagnostics.explain_path(cache)["safety"]["reasons"])
+                    if storage._HAS_DIR_FD:
+                        receipt = storage.apply_cleanup(cache.parent, confirmed=True, expected_plan_id=before["planId"])
+                        self.assertFalse(receipt["passed"])
+                    self.assertEqual(control.read_bytes(), b"evidence")
+
+    def test_nested_cache_does_not_override_durable_ancestor(self):
+        cache = self.declared_cache()
+        (cache / "control").write_bytes(b"keep")
+        values = {**self.env, "XDG_STATE_HOME": str(cache.parent), "XDG_CACHE_HOME": str(cache)}
+        with mock.patch.dict(os.environ, values):
+            self.assertEqual(xdg.classify_path(cache)["xdgKind"], "state")
+            self.assertEqual(xdg.cache_entries(), [])
+            self.assertEqual(storage.cleanup_plan(cache.parent, process_snapshot=(set(), 0))["candidates"], [])
+
+    @unittest.skipUnless(storage._HAS_DIR_FD, "requires descriptor-relative apply")
+    def test_external_state_link_redirected_after_receipt(self):
+        cache = self.declared_cache()
+        protected = cache / "database"
+        protected.mkdir()
+        control = protected / "record"
+        control.write_bytes(b"evidence")
+        alias = self.root / "state"
+        alias.symlink_to(self.root / "unrelated", target_is_directory=True)
+        write = storage._write_receipt
+
+        def redirected(path, value):
+            write(path, value)
+            if value["status"] == "started":
+                alias.unlink()
+                alias.symlink_to(protected, target_is_directory=True)
+
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(safety, "open_paths", return_value=(set(), 0)):
+            before = storage.cleanup_plan(cache.parent)
+            self.assertEqual(len(before["candidates"]), 1)
+            with mock.patch.object(storage, "_write_receipt", side_effect=redirected):
+                result = storage.apply_cleanup(cache.parent, confirmed=True, expected_plan_id=before["planId"])
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["failed"][0]["error"], "contains-xdg-durable")
+            self.assertEqual(control.read_bytes(), b"evidence")
 
     def test_cli_xdg_report(self):
         (self.root / "cache" / "npm").mkdir(parents=True)

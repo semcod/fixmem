@@ -1,0 +1,17 @@
+{
+  "ticket": "ticket-016",
+  "status": "IN_PROGRESS",
+  "workstream": "application",
+  "scope": "Scan integrity, classification, discovery, allocator, FM-012 regeneration evidence, reviewed optimization selection integrity and roadmap. Local acceptance for the 617e311 checklist, FM-101 to FM-112, FM-201 to FM-214, FM-301 to FM-308 and FM-401 to FM-407, including optional local read-only protocols and export. No publication or deployment.",
+  "allowedPaths": [
+    "src/fixmem/**",
+    "tests/**",
+    "docs/**",
+    "TODO.md",
+    "README.md",
+    "pyproject.toml",
+    "uv.lock",
+    "CHANGELOG.md",
+    "project/**"
+  ]
+}
