@@ -1,0 +1,91 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-030",
+  "summary": "Upgrade wellmanifest/new-project to 0.20.187",
+  "workstream": "governance",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-030/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    ".governance/governance_check.py",
+    ".governance/manifest.base.json",
+    ".governance/manifest.json",
+    ".governance/manifest.lock.json",
+    "pyproject.toml"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "9566b5f1f707ff6a6bab02d8cb094678277f2a04",
+    "architecture": {
+      "components": [
+        {
+          "name": "immutable-standard-adoption",
+          "paths": [
+            ".governance/governance_check.py",
+            ".governance/manifest.base.json",
+            ".governance/manifest.json",
+            ".governance/manifest.lock.json",
+            "pyproject.toml"
+          ]
+        }
+      ],
+      "dataChanges": [
+        {
+          "component": "immutable-standard-adoption",
+          "description": "Immutable standard package and adoption lock",
+          "kind": "component-local-state"
+        }
+      ],
+      "decision": "Native allocation independently recomputes the exact published package and target state. Only its closed adoption paths are admitted; protected authority remains separate.",
+      "interfaceChanges": [],
+      "responsibilityChanges": false,
+      "rollback": "Revert through protected review; preserve the previous immutable adoption pin.",
+      "status": "accepted",
+      "ui": {
+        "evidence": [],
+        "impact": "none",
+        "states": []
+      }
+    },
+    "budgets": {
+      "maxAffectedComponents": 1,
+      "maxImplementationFiles": 15,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "complexity": "L",
+    "estimatedMinutes": 120,
+    "nonGoals": [
+      "Allocation grants no editing or publication authority",
+      "Preserve local overrides and unrelated implementation"
+    ],
+    "outcome": "Adopt the complete verified immutable wellmanifest/new-project package.",
+    "runtimeDependencies": [],
+    "standardAdoption": {
+      "fromRevision": "d27c2562dc9f0d4caa8c0ce77be9db98658e29ac",
+      "sourceRepository": "wellmanifest/new-project",
+      "toRevision": "e7895913f0be893087defc5517ccdee5f36a7b0f"
+    },
+    "targetBranch": "main",
+    "validation": [
+      {
+        "commands": [
+          "./project/governance-check.sh"
+        ],
+        "criterion": "AC-01",
+        "evidence": "Complete immutable package, exact-base scope and independent protected publication"
+      }
+    ]
+  }
+}

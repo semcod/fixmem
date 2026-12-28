@@ -120,6 +120,8 @@ ENV_READ_SOURCE_FRAGMENT = (
     r"|\benvString\s*\(|\benvOptional\s*\(|\bos\.environ\b"
     r"|\bos\.getenv\s*\(|\bgetenv\s*\(|\bstd::env::var\b)"
 )
+JS_SUFFIXES = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+JS_NAME_PATH_RE = re.compile(r"([A-Za-z_$][\w$]*)(?:\.[A-Za-z_$][\w$]*)*(?![\w$/+=-])")
 LOCAL_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/](?:Users|Documents|Desktop)[\\/]|/(?:home|Users)/[^/\s]+/)")
 IMMUTABLE_IMAGE_RE = re.compile(r"^[^@\s]+@sha256:[a-f0-9]{64}$")
 COMPOSE_IMAGE_RE = re.compile(
@@ -3815,6 +3817,98 @@ def _is_env_derived_constant_reference(text: str, name: str) -> bool:
     return bool(pattern.search(text))
 
 
+def _js_code_only(text: str) -> str:
+    """Return the text with comments, strings, templates and regexes blanked, at equal offsets."""
+    out = list(text)
+    blocks: list[int] = []  # open braces of each `${...}` that is being read
+    index, size, previous = 0, len(text), ""
+
+    def blank(start: int, end: int) -> int:
+        for position in range(start, min(end, size)):
+            if out[position] != "\n":
+                out[position] = " "
+        return min(end, size)
+
+    def literal_end(start: int, closing: str) -> int:
+        position, in_class = start, False
+        while position < size and text[position] != "\n":
+            char = text[position]
+            if char == "\\":
+                position += 2
+                continue
+            if closing == "/" and char in "[]":
+                in_class = char == "["
+            elif char == closing and not in_class:
+                return position + 1
+            position += 1
+        return position
+
+    def template_end(start: int) -> int:
+        position = start
+        while position < size:
+            if text[position] == "\\":
+                position += 2
+            elif text[position] == "`":
+                return position + 1
+            elif text.startswith("${", position):
+                blocks.append(0)
+                return position + 2
+            else:
+                position += 1
+        return position
+
+    while index < size:
+        char = text[index]
+        if text.startswith("//", index):
+            end = text.find("\n", index)
+            index = blank(index, size if end < 0 else end)
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            index = blank(index, size if end < 0 else end + 2)
+            continue
+        if char in "'\"":
+            index = blank(index, literal_end(index + 1, char))
+        elif char == "`" or (char == "}" and blocks and blocks[-1] == 0):
+            if char == "}":
+                blocks.pop()
+            index = blank(index, template_end(index + 1))
+        elif char == "/" and (
+            not previous or previous in "(,=:[!&|?{};+"
+            or re.search(r"\b(?:return|typeof|case)\s*$", text[max(0, index - 12):index])
+        ):
+            index = blank(index, literal_end(index + 1, "/"))
+        else:
+            if blocks and char in "{}":
+                blocks[-1] += 1 if char == "{" else -1
+            index += 1
+        if not char.isspace():
+            previous = char
+    return "".join(out)
+
+
+def _is_js_name_reference(code: str, start: int, end: int) -> bool:
+    """True when code (not a string or comment) assigns a name that the same file declares."""
+    match = JS_NAME_PATH_RE.match(code, start)
+    if not match or match.end() < end:
+        return False
+    name = match.group(1)
+    position = code.find(name)
+    while position >= 0:
+        stop = position + len(name)
+        before = code[max(0, position - 200):position]
+        after = code[stop:stop + 200].lstrip()
+        if not code[stop:stop + 1].isalnum() and code[stop:stop + 1] not in ("_", "$"):
+            if re.search(r"(?<![\w$.])(?:const|let|var|function\*?|class|import)\s+$", before):
+                return True
+            if re.search(r"[({,]\s*(?:\.\.\.)?$", before) and after[:1] in (",", ")", "}", "="):
+                return True
+            if after.startswith("=>") and not re.search(r"[\w$.]$", before):
+                return True
+        position = code.find(name, stop)
+    return False
+
+
 def probable_secret_fields(text: str, filename: str = "") -> list[str]:
     if filename.endswith((".py", ".pyi", ".pyw")):
         try:
@@ -3822,6 +3916,7 @@ def probable_secret_fields(text: str, filename: str = "") -> list[str]:
             return find_python_secrets(tree)
         except SyntaxError:
             pass
+    js_code = _js_code_only(text) if filename.endswith(JS_SUFFIXES) else None
     fields = []
     for match in SECRET_RE.finditer(text):
         value = match.group(2)
@@ -3830,12 +3925,14 @@ def probable_secret_fields(text: str, filename: str = "") -> list[str]:
         environment_reference = re.match(r"^[A-Z][A-Z0-9_]*=", value)
         env_expression = not is_quoted and bool(ENV_EXPRESSION_VALUE_RE.fullmatch(value))
         env_const_reference = not is_quoted and _is_env_derived_constant_reference(text, value)
+        js_name_reference = js_code is not None and _is_js_name_reference(js_code, match.start(2), match.end(2))
         safe_generated_placeholder = GENERATED_SECRET_PLACEHOLDER_RE.fullmatch(value)
         if (
             not shell_assignment
             and not environment_reference
             and not env_expression
             and not env_const_reference
+            and not js_name_reference
             and not SAFE_SECRET_VALUES.match(value)
             and not safe_generated_placeholder
         ):

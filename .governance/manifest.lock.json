@@ -57,13 +57,13 @@
     ".governance/error/GOV-WORKTREE-OVERLAP.md": "90272bdfb5c92b67b8a0801537a2cf6705322964bad37c84d0199c30e3a9105c",
     ".governance/error/README.md": "e8486dd29f52ca3fee96ed6881a62c38141864cde5aa1adea2b16d22b2feefaa",
     ".governance/generate_required_checks.py": "41e71941caf9e8f48d8de585b084282ec3c91ee35db938b09c5cd1e80b298175",
-    ".governance/governance_check.py": "8e9bd42a3406f97a0cc84366b93eba6927df3cbc70907da9f4976c599d998882",
+    ".governance/governance_check.py": "3b5050c782ef098914b84b640309247bc12478138656b39614bb519bbaeca8fa",
     ".governance/idle_takeover.py": "5de0e1ea77f15165b111abc91dfe0fe560dd3251dcaf7f883cb3afbec64a1691",
     ".governance/intent.schema.json": "b0a75ee7b580425fd453a0bb93bfbd442930dadec625aef48bebae18e8e963a9",
     ".governance/legacy_terminal_retirement.py": "835473ce9025ae64448f98eeddb7a4ae481fb12cd6ef82f86b4773812c951ce1",
     ".governance/lock.schema.json": "ad80c98f800a4a3310870336dcdaf0aa689cc4988f71084d25d76bea2df1242f",
     ".governance/managed-copies.json": "e2037c92653ae0c7c886c48cd9ffa22034240cd25391732504ee6c8467db19da",
-    ".governance/manifest.base.json": "db9c66a2c4216ce55a2f9fb664d5721c7569d50c04c08f590395a049103ddd5b",
+    ".governance/manifest.base.json": "aab1abb5e2be0a7a58cecb5ece1807d0019301f0dfc4ff812922fb3e686fbb3c",
     ".governance/manifest.schema.json": "2194aa771caa7d84d2f4b5b8bdd5b7c06182ffcd0cb910a86a8228326967a9da",
     ".governance/owner_handoff.py": "3eb6d07b96106e8c6042a815a6133bf24aba510dc7b84cb476f6a453241e31d3",
     ".governance/package-manifest.json": "d3505f0d4c3dd7034612dc5ce07473245aab4f17aad4a1a0c602866cccae794c",
@@ -135,7 +135,7 @@
     "id": "wellmanifest/new-project",
     "publicationStatus": "published",
     "sourceRepository": "wellmanifest/new-project",
-    "sourceRevision": "d27c2562dc9f0d4caa8c0ce77be9db98658e29ac",
-    "version": "0.20.186"
+    "sourceRevision": "e7895913f0be893087defc5517ccdee5f36a7b0f",
+    "version": "0.20.187"
   }
 }
