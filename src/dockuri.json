@@ -18,6 +18,37 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {}
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema",
+          "apiVersion",
+          "packageVersion",
+          "exports"
+        ],
+        "properties": {
+          "schema": {
+            "type": "string",
+            "const": "fixmem.api/v1"
+          },
+          "apiVersion": {
+            "type": "string",
+            "minLength": 1
+          },
+          "packageVersion": {
+            "type": "string",
+            "minLength": 1
+          },
+          "exports": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
       }
     },
     {
@@ -32,6 +63,76 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {}
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ram_total_bytes",
+          "ram_available_bytes",
+          "ram_used_bytes",
+          "ram_percent",
+          "swap_total_bytes",
+          "swap_used_bytes",
+          "swap_percent",
+          "memory_pressure_full_avg10",
+          "swappiness"
+        ],
+        "properties": {
+          "ram_total_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ram_available_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ram_used_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ram_percent": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "swap_total_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "swap_used_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "swap_percent": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "memory_pressure_full_avg10": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "swappiness": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 200
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
       }
     },
     {
@@ -63,6 +164,42 @@
             "maximum": 200
           }
         }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "available_percent",
+          "current",
+          "target",
+          "apply_authorized",
+          "note"
+        ],
+        "properties": {
+          "available_percent": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "current": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 200
+          },
+          "target": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 200
+          },
+          "apply_authorized": {
+            "type": "boolean",
+            "const": false
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
       }
     },
     {
@@ -85,6 +222,10 @@
             "minLength": 1
           }
         }
+      },
+      "outputSchema": {
+        "type": "integer",
+        "minimum": 0
       }
     },
     {
@@ -106,6 +247,10 @@
             "type": "string"
           }
         }
+      },
+      "outputSchema": {
+        "type": "integer",
+        "minimum": 0
       }
     },
     {
@@ -132,6 +277,9 @@
             "type": "string"
           }
         }
+      },
+      "outputSchema": {
+        "type": "boolean"
       }
     }
   ]
