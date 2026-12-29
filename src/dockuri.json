@@ -1,0 +1,138 @@
+{
+  "schema": "wellmanifest.dockuri/manifest/v1",
+  "app": "semcod-fixmem",
+  "version": "1.0.0",
+  "repository": "https://github.com/semcod/fixmem",
+  "authority": "catalog_only_no_execution_grant",
+  "grants_execution_authority": false,
+  "operations": [
+    {
+      "id": "read_fixmem_api_info",
+      "uri": "proc://semcod-fixmem/read-api-info/v1",
+      "description": "Return stable API version and exported symbol metadata for fixmem.",
+      "effects": [
+        "pure"
+      ],
+      "runtimeRef": "src/fixmem/__init__.py:api_info",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    {
+      "id": "capture_fixmem_memory_snapshot",
+      "uri": "proc://semcod-fixmem/capture-memory-snapshot/v1",
+      "description": "Capture a read-only RAM, swap, PSI, and swappiness snapshot from /proc.",
+      "effects": [
+        "read"
+      ],
+      "runtimeRef": "src/fixmem/memory.py:capture_memory_snapshot",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    {
+      "id": "evaluate_fixmem_swap_policy",
+      "uri": "proc://semcod-fixmem/evaluate-swap-policy/v1",
+      "description": "Evaluate the advisory fixswap-compatible swappiness recommendation for a memory snapshot.",
+      "effects": [
+        "pure"
+      ],
+      "runtimeRef": "src/fixmem/memory.py:fixswap_policy",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "snapshot"
+        ],
+        "properties": {
+          "snapshot": {
+            "type": "object"
+          },
+          "reserve": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "current": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 200
+          }
+        }
+      }
+    },
+    {
+      "id": "parse_fixmem_size",
+      "uri": "proc://semcod-fixmem/parse-size/v1",
+      "description": "Parse a human-readable size specification into an integer byte count.",
+      "effects": [
+        "pure"
+      ],
+      "runtimeRef": "src/fixmem/optimize.py:parse_size",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "value"
+        ],
+        "properties": {
+          "value": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "id": "parse_fixmem_proc_vmswap_bytes",
+      "uri": "proc://semcod-fixmem/parse-proc-vmswap-bytes/v1",
+      "description": "Extract VmSwap usage in bytes from Linux /proc/<pid>/status text.",
+      "effects": [
+        "pure"
+      ],
+      "runtimeRef": "src/fixmem/memory.py:parse_proc_status_vmswap_bytes",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "match_fixmem_pattern",
+      "uri": "proc://semcod-fixmem/match-pattern/v1",
+      "description": "Match a relative repository path against a fixmem cache glob pattern.",
+      "effects": [
+        "pure"
+      ],
+      "runtimeRef": "src/fixmem/patterns.py:matches",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "pattern",
+          "relative"
+        ],
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "minLength": 1
+          },
+          "relative": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
+}
