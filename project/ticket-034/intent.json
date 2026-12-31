@@ -1,0 +1,81 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-034",
+  "summary": "Prepare fixmem 0.3.1 release bump",
+  "workstream": "integration",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-034/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "VERSION",
+    "pyproject.toml",
+    "uv.lock",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "96ee3e757d7b6a40ad9158c924ba002cf728d8cb",
+    "targetBranch": "main",
+    "outcome": "Bumps fixmem package version from 0.3.0 to 0.3.1 in VERSION, pyproject.toml, and uv.lock to prepare a release covering PR #31-#34 and PR #39 without publishing to PyPI.",
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxAffectedComponents": 1,
+      "maxImplementationFiles": 5,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "nonGoals": [
+      "Publish to PyPI or push release tags",
+      "Modify source logic or tests"
+    ],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Update VERSION, pyproject.toml, and the fixmem package entry in uv.lock to 0.3.1.",
+      "components": [
+        {
+          "name": "packaging",
+          "paths": [
+            "VERSION",
+            "pyproject.toml",
+            "uv.lock",
+            "README.md",
+            "CHANGELOG.md"
+          ]
+        }
+      ],
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "responsibilityChanges": false,
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the merge commit."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "git diff VERSION pyproject.toml uv.lock",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Only fixmem version moves 0.3.0 -> 0.3.1 and governance passes."
+      }
+    ]
+  }
+}
