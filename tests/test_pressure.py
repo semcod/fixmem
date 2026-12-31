@@ -40,9 +40,11 @@ class PressureTests(unittest.TestCase):
         values = {"MemTotal": 1000, "MemAvailable": 300, "SwapTotal": 2000, "SwapFree": 1500,
                   "CommitLimit": 1000, "Committed_AS": 1200}
         usage = SimpleNamespace(total=100, free=13, used=80)
+        swap_sources = {"zramTotalBytes": 1600, "zramUsedBytes": 500, "nonZramTotalBytes": 400, "nonZramUsedBytes": 0}
         with patch.object(memory, "memory_status", side_effect=AssertionError), \
                 patch.object(memory, "read_meminfo", return_value=values), \
-                patch.object(memory, "read_pressure", side_effect=[0.1, 0.4] * 3), \
+                patch.object(memory, "read_pressure", side_effect=[0.1, 0.4, 79.5] * 3), \
+                patch.object(memory, "read_swap_sources", return_value=swap_sources), \
                 patch("shutil.disk_usage", return_value=usage), patch("time.sleep") as wait:
             rows = self.invoke("--pressure", self.root, "--samples", 3, "--interval", "2s", lines=True)
         self.assertEqual([row["sequence"] for row in rows], [1, 2, 3])
@@ -56,6 +58,8 @@ class PressureTests(unittest.TestCase):
             self.assertEqual(row["host"]["swapPercent"], 25)
             self.assertEqual(row["host"]["memoryPressureFull"], 0.1)
             self.assertEqual(row["host"]["ioPressureFull"], 0.4)
+            self.assertEqual(row["host"]["cpuPressureSome"], 79.5)
+            self.assertEqual(row["swap"]["sources"], swap_sources)
             self.assertEqual(row["disk"]["availableBytes"], 13)
             self.assertEqual(row["index"]["status"], "not-supplied")
             self.assertNotIn("process", json.dumps(row).lower())
@@ -63,14 +67,34 @@ class PressureTests(unittest.TestCase):
 
     def test_missing_signals_are_unknown_not_healthy(self):
         with patch.object(memory, "read_meminfo", return_value={}), \
-                patch.object(memory, "read_pressure", side_effect=[float("nan"), -1]), \
+                patch.object(memory, "read_pressure", side_effect=[float("nan"), -1, -1]), \
+                patch.object(memory, "read_swap_sources", return_value=None), \
                 patch("shutil.disk_usage", side_effect=OSError):
             row = self.sample()
         for key in ("ramPercent", "commitPercent", "swapPercent", "storagePercent",
-                    "memoryPressureFull", "ioPressureFull"):
+                    "memoryPressureFull", "ioPressureFull", "cpuPressureSome"):
             self.assertIsNone(row["host"][key])
+        self.assertIsNone(row["swap"]["sources"])
         self.assertIsNone(row["index"]["stale"])
         self.assertNotIn("NaN", json.dumps(row))
+
+    def test_read_swap_sources_separates_zram_from_non_zram(self):
+        swaps = self.root.parent / "swaps"
+        swaps.write_text(
+            "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+            "/dev/zram0                              partition\t16777212\t15743780\t100\n"
+            "/swap.img                               file\t\t41943032\t0\t\t-2\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            memory.read_swap_sources(swaps),
+            {
+                "zramTotalBytes": 16777212 * 1024,
+                "zramUsedBytes": 15743780 * 1024,
+                "nonZramTotalBytes": 41943032 * 1024,
+                "nonZramUsedBytes": 0,
+            },
+        )
 
     def test_default_status_stays_single_and_invalid_loops_fail_before_waiting(self):
         with patch.object(memory, "memory_status", return_value={"legacy": True}), \
