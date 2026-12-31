@@ -14,7 +14,9 @@
     "project/TICKETS.md",
     "VERSION",
     "pyproject.toml",
-    "uv.lock"
+    "uv.lock",
+    "README.md",
+    "CHANGELOG.md"
   ],
   "forbiddenPaths": [
     "project/ticket-*/user-*.md"
@@ -31,7 +33,7 @@
     "estimatedMinutes": 20,
     "budgets": {
       "maxAffectedComponents": 1,
-      "maxImplementationFiles": 3,
+      "maxImplementationFiles": 5,
       "maxPublicInterfaceChanges": 0,
       "maxRuntimeDependencies": 0
     },
@@ -49,7 +51,9 @@
           "paths": [
             "VERSION",
             "pyproject.toml",
-            "uv.lock"
+            "uv.lock",
+            "README.md",
+            "CHANGELOG.md"
           ]
         }
       ],

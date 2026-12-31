@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.1] - 2026-12-31
+
+### Added
+- Separate zRAM vs non-zRAM swap and CPU PSI reporting in pressure output (`#39`, `ticket-033`).
+- Closed DockURI v1 catalog, outputSchema contracts, and conformance tests (`#33`, `#34`).
+
+### Changed
+- Upgraded `wellmanifest/new-project` adoption (`#31`, `#32`).
+
 ## [0.3.0] - 2026-12-20
 
 ### Release acceptance

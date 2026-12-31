@@ -14,7 +14,7 @@ Default all commands to read-only or dry-run and preserve receipts.
 
 ## AI Cost Tracking
 
-![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.3.0-blue) ![Python](https://img.shields.io/badge/python-3.10+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
+![PyPI](https://img.shields.io/badge/pypi-costs-blue) ![Version](https://img.shields.io/badge/version-0.3.1-blue) ![Python](https://img.shields.io/badge/python-3.10+-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
 ![AI Cost](https://img.shields.io/badge/AI%20Cost-$0.18-orange) ![Human Time](https://img.shields.io/badge/Human%20Time-2.8h-blue) ![Model](https://img.shields.io/badge/Model-openrouter%2Fqwen%2Fqwen3--coder--next-lightgrey)
 
 - 🤖 **LLM usage:** $0.1767 (21 commits)
@@ -30,7 +30,7 @@ memory/storage inspection and cleanup-planning concerns that previously lived
 in `semcod/fixos` and integrates with the existing `semcod/fixswap` memory
 policy instead of duplicating its swappiness controller.
 
-The commands below describe version 0.3.0. See the [changelog](CHANGELOG.md),
+The commands below describe version 0.3.1. See the [changelog](CHANGELOG.md),
 [documentation](docs/README.md) and [acceptance report](docs/analysis/acceptance-617e311.md).
 Before applying cleanup, preview the operation again with exactly the same
 options and pass its `planId` to `--expect-plan`. This also applies to
