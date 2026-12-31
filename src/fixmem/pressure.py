@@ -50,8 +50,8 @@ def _used(total: int | None, free: int | None) -> float | None:
     return None
 
 
-def _psi(resource: str) -> float | None:
-    value = memory.read_pressure(resource, "full")
+def _psi(resource: str, kind: str = "full") -> float | None:
+    value = memory.read_pressure(resource, kind)
     return value if value is not None and 0 <= value <= 100 else None
 
 
@@ -79,9 +79,10 @@ def capture(root: Path, *, inventory: Path | None = None, max_age: float = 3600)
             "storagePercent": _used(capacity, space), "inodePercent": inodes,
             "commitPercent": round(100 * committed / limit, 2) if limit and committed is not None else None,
             "memoryPressureFull": _psi("memory"), "ioPressureFull": _psi("io"),
+            "cpuPressureSome": _psi("cpu", "some"),
         },
         "ram": {"totalBytes": total, "availableBytes": available},
-        "swap": {"totalBytes": swap, "freeBytes": free},
+        "swap": {"totalBytes": swap, "freeBytes": free, "sources": memory.read_swap_sources()},
         "disk": {"totalBytes": capacity, "availableBytes": space},
         "index": _index(root, inventory, now, max_age),
     }

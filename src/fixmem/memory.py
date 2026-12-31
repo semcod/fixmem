@@ -123,6 +123,40 @@ def read_swappiness(path: Path = Path("/proc/sys/vm/swappiness")) -> int | None:
         return None
 
 
+def read_swap_sources(path: Path = Path("/proc/swaps")) -> dict[str, int] | None:
+    """Aggregate /proc/swaps into zRAM vs non-zRAM bytes (read-only, no device paths exported)."""
+    if sys.platform != "linux" and path == Path("/proc/swaps"):
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    if not lines:
+        return None
+    zram_total = zram_used = non_zram_total = non_zram_used = 0
+    for line in lines[1:]:
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        try:
+            size_bytes = int(fields[2]) * 1024
+            used_bytes = int(fields[3]) * 1024
+        except ValueError:
+            continue
+        if re.fullmatch(r"/dev/zram[0-9]+", fields[0]):
+            zram_total += size_bytes
+            zram_used += used_bytes
+        else:
+            non_zram_total += size_bytes
+            non_zram_used += used_bytes
+    return {
+        "zramTotalBytes": zram_total,
+        "zramUsedBytes": zram_used,
+        "nonZramTotalBytes": non_zram_total,
+        "nonZramUsedBytes": non_zram_used,
+    }
+
+
 def read_pressure(resource: str = "memory", kind: str = "full") -> float | None:
     if sys.platform != "linux":
         return None
